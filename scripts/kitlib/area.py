@@ -271,6 +271,9 @@ def check(spec, world, dec, srcs, plan_level):
     open_ground = area.difference(footprints)
     gpolys = []
     for gz in spec.get("ground", []):
+        if "water" in gz:
+            from watercheck import valid_water
+            ok("地面", f"{gz['id']} water 绝对高度有限且 bottom_m < surface_m（独立于 elev_m）", valid_water(gz["water"]))
         ok("地面", f"{gz['id']} 类型在项目地面类型清单里", gz["surface"] in surfaces, gz["surface"])
         g = unary_union([gpoly(p) for p in gz["polys"]])
         ok("地面", f"{gz['id']} 多边形有效", g.is_valid and g.area > 0)

@@ -14,6 +14,50 @@ import capabilities
 import numpy as np
 import vmap
 import kb
+import watercheck
+
+
+class WaterTests(unittest.TestCase):
+    def test_full_column_gap_solid_and_hole(self):
+        from shapely.geometry import Polygon
+        poly = Polygon([(0, 0), (10, 0), (10, 10), (0, 10)])
+        self.assertFalse(watercheck.missing_column(poly, 0, 10, [solid((0, 0, 0), (10, 10, 10))]))
+        self.assertTrue(watercheck.missing_column(poly, 0, 10, []))
+        self.assertTrue(watercheck.missing_column(poly, 0, 10, [solid((0, 0, 0), (10, 10, 4)),
+                                                               solid((0, 0, 5), (10, 10, 10))]))
+        hole = Polygon(poly.exterior.coords, [[(3, 3), (7, 3), (7, 7), (3, 7)]])
+        waters = [solid((0, 0, 0), (3, 10, 10)), solid((7, 0, 0), (10, 10, 10)),
+                  solid((3, 0, 0), (7, 3, 10)), solid((3, 7, 0), (7, 10, 10))]
+        self.assertFalse(watercheck.missing_column(hole, 0, 10, waters))
+        self.assertFalse(watercheck.valid_water({"bottom_m": 3, "surface_m": 3}))
+        self.assertFalse(watercheck.valid_water({"bottom_m": 0, "surface_m": float("nan")}))
+        self.assertTrue(watercheck.valid_water({"bottom_m": 0, "surface_m": 1}))
+
+    def test_sloped_hazard_touch_not_bbox_projection(self):
+        shape = solid((0, 0, 0), (100, 100, 110))
+        shape.planes = np.vstack([shape.planes, [1, 0, -1, 0], [-1, 0, 1, 10]])
+        projection = watercheck.touch_projection(shape, 0)
+        self.assertAlmostEqual(projection.area / 10000, .36, places=4)
+        # A thin slab touching the established band is valid, no full-height fill.
+        thin = watercheck.touch_projection(solid((0, 0, 5), (100, 100, 6)), 0)
+        self.assertAlmostEqual(thin.area, 10000)
+
+    def test_hazard_parameters_clients_disabled_and_good(self):
+        from collections import defaultdict
+        from types import SimpleNamespace
+        from verify import Report, check_hazard
+        design = SimpleNamespace(ox=0, oy=0, ground0=0, areas={"yard": {"data": {"ground": [
+            {"id": "danger", "surface": "hazard", "polys": [[(0, 0), (.254, 0), (.254, .254), (0, .254)]], "elev_m": 0}]}}})
+        def exercise(**changes):
+            e = defaultdict(str, classname="trigger_hurt", damage="500", damagetype="16384", spawnflags="3", StartDisabled="0")
+            e.update(changes)
+            md = SimpleNamespace(ents=[e], entity_solids=lambda cls: [(e, [solid((0, 0, 5), (10, 10, 6))])])
+            c = SimpleNamespace(rep=Report(), dec=lambda key: [{"id": "hazard", "hazard": {"trigger": "trigger_hurt", "damage": 500, "damagetype": 16384}}])
+            check_hazard(c, md, design)
+            return c.rep
+        self.assertFalse(exercise().findings)
+        for bad in ({"spawnflags": "2"}, {"StartDisabled": "1"}, {"damage": "1"}, {"damagetype": "0"}):
+            self.assertTrue(exercise(**bad).findings)
 
 
 class KnowledgeTests(unittest.TestCase):

@@ -99,6 +99,8 @@ for _cid, _g, _t in [
     ("S1", "supply", "设计里写的基础补给点位（种类和数量）在地图里有对应刷点"),
     ("S2", "supply", "补给和武器刷点落在真实承载面上，不悬空不陷地（未开物理下落时必须贴合下方可见表面）"),
     ("H1", "hazard", "标为致死的地面上方被对应的伤害触发区盖满"),
+    ("H2", "hazard", "显式声明的整段水柱具有真实 WATER contents"),
+    ("H3", "hazard", "游水、移速、伤害与淹死运行验证"),
     ("A5", "entities", "完整 BSP 对象的有效碰撞与明确能力要求一致"),
     ("A6", "placement", "同一 XY 的可见局部台面与碰撞表面一致"),
     ("A7", "entities", "物理、破坏、拾取与 AI 使用的运行验证"),
@@ -2341,101 +2343,84 @@ def check_supply_support(c, md, design):
 
 
 def check_hazard(c, md, design):
-    """H1: ground zones whose ground_types entry declares hazard must be covered from above by matching trigger_hurt
-    (or declared trigger) brush entities with matching damage and damagetype."""
-    from shapely.geometry import MultiPoint, Polygon
+    """H1 uses true vertical touch geometry, retaining the existing 4/36u and 98% semantics."""
+    from shapely.geometry import Polygon
     from shapely.ops import unary_union
+    import watercheck
     rep = c.rep
-    if not design:
-        return
     surfaces = {g["id"]: g for g in c.dec("ground_types")}
     hazards = {k: v["hazard"] for k, v in surfaces.items() if isinstance(v.get("hazard"), dict)}
-    if not hazards:
-        return
-    U = 1.0 / 0.0254
-    ox, oy, g0 = design.ox, design.oy, design.ground0
-
-    def to_h_poly(p):
-        def ring_h(pts):
-            return [((x - ox) * U, (y - oy) * U) for x, y in pts]
-        if isinstance(p, dict):
-            return Polygon(ring_h(p["shell"]), [ring_h(h) for h in p.get("holes", [])])
-        return Polygon(ring_h(p))
-
-    trig_cache = {}
-
-    def triggers_for(trig_cls):
-        k = trig_cls.lower()
-        if k not in trig_cache:
-            items = []
-            for ent, sols in md.entity_solids(k):
-                if str(ent["StartDisabled"] or "0") == "1":
-                    continue
-                polys = []
-                for s in sols:
-                    pts2d = s.vertices()[:, :2]
-                    if len(pts2d) >= 3:
-                        hp = MultiPoint(pts2d).convex_hull
-                        if hp.is_valid and hp.area > 0:
-                            polys.append((hp, float(s.lo[2]), float(s.hi[2])))
-                if polys:
-                    try:
-                        dmg = float(ent["damage"] or 0)
-                    except ValueError:
-                        dmg = 0.0
-                    try:
-                        dt = int(ent["damagetype"] or 0)
-                    except ValueError:
-                        dt = 0
-                    items.append((ent, dmg, dt, polys))
-            trig_cache[k] = items
-        return trig_cache[k]
-
-    for aid, a in design.areas.items():
-        for gz in a["data"].get("ground", []):
-            surf = gz.get("surface")
-            hz = hazards.get(surf)
+    count = 0
+    for aid, area in design.areas.items() if design else []:
+        for gz in area["data"].get("ground", []):
+            hz = hazards.get(gz.get("surface"))
             if not hz:
                 continue
+            count += 1
             rep.ran("H1")
-            g_poly = unary_union([to_h_poly(p) for p in gz.get("polys", [])])
-            if not g_poly.is_valid or g_poly.area <= 0:
-                continue
-            elev_m = gz.get("elev_m")
-            if elev_m is None:
-                elev_m = surfaces[surf].get("elev_m", g0)
-            z_u = float(elev_m or 0) * U
-            trig_cls = str(hz.get("trigger") or "trigger_hurt")
-            want_dmg = float(hz.get("damage") or 0)
-            want_dt = hz.get("damagetype")
             key = f"{aid}/ground/-/{gz['id']}"
-            matched_polys = []
-            for ent, dmg, dt, polys in triggers_for(trig_cls):
-                if want_dmg and dmg < want_dmg:
-                    continue
-                if want_dt is not None and dt != int(want_dt):
-                    continue
-                for hp, lo_z, hi_z in polys:
-                    if hi_z > z_u + 4.0 and lo_z <= z_u + 36.0:
-                        matched_polys.append(hp)
-            if not matched_polys:
-                rp = g_poly.representative_point()
-                rep.add("H1",
-                        f"{key}（致死地面 {surf}）上方没有匹配的 {trig_cls}（要求 damage ≥ {want_dmg:g}、damagetype {want_dt}）",
-                        "设计标为致死的地面如果没放对应伤害触发区，玩家掉进去死不了，卡死或脱出。",
-                        f"在 {gz['id']} 上方盖满 {trig_cls}（damage {want_dmg:g}、damagetype {want_dt}；原版参考 c3m1_plankcountry 的 death_trigger）。",
-                        key=key, where=[rp.x, rp.y, z_u])
+            g_poly = watercheck.ground_poly(gz.get("polys", []), design)
+            if not g_poly.is_valid or g_poly.area <= 0:
+                rep.uncovered("H1", key, "缺有效地面分区几何")
                 continue
-            cov_union = unary_union(matched_polys)
+            elev = gz.get("elev_m")
+            if elev is None:
+                elev = surfaces[gz["surface"]].get("elev_m", design.ground0)
+            z = float(elev or 0) / .0254
+            cls = str(hz.get("trigger") or "trigger_hurt").lower()
+            if cls != "trigger_hurt":
+                rep.uncovered("H1", key, "非 trigger_hurt 伤害对象语义未覆盖")
+                continue
+            polys, unknown = [], []
+            groups = md.entity_solids(cls)
+            represented = {id(e) for e, _ in groups}
+            for ent in md.ents:
+                if ent["classname"].lower() == cls and id(ent) not in represented:
+                    unknown.append("伤害实体缺可解析 brush 模型")
+            for ent, shapes in groups:
+                if ent["filtername"]:
+                    unknown.append("伤害对象过滤器需要独立证据")
+                    continue
+                try:
+                    flags = int(ent["spawnflags"] or 1)
+                    damage = float(ent["damage"] or 0)
+                    dtype = int(ent["damagetype"] or 0)
+                    disabled = int(ent["StartDisabled"] or 0)
+                except ValueError:
+                    unknown.append("伤害实体参数无法解析")
+                    continue
+                # Clients bit 1; project may additionally require NPCs bit 2.
+                required_flags = int(hz.get("spawnflags", 1))
+                if disabled or flags & required_flags != required_flags or damage < float(hz.get("damage") or 0):
+                    continue
+                if hz.get("damagetype") is not None and dtype != int(hz["damagetype"]):
+                    continue
+                if any(str(ent[k] or 0) != str(hz[k]) for k in ("damagemodel", "damagecap") if k in hz):
+                    continue
+                for shape in shapes:
+                    try:
+                        if watercheck.cell(shape.planes) is None:
+                            unknown.append("非有限/退化伤害凸体")
+                            continue
+                        hp = watercheck.touch_projection(shape, z)
+                        if hp.area > 0:
+                            polys.append(hp)
+                    except (ValueError, watercheck.UnsupportedGeometry) as exc:
+                        unknown.append(str(exc))
+            if unknown:
+                rep.uncovered("H1", key, "；".join(sorted(set(unknown))))
+            cov_union = unary_union(polys) if polys else Polygon()
             cov = g_poly.intersection(cov_union).area / g_poly.area
-            if cov < 0.98:
+            if cov < .98 and not unknown:
                 gap = g_poly.difference(cov_union)
-                rp = gap.representative_point() if not gap.is_empty else g_poly.representative_point()
-                rep.add("H1",
-                        f"{key}（致死地面 {surf}）上方 {trig_cls} 只覆盖了 {cov:.0%}，还有未覆盖区域",
-                        "伤害触发区只盖了一部分时，玩家落到未覆盖的角落不会受伤。",
-                        f"把 {trig_cls} 的笔刷扩大到完全盖满 {gz['id']}（≥ 98%，当前缺口附近坐标已标出）。",
-                        key=key, where=[rp.x, rp.y, z_u])
+                rp = gap.representative_point()
+                rep.add("H1", f"{key} 匹配伤害体在既定玩家高度仅触及 {cov:.1%}（要求 98%）",
+                        "整个凸体投影和整体包围盒高度会掩盖斜体在玩家高度的缺口。",
+                        "按既有参数与 hi_z > z+4u、lo_z <= z+36u 补齐有效 XY 触及；不要求每层填满。",
+                        key=key, where=[rp.x, rp.y, z], extra={"coverage_xy": cov, "geometry_error_u": watercheck.ERROR_U})
+            rep.runtime("H3", key, "初始伤害配置与触及仅是必要条件，实际伤害/启停待运行")
+    if not count:
+        rep.inapplicable("H1", "完整设计地面母表无 hazard 要求")
 
 
 def check_level(c, md, design):
@@ -3242,6 +3227,8 @@ def run(level, a) -> int:
         check_supply(c, md, design)
     if "hazard" in groups:
         check_hazard(c, md, design)
+        import watercheck
+        watercheck.check(c, md, design)
     if "level" in groups:
         check_level(c, md, design)
     if "resources" in groups:

@@ -8,6 +8,8 @@
 | `area` | 可玩范围多边形，顶点顺序就是边界顺序 |
 | `structures` | 范围内和看得到的每个结构体：`{"outline", "name", "grade", "file" 或 "pending", "note", "src"}`；`远景` 级要写 `height_m` 和 `look` |
 | `ground` | 地面分区：`{"id", "surface": 项目 ground_types 里的 id, "polys": [环 或 {"shell", "holes"}], "elev_m", "src"}`，铺满范围内结构体以外的地面 |
+
+真实水可选显式声明 `water: {"bottom_m": <绝对Z米>, "surface_m": <绝对Z米>}`，必须有限且 bottom_m < surface_m。要求该分区 polys 扣洞后的整段高度有真实 WATER contents；与 elev_m 独立，不默认深度，不重解释旧标高。不同河床深度分区声明。只有外观的装饰水面不需要该声明；明确真实水意图而未声明的列缺静态验收输入，不根据分区名字/贴图/move 猜水。
 | `fixtures` | 同结构体的第 2 档构件，不写 `level`、`in` |
 | `atmosphere` | 同结构体；`scope` 写 `["area"]` 表示整段 |
 | `blockers` | 封路：`{"id", "label", "line", "width_m", "h_m", "five", "cross", "src"}` |
@@ -53,6 +55,8 @@
 - 连通性在 0.5 m 网格上算。结构体、封路、围挡是实心的，通道是打开的。检查“走不到”时把出口关上，所以每段开放区要自己封好所有口子。“走不到”的测试点要放在范围外 1 m 以上。
 - 地面分区不能重叠，覆盖率不低于 95%。主路线不能走在 `walkable: false` 的地面上。
 - `ground_types` 里可写通用字段 `move`（减速，移速倍率 `0 < move ≤ 1`）和 `hazard`（致死，`{"trigger": "trigger_hurt", "damage": 500, "damagetype": 16384}`；原版参考 `c3m1_plankcountry` 的 `death_trigger`）。标了 `hazard` 的地面上方必须被对应伤害触发区盖满（`kit verify` H1）。
+
+H1 保持每个 XY 的真实竖直截面 `hi_z > z+4u` 且 `lo_z <= z+36u` 的触及语义和 98% 阈值，不要求高度带每层填满。通过裁剪真实凸体到该高度带后求投影计算，禁止整个凸体投影加 AABB 高度。H2 用完整水柱凸体差集核验真实 contents，任何超出 0.001u 数值误差的剩余空间是缺口，不用平均水体积判过。仅支持有限凸 BSP 世界水刷与可完整三角化的分区（扣洞），复杂/运行水实体与过量差集明确未覆盖。实际移速、游水、伤害、淹死仍待运行；move 的合法值不是移速倍率实测。
 - 离路线 25 m 以内的结构体至少要是外立面级。
 - 范围内的刷怪口不能在结构体里，离路线至少 15 m；范围外的刷怪口，35 m 内要有感染者能翻的封路。
 - `links` 的门点和结构体文件里那扇门的位置相差不超过 0.5 m。
