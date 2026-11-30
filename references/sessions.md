@@ -11,6 +11,7 @@
 ## 有哪些会话
 
 - **总控**：同一时间只有一个，上下文满了换新的接班。做 P0–P4 和 D0；之后待命：开第一批设计①，处理没有线认领的问题（规划、待决定列表、跨关），把 Kit 的问题成批告诉用户，回答用户“现在整体怎样”。不做任何 D、G 步骤的活，不读其他会话的对话记录。
+  收到任何阶段的用户意见，按 [feedback.md](feedback.md) 核实、分类、派工、审核，不替执行线排查。
 - **每关的段会话**：设计线三段、生成线三段，每段一个会话，两个接力点之间。
 - **修订会话**（按需）：设计线结束后，别人交回这一关设计的问题时开。
 - **子 agent**：在会话内部派，只交回给派它的会话，见 [subagents.md](subagents.md)。
@@ -51,6 +52,8 @@
 KB 接班入口统一为 `kit kb list --step <当前步骤>`（步骤未知时 `kit kb list`）及 `kit kb search/show`。机制实施前读相关完整条目。接班还须读 status 链接的 `kb_records`，其中有实际元素/机制的采用 hash、方式、满足前提和共用实现的消费者；旧版本可 `kit kb show <id> --hash <hash> --record <产物路径>` 检索。ack 不能清除采用内容变动/删除/撤回的对象复核。旧项目无记录时明确未建立追溯，不补造引用。
 
 ## 问题登记
+
+用户意见先按 [feedback.md](feedback.md) 核实、分类和确定处理顺序，再用下面的现有清单登记。
 
 - **设计交出去的**：用 Kit 的 `followups.json`（kit spec 生成）。生成线关掉交给它的项，写 `design/detail/L<nn>/followups.closed.json`。交给用户的项不能这样关。
 - **生成线交回设计的**：写 `work/L<nn>/gaps.json`，字段见 [D7](steps/D7-handoff.md)，另加 status。
