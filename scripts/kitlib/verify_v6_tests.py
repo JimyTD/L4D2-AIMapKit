@@ -114,6 +114,26 @@ class SurfaceLineTests(unittest.TestCase):
         self.assertTrue(any(f["check"] == "A6" and f["severity"] == "FAIL" for f in audit([row]).findings))
 
 
+class TriggerFamilyTests(unittest.TestCase):
+    def test_trigger_does_not_block_but_body_still_must_and_unknown_uncovered(self):
+        design = SimpleNamespace(objects=lambda: [("yard/object/-/gate", "yard", {"id": "gate", "blocks": True}, np.zeros(3), None)])
+        def brush(cls, name, **raw):
+            return {"id": name, "kind": "brush", "model": None, "origin": np.zeros(3),
+                    "raw": {"classname": cls, "targetname": name, **raw}, "parse_support": "convex_brush",
+                    "configuration": capabilities.configuration({"classname": cls, **raw}),
+                    "collision_shapes": [solid((0, 0, 0), (10, 10, 10))]}
+        for cls in ("trigger_once", "trigger_multiple", "trigger_hurt", "info_changelevel"):
+            with self.subTest(cls=cls):
+                body = brush("func_brush", "yard-gate", solidity="2")
+                trigger = brush(cls, "yard-gate_touch")
+                self.assertFalse(any(f["check"] == "A5" for f in audit([body, trigger], design).findings))
+                body["configuration"] = capabilities.configuration({"classname": "func_brush", "solidity": "1"})
+                r = audit([body, trigger], design)
+                self.assertEqual(len([f for f in r.findings if f["check"] == "A5"]), 1)
+        unknown = brush("unknown_brush_fixture", "yard-gate_near")
+        self.assertTrue(audit([unknown], design).coverage["A5"])
+
+
 def run():
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromModule(__import__(__name__)))
     return 0 if result.wasSuccessful() else 1

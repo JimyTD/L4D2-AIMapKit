@@ -265,7 +265,7 @@ def check(c, md, design):
                     rep.uncovered("A5", row["id"], cfg.get("reason", "brush/blocker 配置未覆盖"))
                 elif row["parse_support"] not in ("convex_brush", "blocker_box"):
                     rep.uncovered("A5", row["id"], "brush/blocker 真实几何未覆盖")
-                elif requirement.get("blocks") is True and not cfg.get("player"):
+                elif requirement.get("blocks") is True and cfg.get("collision_mode") != "trigger" and not cfg.get("player"):
                     rep.add("A5", f"{key} 要求挡玩家但 brush/blocker 配置不挡玩家", "阻挡按对应对象配置核验。", "落实已有阻挡要求。", key=key)
             # BSP spawners do not prove the spawned item's runtime capability.
             # Keep these omissions visible instead of reporting no pickup objects.
