@@ -1343,8 +1343,8 @@ class Walker:
 
 def build_region(design, c):
     """Where the walk may go: the design route as a corridor walk_corridor_m wide each side, every built space of the
-    structures (grown 48 units), the start and end, and the must-reach points joined to the nearest route point."""
-    from shapely.geometry import LineString, Point as P
+    structures (grown 48 units), the start and end, must-reach connections, and usable objects' designed ground."""
+    from shapely.geometry import LineString, Point as P, Polygon
     from shapely.ops import unary_union
     import shapely
     w = float(c.dec("walk_corridor_m")) / 0.0254
@@ -1368,8 +1368,46 @@ def build_region(design, c):
         rp = design.room_point(which)
         if rp:
             parts.append(P(rp[1][:2]).buffer(w))
+    # Only areas containing an I1 object are expanded. Keep holes and area boundaries;
+    # ground geometry enlarges the search domain, never supplies collision or reachability.
+    objects = {}
+    for key, owner, o, p, lv in design.objects():
+        if needs_use(o) and owner in design.areas:
+            objects.setdefault(owner, []).append(key)
+    if objects:
+        surfaces = {g["id"]: g for g in c.dec("ground_types")}
+        xy = lambda x, y: ((x - design.ox) / 0.0254, (y - design.oy) / 0.0254)  # noqa: E731
+        for owner, keys in objects.items():
+            data = design.areas[owner]["data"]
+            try:
+                boundary = Polygon([xy(x, y) for x, y in data["area"]])
+                ground = []
+                for g in data.get("ground", []):
+                    surface = surfaces.get(g.get("surface"))
+                    if surface is None:
+                        raise ValueError(f"未知 ground surface {g.get('surface')}")
+                    if surface.get("walkable") is not True:
+                        continue
+                    for poly in g.get("polys", []):
+                        shell = poly["shell"] if isinstance(poly, dict) else poly
+                        holes = poly.get("holes", []) if isinstance(poly, dict) else []
+                        pg = Polygon([xy(x, y) for x, y in shell],
+                                     [[xy(x, y) for x, y in ring] for ring in holes])
+                        if not pg.is_valid:
+                            raise ValueError("可走 ground 几何无效")
+                        ground.append(pg)
+                if not boundary.is_valid or boundary.is_empty or not ground:
+                    raise ValueError("缺有效开放区边界或明确可走的 ground")
+                walkable = unary_union(ground).intersection(boundary)
+                # Bound this extension to 150k XY columns (12u grid); no whole-map fallback.
+                if walkable.is_empty or walkable.area / Walker.GRID ** 2 > 150000:
+                    raise ValueError("可走 ground 为空或超过物件范围扩展的 150000 网格列支持上限")
+                parts.append(walkable)
+            except (ValueError, KeyError, TypeError, shapely.errors.GEOSException) as exc:
+                for key in keys:
+                    c.rep.uncovered("I1", key, f"物件所在开放区 {owner} 的设计可走范围未覆盖：{exc}")
     if not parts:
-        return (lambda x, y: True), None
+        return (lambda x, y: not objects), None
     reg = unary_union(parts)
     shapely.prepare(reg)
     return (lambda x, y: bool(shapely.contains_xy(reg, x, y))), reg
