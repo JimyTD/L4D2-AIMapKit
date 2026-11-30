@@ -56,7 +56,7 @@ def rule_version(cid):
         dependencies += ["vlogic.py", "fmt.py"]
     if group == "supply":
         dependencies += ["fmt.py"]
-    if cid in ("A5", "A6", "A7"):
+    if cid in ("A5", "A6", "A7", "P3"):
         dependencies += ["capabilities.py"]
     if cid in ("H1", "H2", "H3"):
         dependencies += ["watercheck.py"]
