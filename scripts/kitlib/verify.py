@@ -2210,10 +2210,9 @@ SUPPLY_FGD_MODELS = {
     "weapon_grenade_launcher": "models/w_models/weapons/w_grenade_launcher.mdl",
     "weapon_scavenge_item_spawn": "models/props_junk/gascan001a.mdl",
     "weapon_spawn": "models/w_models/Weapons/w_rifle_m16a2.mdl",
-    "weapon_melee_spawn": "models/weapons/melee/w_fireaxe.mdl",
     "weapon_ammo_spawn": "models/props/terror/ammo_stack.mdl",
 }
-SUPPLY_PLACEMENT_ENTITIES = set(SUPPLY_FGD_MODELS) | {"weapon_item_spawn", "upgrade_spawn"}
+SUPPLY_PLACEMENT_ENTITIES = set(SUPPLY_FGD_MODELS) | {"weapon_item_spawn", "upgrade_spawn", "weapon_melee_spawn"}
 SUPPLY_PHYSICS_CAPABLE = SUPPLY_PLACEMENT_ENTITIES - {
     "weapon_item_spawn", "upgrade_ammo_explosive", "upgrade_ammo_incendiary", "upgrade_laser_sight"
 }
@@ -2261,6 +2260,38 @@ def check_supply(c, md, design):
                     f"在设计点位 {r_u:.0f} u 内放齐对应类名的补给实体并设好 count（当前附近：{found}）。", key=key, where=p)
 
 
+def melee_model(md, e):
+    """Resolve the selected melee script's third-person model, without guessing a random selection."""
+    import re
+    import vlogic
+    from srctools import Keyvalues
+    from srctools.keyvalues import KeyValError
+    name = (e["melee_weapon"] or "").strip().lower()
+    if not name:
+        f = vlogic.fgd()
+        if f is None or "weapon_melee_spawn" not in f.entities:
+            return None, "缺 melee_weapon 且无法读取 FGD 默认值"
+        name = str(f["weapon_melee_spawn"].kv["melee_weapon"].default).strip().lower()
+    if name in ("any", "random"):
+        return None, f"melee_weapon={name} 为随机选择，无法确定世界模型"
+    if "," in name:
+        return None, f"melee_weapon={name} 包含多个名称，无法确定世界模型"
+    if not re.fullmatch(r"[a-z0-9_]+", name):
+        return None, f"melee_weapon={name!r} 不是可解析的单个脚本名称"
+    path = f"scripts/melee/{name}.txt"
+    data = md.content.read(path)
+    if data is None:
+        return None, f"melee_weapon={name} 的脚本 {path} 不存在或未覆盖"
+    try:
+        kv = Keyvalues.parse(data.decode("utf-8-sig"), path).find_key("MeleeWeaponData")
+        model = kv["playermodel", ""].strip()
+    except (ValueError, LookupError, UnicodeError, KeyValError) as exc:
+        return None, f"近战脚本 {path} 无法解析：{exc}"
+    if not model.lower().endswith(".mdl"):
+        return None, f"近战脚本 {path} 缺有效 playermodel 世界模型"
+    return model, ""
+
+
 def check_supply_support(c, md, design):
     """S2: every weapon/supply/upgrade spawn entity must rest on a real visible surface (floor, table, shelf, crate),
     not floating or sunk. Physics drop (spawnflags & 1 on FGD-capable classes) only relaxes floating when a real
@@ -2294,8 +2325,17 @@ def check_supply_support(c, md, design):
         cls = e["classname"].lower()
         o = vmap.vec(e["origin"])
         M = vmap.rot(e["angles"] or "0 0 0")
-        mdl_key = e["model"] if (e["model"] or "").lower().endswith(".mdl") else SUPPLY_FGD_MODELS.get(cls)
+        if cls == "weapon_melee_spawn":
+            mdl_key, reason = melee_model(md, e)
+            if reason:
+                rep.uncovered("S2", str(ent_ref(e)) + " @ " + e["origin"], reason)
+                continue
+        else:
+            mdl_key = e["model"] if (e["model"] or "").lower().endswith(".mdl") else SUPPLY_FGD_MODELS.get(cls)
         mi = md.content.model(mdl_key) if mdl_key else None
+        if cls == "weapon_melee_spawn" and not (mi and "broken" not in mi and mi.get("mesh") and len(mi["mesh"][1])):
+            rep.uncovered("S2", str(ent_ref(e)) + " @ " + e["origin"], f"近战世界模型 {mdl_key} 无可解析可见网格，无法计算底面")
+            continue
         mesh_obj = None
         if mi and "broken" not in mi and mi.get("mesh") and len(mi["mesh"][1]):
             V, T = mi["mesh"]
