@@ -16,6 +16,85 @@ import vmap
 import verify
 import numpy as np
 import checkcontract
+import watercheck
+
+
+class WaterPartitionTests(unittest.TestCase):
+    def concave(self):
+        from shapely.geometry import Polygon
+        angles = np.arange(24) * 2 * np.pi / 24
+        radii = np.random.default_rng(42).uniform(.5, 10, 24)
+        return Polygon(np.c_[radii * np.cos(angles), radii * np.sin(angles)])
+
+    def footprint(self, prisms):
+        from shapely.geometry import MultiPoint
+        from shapely.ops import unary_union
+        return unary_union([MultiPoint(p.vertices()[:, :2]).convex_hull for p in prisms])
+
+    def box(self, lo, hi):
+        lo, hi = np.array(lo), np.array(hi)
+        return vmap.Solid(vmap.axial(lo, hi), lo, hi, watercheck.WATER, {})
+
+    def test_concave_polygon_old_gap_now_covered(self):
+        from shapely.ops import triangulate, unary_union
+        poly = self.concave()
+        old = unary_union([t for t in triangulate(poly) if poly.covers(t)])
+        self.assertGreater(poly.difference(old).area, 1)
+        prisms = watercheck.column_prisms(poly, 0, 10)
+        # Solid vertices retain the existing .001u rounding; compare triangulation
+        # itself at the strict area tolerance and rebuilt solids at that rounding.
+        import shapely
+        cover = unary_union(list(shapely.constrained_delaunay_triangles(poly).geoms))
+        self.assertLessEqual(poly.symmetric_difference(cover).area, watercheck.ERROR_U ** 2)
+        self.assertLess(poly.symmetric_difference(self.footprint(prisms)).area, poly.length * watercheck.ERROR_U)
+        self.assertFalse(watercheck.missing_column(poly, 0, 10, [self.box((-10, -10, 0), (10, 10, 10))]))
+
+    def test_holes_and_disconnected_polygons(self):
+        from shapely.geometry import Polygon, MultiPolygon
+        hole = Polygon([(0, 0), (10, 0), (10, 10), (0, 10)],
+                       [[(3, 3), (7, 3), (7, 7), (3, 7)]])
+        prisms = watercheck.column_prisms(hole, 0, 10)
+        self.assertLessEqual(hole.symmetric_difference(self.footprint(prisms)).area, watercheck.ERROR_U ** 2)
+        waters = [self.box((0, 0, 0), (3, 10, 10)), self.box((7, 0, 0), (10, 10, 10)),
+                  self.box((3, 0, 0), (7, 3, 10)), self.box((3, 7, 0), (7, 10, 10))]
+        self.assertFalse(watercheck.missing_column(hole, 0, 10, waters))
+        other = Polygon([(20, 0), (22, 0), (22, 2), (20, 2)])
+        poly = MultiPolygon([hole, other])
+        self.assertLessEqual(poly.symmetric_difference(self.footprint(watercheck.column_prisms(poly, 0, 10))).area,
+                             watercheck.ERROR_U ** 2)
+
+    def test_invalid_and_limits_remain_unsupported(self):
+        from shapely.geometry import Polygon
+        with self.assertRaisesRegex(watercheck.UnsupportedGeometry, "几何无效"):
+            watercheck.column_prisms(Polygon([(0, 0), (10, 10), (0, 10), (10, 0)]), 0, 10)
+        angles = np.arange(4100) * 2 * np.pi / 4100
+        huge = Polygon(np.c_[100 * np.cos(angles), 100 * np.sin(angles)])
+        with self.assertRaisesRegex(watercheck.UnsupportedGeometry, "4096"):
+            watercheck.column_prisms(huge, 0, 10)
+        with self.assertRaisesRegex(watercheck.UnsupportedGeometry, "64"):
+            watercheck.cell(np.tile([1, 0, 0, 10], (65, 1)))
+
+    def test_real_column_gaps_still_fail(self):
+        from shapely.geometry import Polygon
+        poly = Polygon([(0, 0), (10, 0), (10, 10), (0, 10)])
+        for waters in ([], [self.box((0, 0, 0), (10, 10, 4)), self.box((0, 0, 6), (10, 10, 10))],
+                       [self.box((0, 0, 0), (9, 10, 10))]):
+            self.assertTrue(watercheck.missing_column(poly, 0, 10, waters))
+
+    def test_h2_reports_gap_failure(self):
+        for width, expected in ((10, "pass"), (9, "fail")):
+            shape = self.box((0, 0, 0), (width, 10, 10))
+            brush = SimpleNamespace(contents=SimpleNamespace(value=watercheck.WATER))
+            md = SimpleNamespace(bsp=SimpleNamespace(ents=SimpleNamespace(spawn=object())),
+                                 _brush_lists=lambda: ([brush], []), _brush_solid=lambda br, src: shape)
+            rep = verify.Report()
+            ctx = SimpleNamespace(rep=rep, dec=lambda key: [{"id": "water", "requires_water": True}])
+            design = SimpleNamespace(ox=0, oy=0, areas={"area": {"data": {"ground": [
+                {"id": "ground", "surface": "water", "water": {"bottom_m": 0, "surface_m": .254},
+                 "polys": [[(0, 0), (.254, 0), (.254, .254), (0, .254)]]}]}}})
+            watercheck.check(ctx, md, design)
+            self.assertEqual(checkcontract.result("H2", rep)["state"], expected)
+            self.assertEqual(checkcontract.result("H3", rep)["state"], "pending_runtime")
 
 
 class FilterTests(unittest.TestCase):

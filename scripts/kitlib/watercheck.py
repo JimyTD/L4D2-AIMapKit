@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import numpy as np
 from shapely.geometry import MultiPoint, Polygon
-from shapely.ops import triangulate, unary_union
+from shapely.ops import unary_union
 
 import vmap
 
@@ -72,12 +72,21 @@ def subtract(a, b):
 
 
 def column_prisms(poly, bottom, surface):
-    if not poly.is_valid or poly.is_empty or not np.isfinite([bottom, surface]).all():
+    if poly.geom_type not in ("Polygon", "MultiPolygon") or not poly.is_valid or poly.is_empty or not np.isfinite([bottom, surface]).all():
         raise UnsupportedGeometry("水柱分区几何无效")
-    triangles = [t for t in triangulate(poly) if poly.covers(t)]
+    import shapely
+    from shapely.errors import GEOSException
+    if not hasattr(shapely, "constrained_delaunay_triangles"):
+        raise UnsupportedGeometry("当前 Shapely 不支持约束三角化（需 2.1+ 与 GEOS 3.10+）")
+    try:
+        triangles = list(shapely.constrained_delaunay_triangles(poly).geoms)
+    except (GEOSException, shapely.errors.UnsupportedGEOSVersionError) as exc:
+        raise UnsupportedGeometry(f"约束三角化不支持：{exc}") from exc
     cover = unary_union(triangles)
-    if poly.difference(cover).area > ERROR_U ** 2:
-        raise UnsupportedGeometry("带洞/凹分区无法完整三角化")
+    if poly.symmetric_difference(cover).area > ERROR_U ** 2:
+        raise UnsupportedGeometry("约束三角化无法完整覆盖分区")
+    if len(triangles) > MAX_CELLS:
+        raise UnsupportedGeometry("水柱剖分超过 4096 个单元")
     out = []
     for t in triangles:
         xy = np.array(t.exterior.coords)[:3]
