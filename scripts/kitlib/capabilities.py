@@ -178,7 +178,8 @@ def surface_gaps(mesh, shapes, tolerance):
         return [], float("inf"), 0
     gaps, covered = [], 0
     for p in P:
-        hits = vmap.axis_hits(V, T, p.reshape(1, 3), 2)[0]
+        line = p.reshape(1, 3) + vmap.JITTER
+        hits = vmap.axis_hits(V, T, line, 2)[0]
         z = np.unique(np.round(hits[np.isfinite(hits)], 3))
         # Ascending pairs: the second crossing is a top. Open/ambiguous mesh isn't
         # inferred from a whole-model box; leave those surfaces unsupported.
@@ -192,10 +193,10 @@ def surface_gaps(mesh, shapes, tolerance):
             continue
         covered += 1
         for s in shapes:
-            spans = vmap.solid_spans(s, p.reshape(1, 3) - vmap.JITTER, 2)[0]
+            spans = vmap.solid_spans(s, p.reshape(1, 3), 2)[0]
             for lo, hi in spans:
                 if lo <= p[2] + tolerance and hi >= p[2] - tolerance and hi > p[2] + tolerance:
-                    gaps.append({"xy": p[:2].tolist(), "visible_z": float(p[2]), "collision_z": float(hi)})
+                    gaps.append({"xy": line[0, :2].tolist(), "visible_z": float(p[2]), "collision_z": float(hi)})
     radius = float(np.max(np.linalg.norm(upper[:, :, :2] - upper.mean(1)[:, None, :2], axis=2)))
     return gaps, radius, covered
 

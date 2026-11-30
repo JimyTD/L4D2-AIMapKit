@@ -89,6 +89,31 @@ class StockPlacementTests(unittest.TestCase):
             self.assertTrue(any(f["check"] == "P3" and f["severity"] == "FAIL" for f in r.findings))
 
 
+class SurfaceLineTests(unittest.TestCase):
+    def test_rotated_upper_seam_is_not_exposed_lower_table(self):
+        import vmap
+        lower = cube_mesh((0, 0, 0), (40, 40, 30))
+        upper = cube_mesh((40 / 3, 0, 100), (40 / 3 + 50, 40, 104))
+        rotation = vmap.rot((0, 315, 0))
+        mesh = (np.vstack([lower[0], upper[0]]) @ rotation, np.vstack([lower[1], upper[1] + 8]))
+        mi = {"pieces": [lower[0], cube_mesh((40 / 3, 0, 0), (40 / 3 + 50, 40, 104))[0]]}
+        shapes = vmap.model_solids(mi, np.zeros(3), rotation, {})
+        # Original unshifted ray lies exactly on the upper mesh seam and misses it;
+        # its shifted partner sees the upper surface, so the lower one is hidden.
+        p = mesh[0][mesh[1][10]].mean(0).reshape(1, 3)
+        raw = vmap.axis_hits(*mesh, p, 2)[0]
+        shifted = vmap.axis_hits(*mesh, p + vmap.JITTER, 2)[0]
+        self.assertLess(np.nanmax(raw), 100)
+        self.assertGreater(np.nanmax(shifted), 100)
+        gaps, _, samples = capabilities.surface_gaps(mesh, shapes, 2)
+        self.assertFalse(gaps)
+        self.assertGreater(samples, 0)
+
+    def test_real_full_box_over_table_still_fails(self):
+        row = model_row("BSP")
+        self.assertTrue(any(f["check"] == "A6" and f["severity"] == "FAIL" for f in audit([row]).findings))
+
+
 def run():
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromModule(__import__(__name__)))
     return 0 if result.wasSuccessful() else 1
