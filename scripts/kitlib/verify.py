@@ -2381,6 +2381,62 @@ def check_supply_support(c, md, design):
                     key=key, where=o, entity=ent_ref(e), extra={"gap": round(float(gap), 1) if gap is not None else None})
 
 
+def survivor_filter(md, name, stack=()):
+    """Initial FGD activator filter result for all survivors: True, False, or unknown.
+
+    Survivor team is 2 and classname is player. Runtime targetnames are not
+    inferable from the BSP; only an unrestricted name pattern is provable.
+    """
+    key = name.lower()
+    if key in stack:
+        return None, f"过滤器 {name} 循环引用"
+    matches = md.by_name.get(key, [])
+    if len(matches) != 1:
+        return None, f"过滤器 {name} {'找不到' if not matches else '多个同名'}"
+    ent = matches[0]
+    cls = ent["classname"].lower()
+    try:
+        negated = int(ent["Negated"] or 0)
+        if negated not in (0, 1):
+            raise ValueError("Negated 必须为 0/1")
+        if cls == "filter_activator_team":
+            team = int(ent["filterteam"] or 2)
+            if team not in (2, 3):
+                raise ValueError("filterteam 不是 FGD 的 2/3")
+            result = team == 2
+        elif cls == "filter_activator_class":
+            pattern = ent["filterclass"].lower()
+            if not pattern or "?" in pattern or "[" in pattern or ("*" in pattern and not (pattern.endswith("*") and pattern.count("*") == 1)):
+                raise ValueError("filterclass 为空或匹配方式无法静态判定")
+            result = "player".startswith(pattern[:-1]) if pattern.endswith("*") else pattern == "player"
+        elif cls == "filter_activator_name":
+            if ent["filtername"] != "*":
+                return None, f"过滤器 {name} 的生还者运行 targetname 无法静态判定"
+            result = True
+        elif cls == "filter_multi":
+            mode = int(ent["filtertype"] or 0)
+            if mode not in (0, 1):
+                raise ValueError("filtertype 必须为 0/1")
+            children = [ent[f"Filter{i:02d}"] for i in range(1, 11) if ent[f"Filter{i:02d}"]]
+            if not children:
+                raise ValueError("filter_multi 缺子过滤器")
+            values, unknown = [], []
+            for child in children:
+                value, why = survivor_filter(md, child, stack + (key,))
+                if value is None:
+                    unknown.append(why)
+                else:
+                    values.append(value)
+            if unknown:
+                return None, "；".join(unknown)
+            result = all(values) if mode == 0 else any(values)
+        else:
+            return None, f"过滤器 {name} 类型 {cls} 无法静态判定"
+    except ValueError as exc:
+        return None, f"过滤器 {name} 键值无法静态判定：{exc}"
+    return (not result if negated else result), ""
+
+
 def check_hazard(c, md, design):
     """H1 uses true vertical touch geometry, retaining the existing 4/36u and 98% semantics."""
     from shapely.geometry import Polygon
@@ -2418,8 +2474,12 @@ def check_hazard(c, md, design):
                     unknown.append("伤害实体缺可解析 brush 模型")
             for ent, shapes in groups:
                 if ent["filtername"]:
-                    unknown.append("伤害对象过滤器需要独立证据")
-                    continue
+                    affects, reason = survivor_filter(md, ent["filtername"])
+                    if affects is None:
+                        unknown.append(reason)
+                        continue
+                    if not affects:
+                        continue
                 try:
                     flags = int(ent["spawnflags"] or 1)
                     damage = float(ent["damage"] or 0)
