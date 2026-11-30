@@ -44,6 +44,8 @@ class StockSurfaceTests(unittest.TestCase):
     def test_matching_surfaces_no_warning(self):
         row = model_row("game_archive_source_unconfirmed", shapes=[solid((0, 0, 28), (40, 40, 30))])
         self.assertFalse(any(f["check"] == "A6" for f in audit([row]).findings))
+        row["model_source_detail"] = {"kind": "unknown"}
+        self.assertTrue(audit([row]).coverage["A6"])
 
 
 class StockPlacementTests(unittest.TestCase):

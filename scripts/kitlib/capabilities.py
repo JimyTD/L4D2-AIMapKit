@@ -455,12 +455,12 @@ def check(c, md, design):
             rep.object_checked("A6", row["id"])
             gaps, radius, samples = surface_gaps(mesh, row["collision_shapes"], float(c.dec("ground_snap_tol_u")))
             row["surface_sample_radius_u"] = radius
+            source = model_provenance(row.get("model_source_detail"))
+            if source == "unknown":
+                rep.uncovered("A6", row["id"], "模型实际来源无法确认，表面判定未覆盖；保留采样证据")
             if gaps:
-                source = model_provenance(row.get("model_source_detail"))
                 row["surface_gap_samples"] = gaps[:8]
-                if source == "unknown":
-                    rep.uncovered("A6", row["id"], "模型实际来源无法确认，表面差异未覆盖；保留采样证据")
-                else:
+                if source != "unknown":
                     stock = source == "stock_archive"
                     rep.add("A6", f"{row['id']} 可见局部台面上方被本体碰撞盖住",
                             "原版简化碰撞与外观不一致，保持原版" if stock else "整盒碰撞会令玩家悬在可见台面上方。",
