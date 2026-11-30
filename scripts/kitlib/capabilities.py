@@ -28,6 +28,115 @@ def model_provenance(detail):
     return "unknown"
 
 
+def card_topology(mesh):
+    """Weld render seams, count open edges and reject any closed component.
+
+    Opposite-facing duplicate card triangles are one geometric face. Components
+    share edges, so touching a card at one vertex cannot hide a closed trunk.
+    """
+    V, T = mesh
+    _, weld = np.unique(np.round(V, 5), axis=0, return_inverse=True)
+    faces = np.unique(np.sort(weld[T], axis=1), axis=0)
+    faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2])]
+    parents = list(range(len(faces)))
+    def root(i):
+        while parents[i] != i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+    edges = {}
+    for i, face in enumerate(faces):
+        for a, b in ((face[0], face[1]), (face[1], face[2]), (face[0], face[2])):
+            ids = edges.setdefault((int(a), int(b)), [])
+            if ids:
+                parents[root(i)] = root(ids[0])
+            ids.append(i)
+    components = {root(i) for i in range(len(faces))}
+    nonclosed = {root(ids[0]) for ids in edges.values() if len(ids) != 2}
+    # Peel boundary faces: an open card sharing an edge with a closed trunk must
+    # not make the trunk disappear into an apparently open whole component.
+    from collections import deque
+    counts = {edge: len(ids) for edge, ids in edges.items()}
+    face_edges = [[] for _ in faces]
+    for edge, ids in edges.items():
+        for i in ids:
+            face_edges[i].append(edge)
+    active = set(range(len(faces)))
+    queue = deque(ids[0] for ids in edges.values() if len(ids) == 1)
+    while queue:
+        i = queue.popleft()
+        if i not in active:
+            continue
+        active.remove(i)
+        for edge in face_edges[i]:
+            counts[edge] -= 1
+            if counts[edge] == 1:
+                queue.extend(j for j in edges[edge] if j in active)
+    return {"open_edges": sum(len(ids) == 1 for ids in edges.values()),
+            "closed_components": len(components - nonclosed), "components": len(components),
+            "closed_core_faces": len(active), "weld_decimals": 5, "faces": len(faces)}
+
+
+def foliage_evidence(content, mi, skin):
+    """Confirm alpha parameters for every rendered triangle's selected skin slot."""
+    from pathlib import PurePosixPath
+    from srctools.vmt import Material
+    from srctools.filesys import VirtualFileSystem
+    cache = mi.setdefault("foliage_evidence_cache", {})
+    if skin in cache:
+        return cache[skin]
+    evidence = {"eligible": False, "materials": [], "reason": None}
+    cache[skin] = evidence
+    mesh, slots, skins = mi.get("mesh"), mi.get("mesh_material_slots"), mi.get("material_skins", [])
+    if mesh is None or slots is None or not len(mesh[1]) or len(slots) != len(mesh[1]) or not 0 <= skin < len(skins):
+        evidence["reason"] = "默认渲染三角面与所选 skin 材质映射无法确认"
+        return evidence
+    evidence.update(card_topology(mesh))
+    for slot in np.unique(slots):
+        rec = {"slot": int(slot), "path": None, "alpha": False}
+        evidence["materials"].append(rec)
+        if not 0 <= slot < len(skins[skin]):
+            evidence["reason"] = "渲染三角面材质槽无法确认"
+            continue
+        tex = skins[skin][slot]
+        for folder in mi.get("material_folders", []):
+            path = str(PurePosixPath("materials", folder, tex).with_suffix(".vmt")).lower()
+            data = content.read(path)
+            if data:
+                rec["path"] = path
+                break
+        else:
+            evidence["reason"] = "渲染材质缺失，不能证明纯枝叶"
+            continue
+        try:
+            mat = Material.parse(data.decode("utf-8-sig").splitlines(keepends=True), path)
+            # Read includes through the same map/game resolver; retain their input
+            # fingerprints. apply_patches supplies the library's recursion bound.
+            files, todo = {path: data}, [mat]
+            while todo:
+                item = todo.pop()
+                if item.shader.casefold() == "patch":
+                    include = item["include"].replace("\\", "/").lower()
+                    if include not in files:
+                        incdata = content.read(include)
+                        if not incdata:
+                            raise ValueError("patch include 缺失")
+                        files[include] = incdata
+                        todo.append(Material.parse(incdata.decode("utf-8-sig").splitlines(keepends=True), include))
+            mat = mat.apply_patches(VirtualFileSystem(files))
+            for flag in ("$alphatest", "$translucent"):
+                rec[flag] = str(mat.get(flag, "0"))
+            rec["alpha"] = any(float(rec[flag]) != 0 for flag in ("$alphatest", "$translucent"))
+        except Exception as exc:
+            rec["reason"] = f"材质参数无法确认：{type(exc).__name__}: {exc}"
+            evidence["reason"] = rec["reason"]
+    evidence["eligible"] = (not evidence["reason"] and bool(evidence["materials"])
+                            and all(m["alpha"] for m in evidence["materials"])
+                            and evidence["open_edges"] > 0 and evidence["closed_components"] == 0
+                            and evidence["closed_core_faces"] == 0)
+    return evidence
+
+
 def number(raw, key, default=0):
     value = float(raw.get(key.lower(), default) or default)
     if not math.isfinite(value):
@@ -134,6 +243,10 @@ def populate(md, row):
     if mi.get("mesh") is not None:
         V, T = mi["mesh"]
         row["mesh"] = (V @ row["rotation"] + row["origin"], T)
+        try:
+            row["foliage_evidence"] = foliage_evidence(md.content, mi, int(number(r, "skin")))
+        except (ValueError, TypeError) as exc:
+            row["foliage_evidence"] = {"eligible": False, "reason": "skin 无法解释：" + str(exc)}
     src = {"object": row["id"], "model": mdl}
     if mi.get("pieces"):
         row["phy_shapes"] = vmap.model_solids(mi, row["origin"], row["rotation"], src)
@@ -306,7 +419,14 @@ def check(c, md, design):
         planar = np.linalg.matrix_rank(V[np.unique(T)] - V[np.unique(T)].mean(0), tol=.05) < 3
         # Planar stickers/surface decoration are a geometry-backed exception. No
         # general size/name/furniture exemption, blocks=false/vault do not disable it.
-        collision_required = not planar
+        foliage = row.get("foliage_evidence", {}).get("eligible", False)
+        collision_required = not planar and (not foliage or requirement.get("blocks") is True)
+        if foliage:
+            rep.add("A5", f"{row['id']} 纯枝叶卡片不默认要求碰撞",
+                    "全部渲染三角面使用 alpha test 或半透明材质，焊接网格有开放边且没有闭合实体部分。",
+                    "保持枝叶可进入；明确挡路要求仍核验本体及已关联阻挡。", severity="WARN",
+                    key=key, where=row["origin"], entity={"model": row["model"]},
+                    extra={"foliage_evidence": row["foliage_evidence"]})
         alternatives, association = replacement_shapes(row, rows, owner, requirement.get("id"))
         row["replacement_evidence"] = association
         if alternatives and not row.get("collision_shapes"):

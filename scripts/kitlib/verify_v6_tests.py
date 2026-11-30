@@ -134,6 +134,85 @@ class TriggerFamilyTests(unittest.TestCase):
         self.assertTrue(audit([unknown], design).coverage["A5"])
 
 
+class FoliageTests(unittest.TestCase):
+    @staticmethod
+    def cards():
+        return (np.array([[0, 0, 0], [10, 0, 0], [10, 0, 10], [0, 0, 10],
+                          [5, -5, 1], [5, 5, 1], [5, 5, 9], [5, -5, 9]], float),
+                np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]]))
+
+    def evidence(self, mesh=None, slots=None, files=None, skin=0):
+        mesh = mesh if mesh is not None else self.cards()
+        mi = {"mesh": mesh, "mesh_material_slots": np.zeros(len(mesh[1]), int) if slots is None else slots,
+              "material_skins": [["leaves", "trunk"], ["trunk", "leaves"]], "material_folders": ["fixture"]}
+        files = files if files is not None else {
+            "materials/fixture/leaves.vmt": b'VertexLitGeneric { "$alphatest" "1" }',
+            "materials/fixture/trunk.vmt": b'VertexLitGeneric { "$alphatest" "0" }'}
+        return capabilities.foliage_evidence(SimpleNamespace(read=lambda p: files.get(p)), mi, skin)
+
+    def report(self, evidence, mesh=None, blocks=False):
+        row = model_row(mesh=mesh if mesh is not None else self.cards(), shapes=[], solid="0", targetname="yard-plant")
+        row["foliage_evidence"] = evidence
+        design = SimpleNamespace(objects=lambda: [("yard/object/-/plant", "yard", {"id": "plant", "blocks": blocks}, np.zeros(3), None)])
+        return audit([row], design)
+
+    def test_alpha_open_cards_warn_and_explicit_blocks_still_fail(self):
+        ev = self.evidence()
+        self.assertTrue(ev["eligible"])
+        self.assertGreater(ev["open_edges"], 0)
+        r = self.report(ev)
+        self.assertEqual({f["severity"] for f in r.findings if f["check"] == "A5"}, {"WARN"})
+        self.assertTrue(any(f["check"] == "A5" and f["severity"] == "FAIL" for f in self.report(ev, blocks=True).findings))
+
+    def test_opaque_triangle_closed_trunk_even_alpha_and_selected_opaque_skin_fail(self):
+        for ev in (self.evidence(slots=np.array([0, 0, 0, 1])), self.evidence(skin=1)):
+            self.assertFalse(ev["eligible"])
+            self.assertTrue(any(f["check"] == "A5" and f["severity"] == "FAIL" for f in self.report(ev).findings))
+        cards, trunk = self.cards(), cube_mesh((20, 0, 0), (30, 10, 20))
+        mesh = (np.vstack([cards[0], trunk[0]]), np.vstack([cards[1], trunk[1] + len(cards[0])]))
+        ev = self.evidence(mesh)
+        self.assertGreater(ev["closed_components"], 0)
+        self.assertFalse(ev["eligible"])
+        self.assertTrue(any(f["check"] == "A5" and f["severity"] == "FAIL" for f in self.report(ev, mesh).findings))
+        # An alpha card shares a trunk edge, opening the whole connected component.
+        # Boundary peeling still reveals the closed trunk underneath it.
+        v, t = trunk
+        connected = (np.vstack([v, [15, 0, 5]]), np.vstack([t, [0, 1, 8]]))
+        ev = self.evidence(connected)
+        self.assertEqual(ev["closed_components"], 0)
+        self.assertGreater(ev["closed_core_faces"], 0)
+        self.assertFalse(ev["eligible"])
+
+    def test_translucent_patch_includes_and_missing_material_never_exempt(self):
+        files = {"materials/fixture/leaves.vmt": b'Patch { "include" "materials/fixture/base.vmt" }',
+                 "materials/fixture/base.vmt": b'VertexLitGeneric { "$translucent" "1" }'}
+        self.assertTrue(self.evidence(files=files)["eligible"])
+        for bad in ({}, {"materials/fixture/leaves.vmt": b'Patch { "include" "materials/fixture/missing.vmt" }'}):
+            ev = self.evidence(files=bad)
+            self.assertFalse(ev["eligible"])
+            self.assertTrue(ev["reason"])
+            self.assertTrue(any(f["check"] == "A5" and f["severity"] == "FAIL" for f in self.report(ev).findings))
+
+    def test_real_archive_material_mapping_and_populate(self):
+        import io
+        import zipfile
+        import vmap
+        with zipfile.ZipFile(io.BytesIO(), "w") as archive:
+            content = vmap.Content(SimpleNamespace(pakfile=archive))
+            for path in ("models/props_foliage/mall_bush01.mdl", "models/props_foliage/urban_tree_base_bushes01.mdl"):
+                with self.subTest(model=path):
+                    mi = content.model(path)
+                    self.assertIsNotNone(mi)
+                    self.assertNotIn("broken", mi)
+                    self.assertEqual(len(mi["mesh_material_slots"]), len(mi["mesh"][1]))
+                    row = model_row(shapes=[], solid="0")
+                    row.update(model=path, rotation=np.eye(3))
+                    capabilities.populate(SimpleNamespace(content=content, ents=[]), row)
+                    self.assertTrue(row["foliage_evidence"]["eligible"])
+                    r = audit([row])
+                    self.assertFalse(any(f["check"] == "A5" and f["severity"] == "FAIL" for f in r.findings))
+
+
 def run():
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromModule(__import__(__name__)))
     return 0 if result.wasSuccessful() else 1

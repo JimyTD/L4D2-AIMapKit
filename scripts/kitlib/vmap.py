@@ -422,15 +422,25 @@ def ray_points(lo, hi, axis, n=6):
     return P
 
 
-def mesh_tris(mdl: bytes, vvd: bytes, vtx: bytes):
+def mesh_tris(mdl: bytes, vvd: bytes, vtx: bytes, material_slots=False):
     """(vertices Nx3, triangles Mx3) of the default body (model 0 of each body part), LOD 0, model space."""
     V = vvd_verts(vvd)
     if V is None or not len(V):
         return None
     meshes = mdl_meshes(mdl)
+    slots = {}
+    if material_slots:
+        nb, bo = struct.unpack_from("<ii", mdl, 232)
+        for b in range(nb):
+            bp = bo + b * 16
+            _, nm, _, mo = struct.unpack_from("<iiii", mdl, bp)
+            if nm:
+                mp = bp + mo
+                nmesh, meshi = struct.unpack_from("<ii", mdl, mp + 72)
+                slots[b] = [struct.unpack_from("<i", mdl, mp + meshi + k * 116)[0] for k in range(nmesh)]
     nbp, bpo = struct.unpack_from("<ii", vtx, 28)
     for sgsize in (33, 25):
-        tris, good = [], True
+        tris, triangle_slots, good = [], [], True
         try:
             for b in range(nbp):
                 bp = bpo + b * 8
@@ -458,11 +468,17 @@ def mesh_tris(mdl: bytes, vvd: bytes, vtx: bytes):
                         if len(idx) and idx.max() >= nv:
                             raise ValueError("index")
                         tris.append((orig[idx] + base).reshape(-1, 3))
+                        if material_slots:
+                            triangle_slots.append(np.full(len(idx) // 3, slots[b][k], dtype=np.int64))
         except (struct.error, ValueError):
             good = False
         if good:
             T = np.vstack(tris) if tris else np.zeros((0, 3), dtype=np.int64)
-            return V, T[(T < len(V)).all(1)]
+            valid = ((T >= 0) & (T < len(V))).all(1)
+            if material_slots:
+                S = np.concatenate(triangle_slots) if triangle_slots else np.zeros(0, dtype=np.int64)
+                return V, T[valid], S[valid]
+            return V, T[valid]
     return None
 
 
@@ -560,9 +576,13 @@ class Content:
                        "tris": vtx_tris(vt) if vt else None, "materials": mats,
                        "phy_present": p[:-4] + ".phy" in files, "phy_error": phy_error,
                        "keyvalues": md.keyvalues, "mass": md.mass}
+                res["material_skins"] = md.skins
+                res["material_folders"] = md.cdmaterials
                 vv = files.get(p[:-4] + ".vvd")
                 try:
-                    res["mesh"] = mesh_tris(data, vv, vt) if vv and vt else None
+                    parsed = mesh_tris(data, vv, vt, material_slots=True) if vv and vt else None
+                    res["mesh"] = parsed[:2] if parsed is not None else None
+                    res["mesh_material_slots"] = parsed[2] if parsed is not None else None
                 except Exception:  # an unreadable mesh only means the visible-mesh checks skip this model
                     res["mesh"] = None
             except Exception as e:  # a broken model is reported as such, not as a crash
