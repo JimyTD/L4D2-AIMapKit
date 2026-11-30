@@ -1,5 +1,7 @@
 # D2 内部结构设计（结构事实清单讨论一次；画完和 D3 一起交）
 
+知识入口：`kit kb list --step D2` 查看紧凑索引；机制实施前 `kit kb search <机制/类名>`、`kit kb show <id>` 读完整前提、做法、变体、限制和证据。实际采用与接班追溯见 [kb.md](../kb.md)。
+
 **目的**：把每个可进入的结构体写成生成能直接照着搭的数据：先外壳，再竖向通道，最后只写需要的内部。
 
 动手前读 [rules.md](../rules.md)。格式见 [format/structure.md](../format/structure.md)。

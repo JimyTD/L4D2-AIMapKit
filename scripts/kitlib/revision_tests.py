@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import tempfile
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +13,54 @@ import closure
 import capabilities
 import numpy as np
 import vmap
+import kb
+
+
+class KnowledgeTests(unittest.TestCase):
+    def test_default_complete_show_and_unfiltered_index(self):
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            kb.show_cmd(["elevator"])
+            kb.list_cmd()
+            kb.search_cmd(["可重复呼叫"])
+        text = stream.getvalue()
+        for expected in ("preconditions:", "procedures:", "variants:", "limitations:", "keys:", "speed", "water_slow_and_lethal"):
+            self.assertIn(expected, text)
+
+    def test_adoption_change_ack_deletion_unrelated_and_old_content(self):
+        with tempfile.TemporaryDirectory(prefix="kit_kb_revision_") as tmp:
+            base = Path(tmp)
+            entries = base / "kb"
+            entries.mkdir()
+            path = entries / "elevator.json"
+            original = kb.load_entry("elevator")
+            path.write_text(json.dumps(original), encoding="utf-8")
+            product = base / "work" / "L01" / "delivery.json"
+            product.parent.mkdir(parents=True)
+            product.write_text("{}", encoding="utf-8")
+            conf = base / "kit.local.json"
+            conf.write_text("{}", encoding="utf-8")
+            with patch.object(kb, "root", lambda: base), patch.object(kb, "ENTRIES_DIR", entries), \
+                    patch.object(kb, "local", lambda: json.loads(conf.read_text(encoding="utf-8"))):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    kb.adopt_cmd("elevator", "work/L01/delivery.json", "lift", "原版案例", ["已有升降设计"], ["L01", "L02"])
+                self.assertEqual(kb.adoption_impacts(), [])
+                (entries / "unrelated.json").write_text("{}", encoding="utf-8")
+                self.assertEqual(kb.adoption_impacts(), [])
+                current = dict(original, variants=["changed variant"])
+                path.write_text(json.dumps(current), encoding="utf-8")
+                self.assertEqual(len(kb.adoption_impacts()), 1)
+                loc = json.loads(conf.read_text(encoding="utf-8"))
+                loc["kit_seen"] = "acknowledged-current"
+                conf.write_text(json.dumps(loc), encoding="utf-8")
+                self.assertEqual(len(kb.adoption_impacts()), 1)
+                with contextlib.redirect_stdout(io.StringIO()) as stream:
+                    kb.show_cmd(["elevator"], version=kb.content_hash(original), record_path="work/L01/delivery.json")
+                    kb.adoption_notice()
+                self.assertIn("work/L01/delivery.json", stream.getvalue())
+                self.assertIn("L02", stream.getvalue())
+                path.unlink()
+                self.assertIn("删除", kb.adoption_impacts()[0]["reason"])
 
 
 def cube_mesh(lo, hi):

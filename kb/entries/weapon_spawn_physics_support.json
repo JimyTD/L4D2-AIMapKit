@@ -32,11 +32,13 @@
   "invariants": [
     {
       "check": "S1",
-      "rule": "设计 item_spawn 附近 supply_match_r_u 内存在匹配刷点且 count 达标"
+      "rule": "设计 item_spawn 附近 supply_match_r_u 内存在匹配刷点且 count 达标",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     },
     {
       "check": "S2",
-      "rule": "所有补给与武器刷点底面落在真实可见承载面上（或明确开 spawnflags=1 且下方 96 u 内有落点）"
+      "rule": "所有补给与武器刷点底面落在真实可见承载面上（或明确开 spawnflags=1 且下方 96 u 内有落点）",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     }
   ],
   "evidence": [
@@ -53,5 +55,53 @@
       },
       "notes": "FGD WeaponSpawnSingle: spawnflags 1='Enable Physics' 默认 0, 2='Must Exist'; c1m1_hotel 实测 weapon_first_aid_kit_spawn (420 5719 2887.87, sf=3) 贴合 table_kitchen.mdl 可见顶面 2883.1 u，weapon_pain_pills_spawn (2000.34 5117.25 2489.05) 贴合 ashtray_stand001.mdl 2488.8 u"
     }
-  ]
+  ],
+  "preconditions": [
+    "摆放武器、医疗包、弹药、投掷物与升级包刷点，避免刷点在游戏里悬空",
+    "已有设计明确采用本条机制，并核对证据中实体类/参数的适用条件。"
+  ],
+  "facts": [
+    {
+      "type": "recorded_observation",
+      "evidence": 0,
+      "source": "c1m1_hotel",
+      "entity": "weapon_item_spawn",
+      "origin": "924.127 5274.94 2698.01",
+      "parameters": {
+        "item4": "1",
+        "item5": "1",
+        "item11": "1",
+        "item12": "1",
+        "item13": "1"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    }
+  ],
+  "recommendations": [
+    "L4D2 的 weapon_*_spawn、weapon_spawn、weapon_item_spawn、upgrade_* 默认不启用物理下落（WeaponSpawnSingle spawnflags bit 1 = Enable Physics 默认为 0；weapon_item_spawn 与独立 upgrade_ammo_*/upgrade_laser_sight 甚至无物理开关）：未开物理下落时刷点进游戏会永远浮在原地。",
+    "有支撑家具（桌面、床面、货架层板、箱顶）时，刷点底面 Z 必须取支撑物真实可见顶面高度（并与支撑物绑定移动/删除）；没有支撑家具时必须直接贴在下方真实地面上，严禁手写 31~40 u 的悬空高度。",
+    "若用 pick:1 的多选一单件物品，可用 weapon_item_spawn 并开启对应 itemN 开关或 melee_weapon；若开 spawnflags=1（Enable Physics），仍须确保下方 96 u 内有可靠落点。"
+  ],
+  "variants": [
+    "只对 FGD 明确具 Enable Physics 的类解释 bit 1；没有该位的类不猜物理下落。"
+  ],
+  "limitations": [
+    "原版实例不等于所有实现必须使用同一拓扑；静态接线/引用不证明机关运行。",
+    "本轮复审既有记录的适用边界，未重新启动游戏验证；运行结果仍需对应版本证据。"
+  ],
+  "procedures": [
+    {
+      "precondition": "准备按本条条件性做法实施",
+      "input": "已有设计、最终实体事实与本条完整证据",
+      "operation": "用 kit game find <本条实体类> --map <证据地图> 核对原版键与接线；涉及模型时用 kit game model/measure 核对。",
+      "artifact": "项目既有实施/交付记录中的证据与实际采用",
+      "acceptance": "前提满足，最终地图相应静态检查通过；运行能力另验",
+      "failure": "查不到来源或不满足前提则标待核/未覆盖，不照抄参数或伪造引用"
+    }
+  ],
+  "review": {
+    "version": 2,
+    "basis": "复审既有原版/FGD 参数记录与通用性边界",
+    "promoted_topology_checks": false
+  }
 }

@@ -17,16 +17,16 @@
   ],
   "when": "放置收集/灌油/关键任务道具，避免一次性道具损毁或丢弃导致卡关死档",
   "rules": [
-    "关键任务油桶或清道夫收集物必须用 weapon_scavenge_item_spawn（配套 SpawnItem 输入与 OnItemPickedUp 输出），且可按需要开启高亮（glowstate=3）与 Must Exist（spawnflags=2）；它被打爆或丢进不可达区时可通过 SpawnItem 重新刷出防死档。",
-    "weapon_gascan_spawn 是一次性普通油桶刷点，点燃或爆炸消耗后不会自动按任务计数补刷，只用于非必过环境引爆物或普通战术油桶。"
+    "需要防任务物品消耗或丢失卡关时，采用已验证的补刷实现。weapon_scavenge_item_spawn 提供 SpawnItem/OnItemPickedUp，是一种可用原版做法；不是唯一实体拓扑。",
+    "普通 weapon_gascan_spawn 不自动按任务计数补刷；若另有经过验证的补刷机制也可以满足设计。"
   ],
   "anti_patterns": [
     "用 weapon_gascan_spawn 充当推进/机关必需的燃料油桶，玩家提前打爆即全图软锁死档。"
   ],
   "invariants": [
     {
-      "check": "S1/L6",
-      "rule": "需要防消耗软锁的任务收集物应使用 weapon_scavenge_item_spawn 而非一次性 weapon_gascan_spawn"
+      "check": "S1/L1/L2",
+      "rule": "既有任务所需补给数量与接线满足设计；不按单一实体类判断所有补刷实现"
     }
   ],
   "evidence": [
@@ -53,5 +53,66 @@
       },
       "notes": "普通一次性环境油桶，无 SpawnItem 输入"
     }
-  ]
+  ],
+  "preconditions": [
+    "放置收集/灌油/关键任务道具，避免一次性道具损毁或丢弃导致卡关死档",
+    "已有设计明确采用本条机制，并核对证据中实体类/参数的适用条件。"
+  ],
+  "facts": [
+    {
+      "type": "recorded_observation",
+      "evidence": 0,
+      "source": "c10m3_ranchhouse",
+      "entity": "weapon_scavenge_item_spawn gascans_scavenge",
+      "origin": "-9893 -3730 -43.281",
+      "parameters": {
+        "model": "models/props_junk/gascan001a.mdl",
+        "spawnflags": "2",
+        "solid": "0",
+        "glowstate": "3"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    },
+    {
+      "type": "recorded_observation",
+      "evidence": 1,
+      "source": "c14m1_junkyard",
+      "entity": "weapon_gascan_spawn",
+      "origin": "-1128 1890.21 -45.2807",
+      "parameters": {
+        "model": "models/props_junk/gascan001a.mdl",
+        "spawnflags": "0",
+        "solid": "6"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    }
+  ],
+  "recommendations": [
+    "需要防任务物品消耗或丢失卡关时，采用已验证的补刷实现。weapon_scavenge_item_spawn 提供 SpawnItem/OnItemPickedUp，是一种可用原版做法；不是唯一实体拓扑。",
+    "普通 weapon_gascan_spawn 不自动按任务计数补刷；若另有经过验证的补刷机制也可以满足设计。"
+  ],
+  "variants": [
+    "可用原版 weapon_scavenge_item_spawn + SpawnItem，或有实测依据的模板/脚本补刷。",
+    "关键物重复或无限补刷不是通用错误；防丢失机制与任务计数按设计落实。",
+    "保留模板开局实体或完成后继续刷物可合法，不作为通用失败条件。"
+  ],
+  "limitations": [
+    "原版实例不等于所有实现必须使用同一拓扑；静态接线/引用不证明机关运行。",
+    "本轮复审既有记录的适用边界，未重新启动游戏验证；运行结果仍需对应版本证据。"
+  ],
+  "procedures": [
+    {
+      "precondition": "准备按本条条件性做法实施",
+      "input": "已有设计、最终实体事实与本条完整证据",
+      "operation": "用 kit game find <本条实体类> --map <证据地图> 核对原版键与接线；涉及模型时用 kit game model/measure 核对。",
+      "artifact": "项目既有实施/交付记录中的证据与实际采用",
+      "acceptance": "前提满足，最终地图相应静态检查通过；运行能力另验",
+      "failure": "查不到来源或不满足前提则标待核/未覆盖，不照抄参数或伪造引用"
+    }
+  ],
+  "review": {
+    "version": 2,
+    "basis": "复审既有原版/FGD 参数记录与通用性边界",
+    "promoted_topology_checks": false
+  }
 }

@@ -34,19 +34,23 @@
   "invariants": [
     {
       "check": "E1",
-      "rule": "func_elevator 必须带真实碰撞体（非静态模型或无碰撞实体）"
+      "rule": "func_elevator 必须带真实碰撞体（非静态模型或无碰撞实体）",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     },
     {
       "check": "L1/L2",
-      "rule": "MoveToFloor(<floor_name>) 参数必须匹配同图 info_elevator_floor 的 targetname"
+      "rule": "MoveToFloor(<floor_name>) 参数必须匹配同图 info_elevator_floor 的 targetname",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     },
     {
       "check": "I1",
-      "rule": "func_button 在玩家可达站位 96 u 内且无实心遮挡"
+      "rule": "func_button 在玩家可达站位 96 u 内且无实心遮挡",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     },
     {
       "check": "D1",
-      "rule": "电梯门洞净宽及前后 0.9 m 不得被按钮/阻挡体挤占"
+      "rule": "电梯门洞净宽及前后 0.9 m 不得被按钮/阻挡体挤占",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     }
   ],
   "evidence": [
@@ -72,5 +76,66 @@
       },
       "notes": "button_elev_3rdfloor OnPressed -> door_elevator_top.Close() + push_elevator.Enable(); door_elevator_top OnFullyClosed -> elevator.MoveToFloor(bottom); elevator OnReachedBottom -> door_elevator.Open() + navblocker_elevator_bottom.UnblockNav()"
     }
-  ]
+  ],
+  "preconditions": [
+    "搭建或接线竖向升降梯、停靠层、电梯门与防挡路触发",
+    "已有设计明确采用本条机制，并核对证据中实体类/参数的适用条件。"
+  ],
+  "facts": [
+    {
+      "type": "recorded_observation",
+      "evidence": 0,
+      "source": "c1m1_hotel",
+      "entity": "func_elevator elevator_1",
+      "origin": "2168 5812.5 2460",
+      "parameters": {
+        "top": "2168 5848 2464",
+        "bottom": "2168 5848 1216",
+        "speed": "55"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    },
+    {
+      "type": "recorded_observation",
+      "evidence": 1,
+      "source": "c1m4_atrium",
+      "entity": "func_elevator elevator",
+      "origin": "-4043 -3404 532",
+      "parameters": {
+        "top": "-4080 -3390.74 540",
+        "bottom": "-4080 -3390.74 0",
+        "speed": "20"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    }
+  ],
+  "recommendations": [
+    "主实体用有碰撞的 func_elevator（设 top、bottom、speed、acceleration），每层停靠点配同名 info_elevator_floor。",
+    "轿厢门和井道门用成对 func_movelinear 或 func_door；起动前先关门（OnFullyClosed -> elevator.MoveToFloor(<floor>)），到达后开对应层门（OnReachedBottom / OnReachedTop）。",
+    "配 func_nav_blocker（门关时 BlockNav，到达开门后 UnblockNav）及门缝 trigger_push（关门/起动瞬间 Enable 推开挡门站位的人）。",
+    "呼叫/起动按钮放在玩家站位与电梯之间、不被门框或模型遮挡，触发后 Kill 或 Lock 防重复触发。"
+  ],
+  "variants": [
+    "func_elevator 的门、导航阻挡和防夹触发是案例组合；其他已核实升降实现按设计与实体能力选择。",
+    "按钮一次性、锁定或可重复呼叫取决于设计，不要求统一复位或 Kill。"
+  ],
+  "limitations": [
+    "原版实例不等于所有实现必须使用同一拓扑；静态接线/引用不证明机关运行。",
+    "本轮复审既有记录的适用边界，未重新启动游戏验证；运行结果仍需对应版本证据。"
+  ],
+  "procedures": [
+    {
+      "precondition": "准备按本条条件性做法实施",
+      "input": "已有设计、最终实体事实与本条完整证据",
+      "operation": "用 kit game find <本条实体类> --map <证据地图> 核对原版键与接线；涉及模型时用 kit game model/measure 核对。",
+      "artifact": "项目既有实施/交付记录中的证据与实际采用",
+      "acceptance": "前提满足，最终地图相应静态检查通过；运行能力另验",
+      "failure": "查不到来源或不满足前提则标待核/未覆盖，不照抄参数或伪造引用"
+    }
+  ],
+  "review": {
+    "version": 2,
+    "basis": "复审既有原版/FGD 参数记录与通用性边界",
+    "promoted_topology_checks": false
+  }
 }

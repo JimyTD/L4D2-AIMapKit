@@ -1,5 +1,7 @@
 # D3 开放区设计（逐段画；和 D2 一起，整关页交一次）
 
+知识入口：`kit kb list --step D3` 查看紧凑索引；机制实施前 `kit kb search <机制/类名>`、`kit kb show <id>` 读完整前提、做法、变体、限制和证据。实际采用与接班追溯见 [kb.md](../kb.md)。
+
 **目的**：把每段开放区的范围、地面、构件、封路、边界、刷怪口和衔接写成数据。
 
 动手前读 [rules.md](../rules.md)。格式见 [format/area.md](../format/area.md)。

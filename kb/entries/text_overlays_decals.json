@@ -18,7 +18,7 @@
   ],
   "when": "在墙面、招牌或标识牌上贴带文字的材质、info_overlay 或 infodecal",
   "rules": [
-    "笔刷面与 info_overlay 必须保证贴图正向不镜像：BSP 面顶点按正面顺时针排列，朝外法线为顶点绕向法线取反；u 轴（向右）叉乘 v 轴（向下）点乘朝外法线必须为负（info_overlay 满足 (BasisU × BasisV) · BasisNormal 与 (EndU-StartU)*(EndV-StartV) 符号一致）。",
+    "brush 与 info_overlay 的绕向/UV 依据最终 BSP 和 T1 各自公式核对，不从单个原版样例推统一符号；证据首例含符号描述矛盾，公式结论待核，参数保留作可定位实例。",
     "显示文字的面板长宽比应按位图有效内容比例设置（避免 UV 拉伸或一张牌重复平铺/截断）；文字材质表列入 decisions.json 的 text_materials。",
     "infodecal 投射尺寸等于贴图像素尺寸乘 VMT 里的 $decalscale，必须小于承载 brush 面，且 infodecal 不能贴到模型上（会穿模投射到后面墙上），模型招牌只能改模型贴图或放在 brush 面板上。"
   ],
@@ -30,15 +30,18 @@
   "invariants": [
     {
       "check": "T1",
-      "rule": "所有匹配 text_materials 的面与 overlay 不镜像"
+      "rule": "所有匹配 text_materials 的面与 overlay 不镜像",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     },
     {
       "check": "T2",
-      "rule": "文字在承载面上完整铺放 1 次，不重复、不超界、不截断"
+      "rule": "文字在承载面上完整铺放 1 次，不重复、不超界、不截断",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     },
     {
       "check": "M2",
-      "rule": "横竖缩放差 <= texture_stretch_max"
+      "rule": "横竖缩放差 <= texture_stretch_max",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     }
   ],
   "evidence": [
@@ -74,5 +77,75 @@
       },
       "notes": "VMT signs/hotel_sign003 仅 LightmappedGeneric，无 $decalscale"
     }
-  ]
+  ],
+  "preconditions": [
+    "在墙面、招牌或标识牌上贴带文字的材质、info_overlay 或 infodecal",
+    "已有设计明确采用本条机制，并核对证据中实体类/参数的适用条件。"
+  ],
+  "facts": [
+    {
+      "type": "recorded_observation",
+      "evidence": 0,
+      "source": "c1m1_hotel",
+      "entity": "info_overlay",
+      "origin": "1520 5695.97 2341.04",
+      "parameters": {
+        "material": "decals/sign_biohazard_00",
+        "u_min": 1.0,
+        "u_max": 0.0,
+        "v_min": 0.0,
+        "v_max": 1.0,
+        "basis_u": "0 1 0",
+        "basis_v": "0 0 -1",
+        "normal": "-1 0 0"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    },
+    {
+      "type": "recorded_observation",
+      "evidence": 1,
+      "source": "c1m2_streets",
+      "entity": "info_overlay",
+      "origin": "-6640 -2498.11 590.88",
+      "parameters": {
+        "material": "signs/sign_grocery_01",
+        "u_min": 0.0,
+        "u_max": 1.0,
+        "v_min": 1.0,
+        "v_max": 0.0,
+        "basis_u": "0 1 0",
+        "basis_v": "0 0 1",
+        "normal": "1 0 0"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    }
+  ],
+  "recommendations": [
+    "brush 与 info_overlay 的绕向/UV 依据最终 BSP 和 T1 各自公式核对，不从单个原版样例推统一符号；证据首例含符号描述矛盾，公式结论待核，参数保留作可定位实例。",
+    "显示文字的面板长宽比应按位图有效内容比例设置（避免 UV 拉伸或一张牌重复平铺/截断）；文字材质表列入 decisions.json 的 text_materials。",
+    "infodecal 投射尺寸等于贴图像素尺寸乘 VMT 里的 $decalscale，必须小于承载 brush 面，且 infodecal 不能贴到模型上（会穿模投射到后面墙上），模型招牌只能改模型贴图或放在 brush 面板上。"
+  ],
+  "variants": [
+    "overlay 与 brush 的绕向/UV 公式分别核对；原版例子的符号不一致不升为统一公式。"
+  ],
+  "limitations": [
+    "原版实例不等于所有实现必须使用同一拓扑；静态接线/引用不证明机关运行。",
+    "本轮复审既有记录的适用边界，未重新启动游戏验证；运行结果仍需对应版本证据。",
+    "首例 notes 的符号描述自相矛盾；不把该描述作为可执行公式，见 T1 实现与正/坏样本。"
+  ],
+  "procedures": [
+    {
+      "precondition": "准备按本条条件性做法实施",
+      "input": "已有设计、最终实体事实与本条完整证据",
+      "operation": "用 kit game find <本条实体类> --map <证据地图> 核对原版键与接线；涉及模型时用 kit game model/measure 核对。",
+      "artifact": "项目既有实施/交付记录中的证据与实际采用",
+      "acceptance": "前提满足，最终地图相应静态检查通过；运行能力另验",
+      "failure": "查不到来源或不满足前提则标待核/未覆盖，不照抄参数或伪造引用"
+    }
+  ],
+  "review": {
+    "version": 2,
+    "basis": "复审既有原版/FGD 参数记录与通用性边界",
+    "promoted_topology_checks": false
+  }
 }

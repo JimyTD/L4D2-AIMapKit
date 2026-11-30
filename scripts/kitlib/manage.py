@@ -346,7 +346,7 @@ def indoor_through(level: int, outline: str) -> bool:
 # ---------------------------------------------------------------- status
 
 # pages an agent reads to work; a change in any of them means a running session should reread it
-KIT_PAGES = ["SKILL.md", "references"]
+KIT_PAGES = ["SKILL.md", "references", "kb"]
 
 
 def _kit_git(*args):
@@ -476,6 +476,8 @@ def status() -> int:
     r = root()
     rows, nxt = [], None
     kit_notice()
+    import kb
+    kb.adoption_notice()
 
     def add(step, state, hint=None, read=None):
         nonlocal nxt

@@ -31,15 +31,18 @@
   "invariants": [
     {
       "check": "V1",
-      "rule": "info_changelevel.map != 当前地图名，且两张图均存在同名 info_landmark"
+      "rule": "info_changelevel.map != 当前地图名，且两张图均存在同名 info_landmark",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     },
     {
       "check": "V2",
-      "rule": "包内最后一关存在 trigger_finale 且有 entireteam=2 的全员到达触发区接 FinaleEscapeFinished"
+      "rule": "包内最后一关存在 trigger_finale 且有 entireteam=2 的全员到达触发区接 FinaleEscapeFinished",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     },
     {
       "check": "A2/A3",
-      "rule": "kit release 校验整包换关链条连贯且末关为临时终局"
+      "rule": "kit release 校验整包换关链条连贯且末关为临时终局",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     }
   ],
   "evidence": [
@@ -63,5 +66,62 @@
       },
       "notes": "OnEntireTeamStartTouch 触发结局继电器 relay_outro_finish -> finale.FinaleEscapeFinished()；FGD trigger_finale 确认 input FinaleEscapeFinished 直接判胜"
     }
-  ]
+  ],
+  "preconditions": [
+    "制作关间换关、配置 landmark，或后续关尚未完成时做临时终局",
+    "已有设计明确采用本条机制，并核对证据中实体类/参数的适用条件。"
+  ],
+  "facts": [
+    {
+      "type": "recorded_observation",
+      "evidence": 0,
+      "source": "c1m1_hotel",
+      "entity": "info_changelevel c1m1_c1m2_changelevel",
+      "origin": "",
+      "parameters": {
+        "map": "c1m2_streets",
+        "landmark": "c1m1_c1m2_landmark",
+        "spawnflags": "0"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    },
+    {
+      "type": "recorded_observation",
+      "evidence": 1,
+      "source": "c5m5_bridge",
+      "entity": "trigger_multiple trigger_heli",
+      "origin": "7370 3834 251.5",
+      "parameters": {
+        "entireteam": "2"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    }
+  ],
+  "recommendations": [
+    "换关体积用 info_changelevel，map 填包内下一关地图名，绝不可指向当前图自身（指向当前图会导致引擎可能不生成换关实体）。",
+    "info_changelevel 的 landmark 必须在当前图和目标图各有一枚同名 info_landmark，且放在两关共用的安全屋对应位置（用于跨关搬运幸存者与物资）。",
+    "战役包内最后一关（含后续关尚未做出的阶段）必须做临时终局：终点安全屋放置 trigger_finale（type=0），并配 trigger_multiple（entireteam=2）在 OnEntireTeamStartTouch 时触发 FinaleEscapeFinished，不要擅自添加无线电、守点波次或救援载具。"
+  ],
+  "variants": [
+    "临时终局是当前发布契约的选择；本条不把具体直接接线拓扑推广成所有终局的引擎不变量。"
+  ],
+  "limitations": [
+    "原版实例不等于所有实现必须使用同一拓扑；静态接线/引用不证明机关运行。",
+    "本轮复审既有记录的适用边界，未重新启动游戏验证；运行结果仍需对应版本证据。"
+  ],
+  "procedures": [
+    {
+      "precondition": "准备按本条条件性做法实施",
+      "input": "已有设计、最终实体事实与本条完整证据",
+      "operation": "用 kit game find <本条实体类> --map <证据地图> 核对原版键与接线；涉及模型时用 kit game model/measure 核对。",
+      "artifact": "项目既有实施/交付记录中的证据与实际采用",
+      "acceptance": "前提满足，最终地图相应静态检查通过；运行能力另验",
+      "failure": "查不到来源或不满足前提则标待核/未覆盖，不照抄参数或伪造引用"
+    }
+  ],
+  "review": {
+    "version": 2,
+    "basis": "复审既有原版/FGD 参数记录与通用性边界",
+    "promoted_topology_checks": false
+  }
 }

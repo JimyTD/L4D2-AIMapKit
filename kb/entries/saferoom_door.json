@@ -19,7 +19,7 @@
   "when": "放置起点/终点安全屋门及其朝向、初始开关状态和导航隔离",
   "rules": [
     "安全屋门必须用专用实体 prop_door_rotating_checkpoint，不能用普通 prop_door_rotating 冒充。",
-    "起点安全屋出口门 spawnpos 设为 0（关闭，等待玩家开门触发离开安全区）；终点安全屋入口门在开局/前段可用，一般设 spawnpos=1/2（Open）并由玩家关门锁定换关或保持可关。",
+    "安全屋门初始开关状态按既有流程选择并核对；本条原版起点实例 spawnpos=2，不能要求所有起点必须 spawnpos=0。",
     "常用原版门板模型为 models/props_doors/checkpoint_door_01.mdl（厚9.8 × 宽68.4 × 高105.0 u）或 checkpoint_door_02.mdl / checkpoint_door_-02.mdl，distance=90，spawnflags 包含 8192（Use opens），门轴 axis 与 origin 对齐合页侧。"
   ],
   "anti_patterns": [
@@ -29,11 +29,13 @@
   "invariants": [
     {
       "check": "E1",
-      "rule": "saferoom_door 必须对应 prop_door_rotating_checkpoint"
+      "rule": "saferoom_door 必须对应 prop_door_rotating_checkpoint",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     },
     {
       "check": "D1",
-      "rule": "门洞打开后净宽 >= route_door_w_min，门前后 0.9 m 无阻塞"
+      "rule": "门洞打开后净宽 >= route_door_w_min，门前后 0.9 m 无阻塞",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     }
   ],
   "evidence": [
@@ -62,5 +64,67 @@
       },
       "notes": "终点安全屋门实测；checkpoint_door_01.mdl 尺寸 9.8 × 68.4 × 105.0 u"
     }
-  ]
+  ],
+  "preconditions": [
+    "放置起点/终点安全屋门及其朝向、初始开关状态和导航隔离",
+    "已有设计明确采用本条机制，并核对证据中实体类/参数的适用条件。"
+  ],
+  "facts": [
+    {
+      "type": "recorded_observation",
+      "evidence": 0,
+      "source": "c1m1_hotel",
+      "entity": "prop_door_rotating_checkpoint checkpoint_entrance",
+      "origin": "1832 4618 1236.37",
+      "parameters": {
+        "model": "models/props_doors/checkpoint_door_-02.mdl",
+        "spawnpos": "2",
+        "spawnflags": "8192",
+        "distance": "90",
+        "speed": "200",
+        "hardware": "1"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    },
+    {
+      "type": "recorded_observation",
+      "evidence": 1,
+      "source": "c1m2_streets",
+      "entity": "prop_door_rotating_checkpoint checkpoint_exit",
+      "origin": "2294 4942 500.367",
+      "parameters": {
+        "model": "models/props_doors/checkpoint_door_01.mdl",
+        "spawnflags": "8192",
+        "distance": "90"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    }
+  ],
+  "recommendations": [
+    "安全屋门必须用专用实体 prop_door_rotating_checkpoint，不能用普通 prop_door_rotating 冒充。",
+    "安全屋门初始开关状态按既有流程选择并核对；本条原版起点实例 spawnpos=2，不能要求所有起点必须 spawnpos=0。",
+    "常用原版门板模型为 models/props_doors/checkpoint_door_01.mdl（厚9.8 × 宽68.4 × 高105.0 u）或 checkpoint_door_02.mdl / checkpoint_door_-02.mdl，distance=90，spawnflags 包含 8192（Use opens），门轴 axis 与 origin 对齐合页侧。"
+  ],
+  "variants": [
+    "起点与终点门的开局状态依地图流程决定；例证中的 spawnpos=2 证明不能把起点一律说成关闭。"
+  ],
+  "limitations": [
+    "原版实例不等于所有实现必须使用同一拓扑；静态接线/引用不证明机关运行。",
+    "本轮复审既有记录的适用边界，未重新启动游戏验证；运行结果仍需对应版本证据。"
+  ],
+  "procedures": [
+    {
+      "precondition": "准备按本条条件性做法实施",
+      "input": "已有设计、最终实体事实与本条完整证据",
+      "operation": "用 kit game find <本条实体类> --map <证据地图> 核对原版键与接线；涉及模型时用 kit game model/measure 核对。",
+      "artifact": "项目既有实施/交付记录中的证据与实际采用",
+      "acceptance": "前提满足，最终地图相应静态检查通过；运行能力另验",
+      "failure": "查不到来源或不满足前提则标待核/未覆盖，不照抄参数或伪造引用"
+    }
+  ],
+  "review": {
+    "version": 2,
+    "basis": "复审既有原版/FGD 参数记录与通用性边界",
+    "promoted_topology_checks": false
+  }
 }

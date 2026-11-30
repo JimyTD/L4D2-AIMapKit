@@ -48,6 +48,8 @@
 
 **新开的会话读**，只读这些：SKILL.md、PROJECT.md、`kit status`；本线日志最后一节；交给本线、还没关闭的问题（`kit status` 还不列问题时，用几行脚本按 to 和 status 筛，不读整份清单）；当前步骤页。`kit status` 还不认识 G 步骤时，生成线的当前步骤以本线日志最后一节为准。
 
+KB 接班入口统一为 `kit kb list --step <当前步骤>`（步骤未知时 `kit kb list`）及 `kit kb search/show`。机制实施前读相关完整条目。接班还须读 status 链接的 `kb_records`，其中有实际元素/机制的采用 hash、方式、满足前提和共用实现的消费者；旧版本可 `kit kb show <id> --hash <hash> --record <产物路径>` 检索。ack 不能清除采用内容变动/删除/撤回的对象复核。旧项目无记录时明确未建立追溯，不补造引用。
+
 ## 问题登记
 
 - **设计交出去的**：用 Kit 的 `followups.json`（kit spec 生成）。生成线关掉交给它的项，写 `design/detail/L<nn>/followups.closed.json`。交给用户的项不能这样关。

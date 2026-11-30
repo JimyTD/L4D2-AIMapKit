@@ -31,15 +31,18 @@
   "invariants": [
     {
       "check": "E1",
-      "rule": "vehicle 对应实体必须是有碰撞体的 func_tracktrain"
+      "rule": "vehicle 对应实体必须是有碰撞体的 func_tracktrain",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     },
     {
       "check": "E2",
-      "rule": "path_track 链必须含 >=2 个相连节点且各点距设计路线 <= vehicle_path_tol_u"
+      "rule": "path_track 链必须含 >=2 个相连节点且各点距设计路线 <= vehicle_path_tol_u",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     },
     {
       "check": "W1/W2",
-      "rule": "载具停靠点可上下且路径可达"
+      "rule": "载具停靠点可上下且路径可达",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     }
   ],
   "evidence": [
@@ -66,5 +69,66 @@
       },
       "notes": "path_track 链驱动多段火车并同步开关 train_bridge_pre_blocker (func_nav_blocker)"
     }
-  ]
+  ],
+  "preconditions": [
+    "制作可乘坐移动载具/摆渡平台、上车等待判定与防电脑队友卡住/掉队",
+    "已有设计明确采用本条机制，并核对证据中实体类/参数的适用条件。"
+  ],
+  "facts": [
+    {
+      "type": "recorded_observation",
+      "evidence": 0,
+      "source": "c3m1_plankcountry",
+      "entity": "func_tracktrain ferry_tram",
+      "origin": "-4496 6064 19",
+      "parameters": {
+        "target": "ferry_path_1",
+        "startspeed": "20",
+        "spawnflags": "16",
+        "orientationtype": "1"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    },
+    {
+      "type": "recorded_observation",
+      "evidence": 1,
+      "source": "c12m3_bridge",
+      "entity": "func_tracktrain train_engine_tracktrain",
+      "origin": "7576 -13478 64",
+      "parameters": {
+        "target": "train_engine_path1",
+        "startspeed": "175",
+        "spawnflags": "536"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    }
+  ],
+  "recommendations": [
+    "载具本体必须是有碰撞的 func_tracktrain（brush 实体），沿首尾相接的 path_track 链行驶（target 指向首节点，每个 path_track 节点设下一个 target，可触发 OnPass）。",
+    "上车判定用覆盖车厢/站台的 trigger_multiple（entireteam=2），或先开按钮/触发等真人/全队到位再解锁起步；需要发车时立即关闭上车门（func_door.Close）并用 trigger_push 清理门口挡门人。",
+    "载具沿途应保持地板平整无高台阶、门开口大于通行下限并及时切换 func_nav_blocker，防止 AI 电脑队友卡在车外或掉队；若允许掉队传送则配合触发器回传。"
+  ],
+  "variants": [
+    "本条操作只适用于采用 func_tracktrain 的载具；其他载具拓扑须有独立证据。",
+    "真人/全队等候、掉队传送和门口推开由具体设计决定。"
+  ],
+  "limitations": [
+    "原版实例不等于所有实现必须使用同一拓扑；静态接线/引用不证明机关运行。",
+    "本轮复审既有记录的适用边界，未重新启动游戏验证；运行结果仍需对应版本证据。"
+  ],
+  "procedures": [
+    {
+      "precondition": "准备按本条条件性做法实施",
+      "input": "已有设计、最终实体事实与本条完整证据",
+      "operation": "用 kit game find <本条实体类> --map <证据地图> 核对原版键与接线；涉及模型时用 kit game model/measure 核对。",
+      "artifact": "项目既有实施/交付记录中的证据与实际采用",
+      "acceptance": "前提满足，最终地图相应静态检查通过；运行能力另验",
+      "failure": "查不到来源或不满足前提则标待核/未覆盖，不照抄参数或伪造引用"
+    }
+  ],
+  "review": {
+    "version": 2,
+    "basis": "复审既有原版/FGD 参数记录与通用性边界",
+    "promoted_topology_checks": false
+  }
 }

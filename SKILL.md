@@ -13,7 +13,7 @@ Kit 只放流程、格式、规则、脚本和模板，是只读的。项目的�
 
 1. 没有项目：读 [P0](references/steps/P0-init.md)，从开项目做起。
 2. 有项目：读项目的 `PROJECT.md`（阶段、各条主线归谁、最近一次交接），再跑 `kit status`。两者对不上时以 `kit status` 为准，并修正 PROJECT.md。`kit status` 开头说 Kit 更新过、列出改了的页面时，先重读那些页面（已经读过的规则可能变了），再跑 `kit status --ack`。每次开始一轮新工作前都跑一次 `kit status`，不只是开会话时。
-3. 只读 `kit status` 指向的那一步的页面 `references/steps/<步>.md`，不预读其他步骤。生成线的步骤 `kit status` 还不认识：以本线日志最后一节写的“下一段从哪一步开始”为准。开会话、换会话、处理别的线交来的问题之前，读 [sessions.md](references/sessions.md)。
+3. 只读 `kit status` 指向的那一步的页面 `references/steps/<步>.md`，不预读其他步骤。生成线的步骤 `kit status` 还不认识：以本线日志最后一节写的“下一段从哪一步开始”为准。开会话、换会话、处理别的线交来的问题之前，读 [sessions.md](references/sessions.md)。当前步骤已知时跑 `kit kb list --step <步>`；未知时只跑 `kit kb list`，不猜 G 阶段。机制实现前 `kit kb search <机制/类名>` 并 `kit kb show <id>` 读完整前提、做法、变体、限制和证据。接班同时打开 status 链接的采用记录；ack 只确认读过，不消除对象复核。
 4. 需要资料时先跑 `kit sources find`。已有资料不足以判断时，再去查或下载；新拿到的资料按 [P2](references/steps/P2-sources.md) 的规则入库。
 5. 做完跑这一步的脚本，必须通过。到了停顿点再交用户评审（[review.md](references/review.md)）。用户说可以后跑 `kit approve`，再提交、更新 PROJECT.md。
 
@@ -75,7 +75,7 @@ D0 之后每关一条设计线（D1–D7）和一条生成线（G1–G10），�
 | [subagents.md](references/subagents.md) | 派子 agent 前读 |
 | [sessions.md](references/sessions.md) | 开会话、换会话、处理别的线交来的问题前读 |
 | [engine-facts.md](references/engine-facts.md) | 需要引擎数值时 |
-| [kb/index.jsonl](kb/index.jsonl) | 查 L4D2 实体机制、机关组合与原版实测规则：先 `kit kb list --step <步>` 或 `kit kb search <词/类名>` 看一行索引，再用 `kit kb show <id>` 按需加载完整条目；未覆盖的原版机制用 `kit game find/measure/model` 查实后按同格式沉淀 |
+| [kb/index.jsonl](kb/index.jsonl) | 紧凑索引与完整 show；采用及旧版检索见 [kb.md](references/kb.md)。生成线先把验证证据写进项目，Kit 修订线复核通用性后才入库，不随手把项目推测写成通用事实 |
 | [verify.md](references/verify.md) | 生成线：kit verify 查什么、为什么、报告怎么读 |
 | [release.md](references/release.md) | 用户要求发布时 |
 | [tools.md](references/tools.md) | 读原版游戏资源；脚本没覆盖到或报错时 |

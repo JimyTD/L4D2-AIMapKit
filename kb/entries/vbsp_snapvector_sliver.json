@@ -27,11 +27,13 @@
   "invariants": [
     {
       "check": "C2",
-      "rule": "vbsp 编译日志中不能出现 Brush <n>: bounds out of range"
+      "rule": "vbsp 编译日志中不能出现 Brush <n>: bounds out of range",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     },
     {
       "check": "C3",
-      "rule": "编译后世界包围盒必须在 ±16384 u 内"
+      "rule": "编译后世界包围盒必须在 ±16384 u 内",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     }
   ],
   "evidence": [
@@ -39,5 +41,47 @@
       "source": "Source SDK / vbsp SnapVector (NORMAL_EPSILON = 1e-5)",
       "notes": "由 kit selftest 样本 sliver 实测复现：1 u 宽、1266 u 长的近轴向楔形刷子经本机 vbsp.exe 编译后退出码为 0，但日志写出 Brush ...: bounds out of range"
     }
-  ]
+  ],
+  "preconditions": [
+    "切分非正交、斜角或细长建筑笔刷时，避免 vbsp 编译出现 bounds out of range",
+    "已有设计明确采用本条机制，并核对证据中实体类/参数的适用条件。"
+  ],
+  "facts": [
+    {
+      "type": "recorded_observation",
+      "evidence": 0,
+      "source": "Source SDK / vbsp SnapVector (NORMAL_EPSILON = 1e-5)",
+      "entity": null,
+      "origin": null,
+      "parameters": {},
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    }
+  ],
+  "recommendations": [
+    "vbsp 的 SnapVector 对近轴向平面法线（两分量绝对值接近 0，阈值 NORMAL_EPSILON = 1e-5）会把法线吸附成纯轴向，但不会重新调整平面 dist。",
+    "若一个仅 1~2 u 宽、上千单位长的细长三角楔形或细刺刷子（sliver）有近轴向斜边，法线被吸附成轴向后平面的相交点会发散到无穷远，导致 vbsp 报错 Brush <n>: bounds out of range（vbsp 仍返回退出码 0，但引擎拒绝加载地图报 Map coordinate extents are too large）。",
+    "生成斜墙、斜边裁剪、墙角接缝时，禁止切出极窄楔形/细刺余料（最小厚度与最短边保持整数网格 >= 2~4 u，尽量对齐 1 u 网格或把斜接缝合到主刷子里）。"
+  ],
+  "variants": [
+    "2–4u 是减轻细刺的做法建议，不是对所有笔刷的新尺寸硬门槛。"
+  ],
+  "limitations": [
+    "原版实例不等于所有实现必须使用同一拓扑；静态接线/引用不证明机关运行。",
+    "本轮复审既有记录的适用边界，未重新启动游戏验证；运行结果仍需对应版本证据。"
+  ],
+  "procedures": [
+    {
+      "precondition": "准备按本条条件性做法实施",
+      "input": "已有设计、最终实体事实与本条完整证据",
+      "operation": "用 kit game find <本条实体类> --map <证据地图> 核对原版键与接线；涉及模型时用 kit game model/measure 核对。",
+      "artifact": "项目既有实施/交付记录中的证据与实际采用",
+      "acceptance": "前提满足，最终地图相应静态检查通过；运行能力另验",
+      "failure": "查不到来源或不满足前提则标待核/未覆盖，不照抄参数或伪造引用"
+    }
+  ],
+  "review": {
+    "version": 2,
+    "basis": "复审既有原版/FGD 参数记录与通用性边界",
+    "promoted_topology_checks": false
+  }
 }

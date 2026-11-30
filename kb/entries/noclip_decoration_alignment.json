@@ -17,7 +17,7 @@
   ],
   "when": "摆放无碰撞装饰模型（solid=0 / spawnflags=256），对齐家具层板、台面与邻近物",
   "rules": [
-    "小型装饰或无需阻挡玩家的摆件设为无碰撞（prop_dynamic solid=0 或 spawnflags=256，或 prop_static solidity=0）；但无碰撞只免除物理阻挡，视觉上依然必须精确贴合下方支撑物或地面。",
+    "有形且能使用碰撞的物件默认有碰撞；贴纸和装饰小平面可合理例外，blocks=false、vault 或小尺寸不表示无碰撞。",
     "摆放位置和 Z 高度必须从支撑模型真实可见网格（VVD + DX90.VTX）推算的台面/层板顶面得出，严禁手写固定高度；支撑物位移、旋转或删除时，上面所有装饰同步跟随或删除。",
     "无碰撞装饰不得侧向插进有碰撞家具或墙体中心（成丛植物/连排围栏除外）；静态有碰撞模型若 .phy 底高于可见网格底，贴地以可见网格底为准。"
   ],
@@ -28,11 +28,13 @@
   "invariants": [
     {
       "check": "P4",
-      "rule": "可见网格底面落在真实可见承载面上（误差 <= ground_snap_tol_u），不被层板横穿"
+      "rule": "可见网格底面落在真实可见承载面上（误差 <= ground_snap_tol_u），不被层板横穿",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     },
     {
       "check": "P5",
-      "rule": "无碰撞装饰侧向不插进有碰撞模型超过 model_overlap_max_u，中心不在实心墙体内"
+      "rule": "无碰撞装饰侧向不插进有碰撞模型超过 model_overlap_max_u，中心不在实心墙体内",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     }
   ],
   "evidence": [
@@ -46,5 +48,50 @@
       },
       "notes": "无碰撞装饰实测设 solid=0；kit selftest 用 shelves_metal.mdl（可见层板顶 5/31/57/79 u）与 cardboard_box01.mdl、desk_metal.mdl（.phy 比可见脚底高 6.8 u）验证 P4/P5"
     }
-  ]
+  ],
+  "preconditions": [
+    "摆放无碰撞装饰模型（solid=0 / spawnflags=256），对齐家具层板、台面与邻近物",
+    "已有设计明确采用本条机制，并核对证据中实体类/参数的适用条件。"
+  ],
+  "facts": [
+    {
+      "type": "recorded_observation",
+      "evidence": 0,
+      "source": "c1m1_hotel",
+      "entity": "prop_dynamic elevator_panel",
+      "origin": "2244 5721 2520.05",
+      "parameters": {
+        "solid": "0",
+        "model": "models/props_urban/elevator_buttons001.mdl"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    }
+  ],
+  "recommendations": [
+    "有形且能使用碰撞的物件默认有碰撞；贴纸和装饰小平面可合理例外，blocks=false、vault 或小尺寸不表示无碰撞。",
+    "摆放位置和 Z 高度必须从支撑模型真实可见网格（VVD + DX90.VTX）推算的台面/层板顶面得出，严禁手写固定高度；支撑物位移、旋转或删除时，上面所有装饰同步跟随或删除。",
+    "无碰撞装饰不得侧向插进有碰撞家具或墙体中心（成丛植物/连排围栏除外）；静态有碰撞模型若 .phy 底高于可见网格底，贴地以可见网格底为准。"
+  ],
+  "variants": [
+    "仅几何支持的贴纸/装饰小平面可合理无碰撞；有形家具默认碰撞，不按尺寸或模型名豁免。"
+  ],
+  "limitations": [
+    "原版实例不等于所有实现必须使用同一拓扑；静态接线/引用不证明机关运行。",
+    "本轮复审既有记录的适用边界，未重新启动游戏验证；运行结果仍需对应版本证据。"
+  ],
+  "procedures": [
+    {
+      "precondition": "准备按本条条件性做法实施",
+      "input": "已有设计、最终实体事实与本条完整证据",
+      "operation": "用 kit game find <本条实体类> --map <证据地图> 核对原版键与接线；涉及模型时用 kit game model/measure 核对。",
+      "artifact": "项目既有实施/交付记录中的证据与实际采用",
+      "acceptance": "前提满足，最终地图相应静态检查通过；运行能力另验",
+      "failure": "查不到来源或不满足前提则标待核/未覆盖，不照抄参数或伪造引用"
+    }
+  ],
+  "review": {
+    "version": 2,
+    "basis": "复审既有原版/FGD 参数记录与通用性边界",
+    "promoted_topology_checks": false
+  }
 }

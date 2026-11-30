@@ -144,7 +144,9 @@ def cmd(a) -> int:
             return kb.list_cmd(a.step)
         if a.sub == "search":
             return kb.search_cmd(a.query, a.step)
-        return kb.show_cmd(a.ids, a.format)
+        if a.sub == "adopt":
+            return kb.adopt_cmd(a.id, a.record, a.key, a.mode, a.precondition, a.consumer)
+        return kb.show_cmd(a.ids, a.format, a.hash, a.record)
     if c == "selftest":
         import selftest
         return selftest.run()
@@ -263,6 +265,15 @@ def parser():
     y = ss.add_parser("show", help="输出一条或多条知识的完整结构化规则、反例、不变量与原版证据")
     y.add_argument("ids", nargs="+", help="条目 id（从 list 或 search 取得）")
     y.add_argument("--format", choices=("compact", "json"), default="compact", help="输出格式（默认紧凑可读，json 为完整机器结构）")
+    y.add_argument("--hash", help="从已有采用记录检索旧内容 hash")
+    y.add_argument("--record", help="含旧内容版本的实施/交付 JSON 路径")
+    y = ss.add_parser("adopt", help="在已有实施/交付 JSON 中记录实际采用与可检索内容版本")
+    y.add_argument("id")
+    y.add_argument("--record", required=True)
+    y.add_argument("--key", required=True)
+    y.add_argument("--mode", required=True, help="采用方式/变体")
+    y.add_argument("--precondition", action="append", required=True, help="已满足前提，重复传入")
+    y.add_argument("--consumer", action="append", default=[], help="共用实现的受影响关/消费者")
     s.add_parser("selftest", help="Kit 自测（改脚本后跑）")
     return p
 

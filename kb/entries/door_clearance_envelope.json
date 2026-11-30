@@ -29,11 +29,13 @@
   "invariants": [
     {
       "check": "D1",
-      "rule": "任一开门方向打开后门洞平面及前后 0.9 m 净宽 >= route_door_w_min、净高 >= route_door_h_min"
+      "rule": "任一开门方向打开后门洞平面及前后 0.9 m 净宽 >= route_door_w_min、净高 >= route_door_h_min",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     },
     {
       "check": "B1",
-      "rule": "开门宽度之外的设计内墙保持完整，不得挖大块空洞"
+      "rule": "开门宽度之外的设计内墙保持完整，不得挖大块空洞",
+      "scope": "仅既有设计明确要求且静态规则支持时；不是通用机关拓扑约束"
     }
   ],
   "evidence": [
@@ -49,5 +51,52 @@
       },
       "notes": "game model 实测 doormain01.mdl = [9.0, 56.3, 104.5] u，doormain01_small.mdl = [9.0, 51.1, 107.2] u"
     }
-  ]
+  ],
+  "preconditions": [
+    "设计门洞净宽、选择门扇模型、切割斜墙门洞与布置门前净空",
+    "已有设计明确采用本条机制，并核对证据中实体类/参数的适用条件。"
+  ],
+  "facts": [
+    {
+      "type": "recorded_observation",
+      "evidence": 0,
+      "source": "c5m1_waterfront",
+      "entity": "prop_door_rotating",
+      "origin": "-2580 -244 -316.21",
+      "parameters": {
+        "model": "models/props_doors/doormain01_small.mdl",
+        "distance": "90",
+        "opendir": "0",
+        "spawnflags": "8192"
+      },
+      "statement": "该来源的已记录参数/实例；仅证明此案例配置，不证明所有变体或运行效果。"
+    }
+  ],
+  "recommendations": [
+    "原版常用木门 models/props_doors/doormain01.mdl 尺寸为 9.0 × 56.3 × 104.5 u（doormain01_small.mdl 为 9.0 × 51.1 × 107.2 u），安全屋门 checkpoint_door_01.mdl 为 9.8 × 68.4 × 105.0 u；设计门洞净宽必须 >= route_door_w_min。",
+    "门洞按设计宽度切穿墙体全厚：若墙体斜放（非正交 90°），门洞切割盒必须按墙体局部法线与切向旋转对齐并略微超出墙厚，确保斜墙两侧真正切通、没有斜角残边卡人。",
+    "门扇宽应与门洞匹配（或做双扇），打开后贴墙；门平面前后 0.9 m（约 35.4 u）内不得放按钮柱、桌椅、阻挡体。"
+  ],
+  "variants": [
+    "原版模型尺寸是实例测量，门洞按项目既定通行需求设计，不用案例尺寸改项目。"
+  ],
+  "limitations": [
+    "原版实例不等于所有实现必须使用同一拓扑；静态接线/引用不证明机关运行。",
+    "本轮复审既有记录的适用边界，未重新启动游戏验证；运行结果仍需对应版本证据。"
+  ],
+  "procedures": [
+    {
+      "precondition": "准备按本条条件性做法实施",
+      "input": "已有设计、最终实体事实与本条完整证据",
+      "operation": "用 kit game find <本条实体类> --map <证据地图> 核对原版键与接线；涉及模型时用 kit game model/measure 核对。",
+      "artifact": "项目既有实施/交付记录中的证据与实际采用",
+      "acceptance": "前提满足，最终地图相应静态检查通过；运行能力另验",
+      "failure": "查不到来源或不满足前提则标待核/未覆盖，不照抄参数或伪造引用"
+    }
+  ],
+  "review": {
+    "version": 2,
+    "basis": "复审既有原版/FGD 参数记录与通用性边界",
+    "promoted_topology_checks": false
+  }
 }
