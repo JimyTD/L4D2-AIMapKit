@@ -824,12 +824,12 @@ def check_geometry(c, md, design):
                     "取消缩放；确实放不下时登记 gaps.json 交回设计。",
                     key=design.locate(org) if design else None, where=org, entity={"class": "prop_static", "model": p.model, "index": i})
     if c.vmf_path and c.vmf_path.exists():
-        from srctools.vmf import VMF
         for vp in [c.vmf_path] + instance_files(c.vmf_path):
             if not vp.exists():
                 continue
             try:
-                v = VMF.parse(vp.read_text(encoding="utf-8", errors="ignore"))
+                from vmap import read_vmf_entities
+                v = read_vmf_entities(vp, md.entity_encoding, "VMF:" + rel(vp))
             except Exception:
                 continue
             for e in v.entities:
@@ -875,7 +875,9 @@ def check_resources(c, md, design):
     if c.vmf_path and c.vmf_path.exists():  # models vbsp dropped are only in the VMF
         for vp in [c.vmf_path] + instance_files(c.vmf_path):
             if vp.exists():
-                for m in re.findall(r'"model"\s+"([^"*]+\.mdl)"', vp.read_text(encoding="utf-8", errors="ignore"), re.I):
+                from vmap import entity_text
+                for m in re.findall(r'"model"\s+"([^"*]+\.mdl)"', vp.read_text(encoding="utf-8", errors="surrogateescape"), re.I):
+                    m = entity_text(m, md.entity_encoding, "VMF:" + rel(vp), "model")
                     seen.setdefault(m.lower().replace("\\", "/"), ("prop_static", None))
     rep.ran("R1", len(seen))
     for m, (cls, e) in sorted(seen.items()):
@@ -3322,6 +3324,10 @@ def kit_version():
 def write(c, level, step, groups, bsp, vmf, log, a, secs):
     import checkcontract
     rep = c.rep
+    encoding = getattr(getattr(c, "md", None), "entity_encoding", [])
+    if encoding:
+        rep.notes.append("实体文字含非法 UTF-8；显示使用反斜杠字节转义，原始字节见 entity_encoding.raw_hex："
+                         + json.dumps(encoding, ensure_ascii=False))
     pending = {}
     if c.build == "quick":
         # what only a full compile can judge: neither failed nor passed on a quick compile
@@ -3356,12 +3362,14 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
         "pending_full": sorted(pending),
         "provisional": rep.provisional, "decisions_used": sorted(c.used), "notes": rep.notes,
         "checks": checks, "findings": fails + warns,
+        "entity_encoding": encoding,
     })
     od = c.out_dir
     if hasattr(c, "object_facts"):
         import capabilities
         wr(od / "object-facts.json", plain({"schema": "kit.object-facts/1", "bsp": rel(bsp),
-                                            "objects": capabilities.public_facts(c.object_facts)}))
+                                            "objects": capabilities.public_facts(c.object_facts),
+                                            "entity_encoding": encoding}))
     wr(od / "verify.json", out)
     if c.build == "quick":
         wr(od / "verify-quick.json", out)

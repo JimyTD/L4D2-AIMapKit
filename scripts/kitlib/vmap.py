@@ -643,12 +643,50 @@ def last_runs(log_text: str):
 
 # ---------------------------------------------------------------- the map
 
+def entity_text(value, issues, source, field):
+    """Undo Source's ASCII/surrogateescape decoding, without losing invalid bytes."""
+    raw = value.encode("utf-8", errors="surrogateescape")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        display = raw.decode("utf-8", errors="backslashreplace")
+        issues.append({"source": source, "field": field, "encoding": "invalid UTF-8",
+                       "display": display, "raw_hex": raw.hex()})
+        return display
+
+
+def normalize_entities(vmf, issues, source):
+    for index, ent in enumerate([vmf.spawn] + list(vmf.entities)):
+        loc = f"{source}/entity:{index}"
+        for key, value in list(ent.items()):
+            k = entity_text(key, issues, loc, "key")
+            v = entity_text(value, issues, loc, k)
+            if k != key:
+                del ent[key]
+            ent[k] = v
+        for i, output in enumerate(ent.outputs):
+            for field in ("output", "target", "input", "params"):
+                value = getattr(output, field)
+                setattr(output, field, entity_text(value, issues, loc, f"output:{i}/{field}"))
+
+
+def read_vmf_entities(path, issues, source):
+    from srctools import Keyvalues
+    from srctools.vmf import VMF
+    tree = Keyvalues.parse(path.read_text(encoding="utf-8", errors="surrogateescape"))
+    vmf = VMF.parse(tree)
+    normalize_entities(vmf, issues, source)
+    return vmf
+
+
 class MapData:
     def __init__(self, bsp_path: Path):
         need_srctools()
         from srctools.bsp import BSP
         self.path = bsp_path
         self.bsp = BSP(bsp_path)
+        self.entity_encoding = []
+        normalize_entities(self.bsp.ents, self.entity_encoding, "BSP")
         self.name = bsp_path.stem
         self.ents = list(self.bsp.ents.entities)
         self.by_name = {}
