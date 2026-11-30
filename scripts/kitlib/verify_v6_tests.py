@@ -46,6 +46,49 @@ class StockSurfaceTests(unittest.TestCase):
         self.assertFalse(any(f["check"] == "A6" for f in audit([row]).findings))
 
 
+class StockPlacementTests(unittest.TestCase):
+    def placement(self, source, cls, z=0, phy_z=12):
+        from collections import defaultdict
+        import vmap
+        verts, tris = cube_mesh((0, 0, z), (20, 20, z + 20))
+        kind = "prop_static" if cls == "prop_static" else "prop_entity"
+        src = {"kind": kind, "entity": cls, "model": "models/fixture.mdl", "index": 0}
+        prop = solid((0, 0, phy_z), (20, 20, phy_z + 20))
+        prop.src = src
+        floor = solid((-100, -100, -16), (100, 100, 0))
+        floor.src = {"kind": "brush", "materials": ["concrete/floor"]}
+        mesh = {"src": src, "verts": verts, "tris": tris, "lo": verts.min(0), "hi": verts.max(0),
+                "solid": True, "phys_lo": phy_z}
+        md = SimpleNamespace(content=SimpleNamespace(source=lambda m: {"kind": source}),
+                             solids=lambda: [floor, prop], visible_models=lambda: [mesh],
+                             displacements=lambda: [])
+        values = defaultdict(lambda: 2, hanging_models=[], model_overlap_max_u=4,
+                             model_brush_intersect_max_u=4, ground_snap_tol_u=2)
+        c = SimpleNamespace(rep=verify.Report(), dec=values.__getitem__)
+        attached = set()
+        settled = verify.check_visible(c, md, None, attached)
+        verify.check_placement(c, md, None, settled, attached)
+        return c.rep
+
+    def test_stock_static_dynamic_and_physics_rest_warn_runtime(self):
+        for cls in ("prop_static", "prop_dynamic", "prop_physics", "prop_physics_override"):
+            with self.subTest(cls=cls):
+                r = self.placement("game_archive_source_unconfirmed", cls)
+                findings = [f for f in r.findings if f["check"] == "P3"]
+                self.assertTrue(findings)
+                self.assertEqual({f["severity"] for f in findings}, {"WARN"})
+                self.assertEqual(bool(r.coverage.get("A7")), cls.startswith("prop_physics"))
+
+    def test_visible_floating_fails_even_when_phy_rests_and_custom_physics_unchanged(self):
+        for cls in ("prop_static", "prop_dynamic", "prop_physics"):
+            with self.subTest(cls=cls):
+                r = self.placement("game_archive_source_unconfirmed", cls, z=8, phy_z=0)
+                self.assertTrue(any(f["check"] == "P3" and f["severity"] == "FAIL" for f in r.findings))
+        for source in ("BSP", "development_raw", "unknown"):
+            r = self.placement(source, "prop_physics")
+            self.assertTrue(any(f["check"] == "P3" and f["severity"] == "FAIL" for f in r.findings))
+
+
 def run():
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromModule(__import__(__name__)))
     return 0 if result.wasSuccessful() else 1

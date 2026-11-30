@@ -2727,6 +2727,8 @@ def check_placement(c, md, design, settled=None, vis_attached=None):
     # a model's overall box top counts as a surface too: furniture collision is often hollow (a counter is a front,
     # a back and a lip), while what sits on it rests on what the player sees
     anchored_p3, pending_hang = set(), []
+    visible_by_group = {(v["src"].get("kind"), v["src"].get("index"), v["src"].get("hammerid")): v
+                        for v in md.visible_models()} if hasattr(md, "visible_models") else {}
     for g, ss in groups.items():
         m = (ss[0].src.get("model") or "").lower()
         is_hang = any(fnmatch.fnmatch(m, pat) for pat in hang)
@@ -2754,7 +2756,14 @@ def check_placement(c, md, design, settled=None, vis_attached=None):
                     best = z
                 elif t.lo[2] <= lo[2] + snap < z:
                     inside = True  # its bottom is sunk into something below it: P1 or P2 reports that, not P3
-        if inside:
+        import capabilities
+        stock = capabilities.model_provenance(md.content.source(m) if hasattr(md, "content") else None) == "stock_archive"
+        visible = visible_by_group.get(g)
+        if stock and (visible is None or (visible["hi"] - visible["lo"]).max() > 1024
+                      or (visible["hi"] - visible["lo"]).min() < .5):
+            rep.uncovered("P3", str(g), "原版模型可见承托判定不在现有网格支持范围（缺网格、整栋建筑或薄片），不能用 PHY 底代替")
+            continue
+        if inside and not stock:
             anchored_p3.add(g)
             continue
         gap = lo[2] - best if best is not None else None
@@ -2762,16 +2771,24 @@ def check_placement(c, md, design, settled=None, vis_attached=None):
         is_phys = (ss[0].src.get("kind") == "prop_entity"
                    and str(ss[0].src.get("entity", "")).lower().startswith("prop_physics"))
         vis_lo = settled.get(g) if settled else None
-        vis_ok = not is_phys and ((vis_lo is not None and vis_lo < lo[2] - 0.1)
+        vis_ok = (stock or not is_phys) and ((vis_lo is not None and (stock or vis_lo < lo[2] - 0.1))
                                   or (vis_attached is not None and g in vis_attached))
-        if on_surf or vis_ok or _pieces_touch_brush(ss, g_vis_brush, tol):
+        if stock and vis_lo is not None and abs(lo[2] - vis_lo) > snap:
+            rep.add("P3", f"{ss[0].src.get('model')} 可见底已落位，碰撞底面与可见底相差 {lo[2] - vis_lo:.1f} 单位",
+                    "原版简化碰撞底面与外观不同。", "保持可见底贴承托面，保持原版模型。",
+                    severity="WARN", entity=solid_ref(ss[0]),
+                    extra={"visible_bottom_u": vis_lo, "collision_bottom_u": float(lo[2])})
+        if stock and is_phys and vis_lo is not None:
+            rep.runtime("A7", str(g), "运行时按 PHY 沉降，可见部分可能陷地；原版物理道具可见底已落位，仍待运行验证")
+        if vis_ok or (not stock and (on_surf or _pieces_touch_brush(ss, g_vis_brush, tol))):
             anchored_p3.add(g)
             continue
-        if is_hang:
+        if is_hang and not stock:
             pending_hang.append((g, ss, lo, hi, gap))
         else:
             p = np.array([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2]])
-            rep.add("P3", (f"{ss[0].src.get('model')} 悬空：底面比下面的地面或台面高 {gap:.0f} 单位（容许 {snap:.0f}）" if gap is not None else
+            rep.add("P3", (f"{ss[0].src.get('model')} 可见底未落在承托面或贴附墙顶；可见底 z={visible['lo'][2]:.1f}，碰撞底 z={lo[2]:.1f}" if stock else
+                          f"{ss[0].src.get('model')} 悬空：底面比下面的地面或台面高 {gap:.0f} 单位（容许 {snap:.0f}）" if gap is not None else
                            f"{ss[0].src.get('model')} 下面 512 单位内没有能放它的东西"),
                     "悬空的东西一眼就假；能推的物理道具掉下去还会砸人。", "落到下面的地面或台面上；挂墙、吊顶的模型写进 decisions.json 的 hanging_models 并紧贴墙面、顶棚或挂架。",
                     key=design.locate(p) if design else None, where=p, entity=solid_ref(ss[0]), extra={"gap": round(gap, 1) if gap is not None else None})
