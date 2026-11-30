@@ -99,6 +99,9 @@ for _cid, _g, _t in [
     ("S1", "supply", "设计里写的基础补给点位（种类和数量）在地图里有对应刷点"),
     ("S2", "supply", "补给和武器刷点落在真实承载面上，不悬空不陷地（未开物理下落时必须贴合下方可见表面）"),
     ("H1", "hazard", "标为致死的地面上方被对应的伤害触发区盖满"),
+    ("A5", "entities", "完整 BSP 对象的有效碰撞与明确能力要求一致"),
+    ("A6", "placement", "同一 XY 的可见局部台面与碰撞表面一致"),
+    ("A7", "entities", "物理、破坏、拾取与 AI 使用的运行验证"),
     ("V1", "level", "换关不指回本图，两边 landmark 同名都在"), ("V2", "level", "已做出的最后一关是临时终局"),
     ("R1", "resources", "没有缺失或 0 字节的资源"), ("R2", "resources", "自制贴图是 VTF 7.4、尺寸是 2 的幂"),
     ("T1", "text", "文字不镜像"), ("T2", "text", "文字不超出承载面、不重复、不被截断"),
@@ -118,6 +121,16 @@ for _cid, _g, _t in [
 class Report:
     def __init__(self):
         self.findings, self.counts, self.provisional, self.notes = [], {}, {}, []
+        self.coverage, self.na = {}, {}
+
+    def uncovered(self, cid, obj, reason):
+        self.coverage.setdefault(cid, []).append({"object": obj, "state": "unsupported", "reason": reason})
+
+    def runtime(self, cid, obj, reason):
+        self.coverage.setdefault(cid, []).append({"object": obj, "state": "pending_runtime", "reason": reason})
+
+    def inapplicable(self, cid, evidence):
+        self.na[cid] = evidence
 
     def ran(self, cid, n=1):
         self.counts[cid] = self.counts.get(cid, 0) + n
@@ -3222,6 +3235,9 @@ def run(level, a) -> int:
         check_interact(c, md, design, W, reach, sim, graph)
     if "entities" in groups:
         check_entities(c, md, design)
+    if "entities" in groups or "placement" in groups:
+        import capabilities
+        capabilities.check(c, md, design)
     if "supply" in groups:
         check_supply(c, md, design)
     if "hazard" in groups:
@@ -3299,6 +3315,10 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
         "checks": checks, "findings": fails + warns,
     })
     od = c.out_dir
+    if hasattr(c, "object_facts"):
+        import capabilities
+        wr(od / "object-facts.json", plain({"schema": "kit.object-facts/1", "bsp": rel(bsp),
+                                            "objects": capabilities.public_facts(c.object_facts)}))
     wr(od / "verify.json", out)
     if c.build == "quick":
         wr(od / "verify-quick.json", out)

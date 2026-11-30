@@ -526,14 +526,20 @@ class Content:
                         files[q] = dq
                 fs = VirtualFileSystem(files)
                 md = Model(fs, fs[p])
-                pieces = parse_phy(files[p[:-4] + ".phy"]) if p[:-4] + ".phy" in files else []
+                phy_error = None
+                try:
+                    pieces = parse_phy(files[p[:-4] + ".phy"]) if p[:-4] + ".phy" in files else []
+                except Exception as exc:
+                    pieces, phy_error = [], f"{type(exc).__name__}: {exc}"
                 vt = files.get(p[:-4] + ".dx90.vtx")
                 mats = []
                 for t in md.iter_textures():
                     mats.append(t.lower().replace("\\", "/"))
                 res = {"hull_lo": np.array(list(md.hull_min), float), "hull_hi": np.array(list(md.hull_max), float),
                        "pieces": pieces, "static_ok": Flags.static_prop in md.flags and "prop_data" not in (md.keyvalues or ""),
-                       "tris": vtx_tris(vt) if vt else None, "materials": mats}
+                       "tris": vtx_tris(vt) if vt else None, "materials": mats,
+                       "phy_present": p[:-4] + ".phy" in files, "phy_error": phy_error,
+                       "keyvalues": md.keyvalues, "mass": md.mass}
                 vv = files.get(p[:-4] + ".vvd")
                 try:
                     res["mesh"] = mesh_tris(data, vv, vt) if vv and vt else None
@@ -789,6 +795,30 @@ class MapData:
             if sols:
                 out.append((ent, sols))
         return out
+
+    def object_inventory(self):
+        """Full BSP mother table. Never derive audit input from solids()/visible_models()."""
+        import capabilities
+        rows = []
+        for i, e in enumerate(self.ents):
+            rows.append({"id": f"entity:{i}", "kind": "entity", "raw": dict(e.items()),
+                         "entity": e, "model": e["model"] if e["model"].lower().endswith(".mdl") else None,
+                         "origin": vec(e["origin"]), "rotation": rot(e["angles"] or "0 0 0")})
+        for i, p in enumerate(self.bsp.props):
+            rows.append({"id": f"static:{i}", "kind": "static", "raw": {
+                "classname": "prop_static", "solid": str(int(p.solidity)), "flags": str(int(p.flags.value)),
+                "skin": str(p.skin), "model": p.model}, "entity": None, "model": p.model,
+                "origin": np.array(list(p.origin)), "rotation": rot((p.angles.pitch, p.angles.yaw, p.angles.roll))})
+        world, ent_brushes = self._brush_lists()
+        for i, (e, br) in enumerate([(self.bsp.ents.spawn, br) for br in world] + ent_brushes):
+            o, M = (vec(e["origin"]), rot(e["angles"] or "0 0 0"))
+            s = self._brush_solid(br, {"entity": e["classname"], "name": e["targetname"]},
+                                  None if e is self.bsp.ents.spawn else M, o)
+            rows.append({"id": f"brush:{i}", "kind": "brush", "raw": dict(e.items()),
+                         "entity": e, "shape": s, "model": None, "origin": o, "rotation": M})
+        for row in rows:
+            capabilities.populate(self, row)
+        return rows
 
     def visible_models(self):
         """Every placed model as the player sees it, with or without collision: [{"src", "verts" (world),
