@@ -113,7 +113,7 @@ def show_cmd(ids: list[str], fmt: str = "compact", version=None, record_path=Non
                 print(field + ":")
                 for item in rec[field]:
                     print("  - " + (item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)))
-        print("rules:")
+        print("rules:（兼容条件性建议；按上文前提、变体与限制使用，非通用硬检查）")
         for r in rec.get("rules") or []:
             print(f"  - {r}")
         if rec.get("anti_patterns"):

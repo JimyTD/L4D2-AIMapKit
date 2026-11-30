@@ -486,10 +486,12 @@ class Content:
                 if (Path(g) / d).exists():
                     self.raws.append(RawFileSystem(Path(g) / d))
         self._models = {}
+        self.reads = {}
 
     def where(self, path):
         """'pak' | 'game' | None (missing); 'empty' for a packed file of 0 bytes."""
         p = path.lower().replace("\\", "/")
+        self.read(p)  # Include existence/content checks in the report's actual inputs.
         if p in self.pak:
             return "empty" if self.pak[p].file_size == 0 else "pak"
         for fs in self.vpks + self.raws:
@@ -497,14 +499,32 @@ class Content:
                 return "game"
         return None
 
-    def read(self, path):
+    def source(self, path):
         p = path.lower().replace("\\", "/")
         if p in self.pak:
-            return self.zip.read(self.pak[p])
+            return {"kind": "BSP", "path": p}
+        for fs in self.vpks:
+            if p in fs:
+                return {"kind": "game_archive_source_unconfirmed", "path": str(fs.path)}
+        for fs in self.raws:
+            if p in fs:
+                return {"kind": "development_raw", "path": str(Path(fs.path) / p)}
+        return {"kind": "missing", "path": p}
+
+    def read(self, path):
+        from closure import digest
+        p = path.lower().replace("\\", "/")
+        if p in self.pak:
+            data = self.zip.read(self.pak[p])
+            self.reads[p] = digest(data)
+            return data
         for fs in self.vpks + self.raws:
             if p in fs:
                 with fs[p].open_bin() as f:
-                    return f.read()
+                    data = f.read()
+                    self.reads[p] = digest(data)
+                    return data
+        self.reads[p] = None
         return None
 
     def model(self, path):
@@ -815,7 +835,8 @@ class MapData:
             s = self._brush_solid(br, {"entity": e["classname"], "name": e["targetname"]},
                                   None if e is self.bsp.ents.spawn else M, o)
             rows.append({"id": f"brush:{i}", "kind": "brush", "raw": dict(e.items()),
-                         "entity": e, "shape": s, "model": None, "origin": o, "rotation": M})
+                         "entity": e, "shape": s, "brush_contents": int(br.contents.value),
+                         "model": None, "origin": o, "rotation": M})
         for row in rows:
             capabilities.populate(self, row)
         return rows

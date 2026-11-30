@@ -89,6 +89,14 @@ def bsp_view(data, map_name):
             roots.append((material(o.texture.mat), "BSP overlay", False))
         unknown = []
         for e in bsp.ents.entities:
+            # Supported FGD-class defaults are engine-loaded roots even when the
+            # BSP omits a model key. Random item/melee choices remain explicit unknowns.
+            from verify import SUPPLY_FGD_MODELS
+            cls = e["classname"].lower()
+            if cls in SUPPLY_FGD_MODELS and cls not in ("weapon_spawn", "weapon_melee_spawn") and not e["model"].lower().endswith(".mdl"):
+                roots.append((SUPPLY_FGD_MODELS[cls], "FGD model default: " + cls, False))
+            if cls in ("weapon_spawn", "weapon_item_spawn", "weapon_melee_spawn", "upgrade_spawn"):
+                unknown.append("FGD/运行武器或物品变体未全部覆盖：" + cls)
             for k, v in e.items():
                 if not v:
                     continue
@@ -153,7 +161,7 @@ def dependencies(path, data, read):
                 edges.append((q, "optional companion present", False))
     elif path.endswith(".vmt"):
         from srctools import Keyvalues
-        kv = Keyvalues.parse(data.decode("utf-8-sig"), path)
+        kv = Keyvalues.parse(data.decode("utf-8-sig"), path, allow_escapes=False)
         for node in kv.iter_tree():
             if node.has_children():
                 continue
@@ -165,6 +173,19 @@ def dependencies(path, data, read):
                 edges.append((material(v), "VMT include", False))
             elif k == "$fallbackmaterial":
                 edges.append((material(v), k, False))
+    elif path == "addoninfo.txt" or path.startswith("missions/") and path.endswith(".txt"):
+        from srctools import Keyvalues
+        kv = Keyvalues.parse(data.decode("utf-8-sig"), path, allow_escapes=False)
+        for node in kv.iter_tree():
+            if node.has_children():
+                continue
+            value = node.value
+            if node.name.lower() == "map":
+                edges.append(("maps/" + value + ".bsp", "mission map", False))
+            elif re.search(r"\.(vmt|vtf|mdl|nut|wav|mp3|jpg|png)$", value, re.I):
+                edges.append((script(value) if value.endswith(".nut") else value, "plugin config", False))
+            elif node.name.lower() == "image":
+                edges.append(("materials/" + value.removesuffix(".vtf") + ".vtf", "mission image", False))
     elif path.endswith(".nut"):
         text = data.decode("utf-8-sig")
         calls = re.findall(r"\b(IncludeScript|DoIncludeScript|PrecacheModel|PrecacheSound|PrecacheScriptSound)\s*\(\s*([^\n,)]+)", text)
@@ -235,14 +256,25 @@ class Closure:
             elif q not in self.records:
                 self.records[q] = {"source": layer.name, "sha256": digest(data), "bytes": len(data), "resolved": True}
             self.edges.append({"from": mdl + ":collision requirement", "to": q})
-        # Companions must come from the same verified layer as the MDL. A cross-layer
-        # version mix cannot be validated by just finding files of the right names.
+        # Source header checksums independently bind MDL/VVD/VTX/PHY versions.
+        # Verified official overlays can legitimately inherit unchanged companions;
+        # simply finding similarly named files isn't enough to join them.
         for p, row in list(self.records.items()):
             if p.endswith(".mdl"):
+                mdl_data = self.resolve(p)[0]
+                checksum = mdl_data[8:12] if mdl_data[:4] == b"IDST" and len(mdl_data) >= 12 else None
                 for ext in (".phy", ".vvd", ".dx90.vtx", ".ani"):
                     r = self.records.get(p[:-4] + ext)
-                    if r and r["source"] != row["source"]:
-                        self.failures.append(f"模型伴随来源不一致：{p} / {ext}")
+                    if not r:
+                        continue
+                    data = self.resolve(p[:-4] + ext)[0]
+                    offset = {".phy": 12, ".vvd": 8, ".dx90.vtx": 16}.get(ext)
+                    coherent = checksum is not None and offset is not None and len(data) >= offset + 4 and data[offset:offset + 4] == checksum
+                    r["mdl_checksum_verified"] = coherent
+                    if checksum is not None and offset is not None and not coherent:
+                        self.failures.append(f"模型伴随内容版本不符：{p} / {ext}")
+                    if r["source"] != row["source"] and not coherent:
+                        self.failures.append(f"模型伴随来源不一致且未证实内容版本：{p} / {ext}")
         return self.report()
 
     def report(self):
@@ -261,7 +293,8 @@ def collect(stage, bsps, vanilla, development, entry_scripts=()):
     for map_name, bsp_path in bsps.items():
         packed, roots, unknown = bsp_view(Path(bsp_path).read_bytes(), map_name)
         walker = Closure([packed, base, *vanilla, *development])
-        walker.walk(roots + [(script(s), "explicit entry", False) for s in entry_scripts])
+        configs = [(p, "plugin config root", False) for p in base.files if p == "addoninfo.txt" or p.startswith("missions/") and p.endswith(".txt")]
+        walker.walk(roots + configs + [(script(s), "explicit entry", False) for s in entry_scripts])
         walker.unknown += unknown
         for p, row in walker.records.items():
             if row["source"].startswith("development:"):
@@ -276,9 +309,16 @@ def collect(stage, bsps, vanilla, development, entry_scripts=()):
     return reports
 
 
-def validate(vpk_path, expected_bsps, vanilla, entry_scripts=()):
+def validate(vpk_path, expected_bsps, vanilla, entry_scripts=(), expected_plugin=None, expected_resources=None):
     addon = archive_layer(vpk_path, "addon")
     reports = {}
+    root_failures = []
+    if addon.read("addoninfo.txt") is None or not any(p.startswith("missions/") and p.endswith(".txt") for p in addon.files):
+        root_failures.append("插件配置根缺失")
+    for path, expected_hash in (expected_plugin or {}).items():
+        value = addon.read(path)
+        if value is None or digest(value) != expected_hash:
+            root_failures.append("插件配置根与收集输入不一致：" + path)
     for map_name, expected in expected_bsps.items():
         data = addon.read(f"maps/{map_name}.bsp")
         if data is None or digest(data) != digest(Path(expected).read_bytes()):
@@ -287,10 +327,19 @@ def validate(vpk_path, expected_bsps, vanilla, entry_scripts=()):
         try:
             packed, roots, unknown = bsp_view(data, map_name)
             walker = Closure([packed, addon, *vanilla])
-            walker.walk(roots + [(script(s), "explicit entry", False) for s in entry_scripts])
+            configs = [(p, "plugin config root", False) for p in addon.files if p == "addoninfo.txt" or p.startswith("missions/") and p.endswith(".txt")]
+            walker.walk(roots + configs + [(script(s), "explicit entry", False) for s in entry_scripts])
             walker.unknown += unknown
+            # Static checks were run with these actual resource contents. A package
+            # cannot silently substitute another model/PHY/material version while
+            # keeping the same BSP and claiming that report still verifies it.
+            for path, expected_hash in (expected_resources or {}).get(map_name, {}).items():
+                value = walker.resolve(path)[0]
+                actual_hash = digest(value) if value is not None else None
+                if actual_hash != expected_hash:
+                    walker.failures.append("包内有效资源与静态核验输入不一致：" + path)
             reports[map_name] = walker.report()
         except Exception as exc:
             reports[map_name] = {"status": "fail", "failures": [f"包内 BSP 解析失败：{exc}"]}
-    return {"vpk": addon.identity, "maps": reports,
-            "passed": all(r["status"] != "fail" for r in reports.values()), "runtime": "pending_runtime"}
+    return {"vpk": addon.identity, "maps": reports, "root_failures": root_failures,
+            "passed": not root_failures and all(r["status"] != "fail" for r in reports.values()), "runtime": "pending_runtime"}

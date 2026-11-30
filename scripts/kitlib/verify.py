@@ -124,6 +124,11 @@ class Report:
     def __init__(self):
         self.findings, self.counts, self.provisional, self.notes = [], {}, {}, []
         self.coverage, self.na = {}, {}
+        self.objects = {}
+
+    def object_checked(self, cid, obj):
+        self.objects.setdefault(cid, set()).add(obj)
+        self.ran(cid)
 
     def uncovered(self, cid, obj, reason):
         self.coverage.setdefault(cid, []).append({"object": obj, "state": "unsupported", "reason": reason})
@@ -1057,12 +1062,15 @@ def check_models(c, md, design):
         if m.endswith(".mdl"):
             seen.setdefault(m, []).append(vmap_vec(e["origin"]))
     rep.ran("M1", len([m for m in seen if m in ct.pak]))
+    if not any(m in ct.pak for m in seen):
+        rep.inapplicable("M1", "完整 BSP 实体/static prop 与内嵌资源母表没有适用自制档位的内嵌模型")
     if len(maxes) >= 2:
         for m, pts in sorted(seen.items()):
             if m not in ct.pak:
                 continue
             mi = ct.model(m)
             if not mi or mi.get("tris") is None:
+                rep.uncovered("M1", m, "自制模型三角拓扑无法解析")
                 continue
             near = min((float(np.min(np.linalg.norm(route[:, :2] - p[:2], axis=1))) for p in pts), default=1e9) if len(route) else 0
             cap = maxes[-1] if near <= 25 / 0.0254 else maxes[0]
@@ -1713,6 +1721,9 @@ def clear_width(md, W, ctr, R, z0, step, hneed, zone, leaves, leaf_solids, span)
 def check_corridors(c, md, design, W):
     import vmap
     rep = c.rep
+    if not design.corridors():
+        rep.inapplicable("W4", "完整设计空间母表没有 corridor 类型空间")
+        return
     cmin, smin, hmin = float(c.dec("corridor_min")), float(c.dec("squeeze_min")), float(c.dec("headroom_min"))
     step = float(c.dec("step_max"))
     for key, r, z, squeeze, sid, st in design.corridors():
@@ -1760,6 +1771,20 @@ def check_logic(c, md, design, graph):
     import vlogic
     rep = c.rep
     f = vlogic.fgd()
+    if not graph.edges:
+        rep.inapplicable("L1", "完整 BSP 输出母表没有输出接线")
+        rep.inapplicable("L2", "完整 BSP 输出母表没有需核对的 I/O 名称")
+    if f is not None:
+        from project import game_dir
+        pending_fgd = [game_dir() / "bin" / "left4dead2.fgd"]
+        c.rule_input_paths = getattr(c, "rule_input_paths", set())
+        while pending_fgd:
+            path = pending_fgd.pop().resolve()
+            if path in c.rule_input_paths:
+                continue
+            c.rule_input_paths.add(path)
+            if path.is_file():
+                pending_fgd += [path.parent / rel for rel in re.findall(r'@include\s+"([^"\n]+)"', path.read_text(encoding="utf-8", errors="replace"), re.I)]
     for ed in graph.edges:
         src, out, tname, inp, param, delay, times = ed
         rep.ran("L1")
@@ -1772,19 +1797,27 @@ def check_logic(c, md, design, graph):
                     "改成存在的实体名（实例里的名字会被加前缀，主图引用实例里的东西要用 @ 开头的名字）。", key=key, where=p, entity=ent_ref(src))
             continue
         if f is None:
+            rep.uncovered("L2", vlogic.fmt_edge(ed), "缺实际 FGD 输入，I/O 名称未核验")
             continue
         io = vlogic.io_names(src["classname"].lower())
+        if io is None:
+            rep.uncovered("L2", vlogic.fmt_edge(ed), "输出实体类的 FGD I/O 名称未覆盖")
         if io and out not in io[1]:
             rep.add("L2", f"{src['classname']} 没有输出 {out}（{vlogic.fmt_edge(ed)}）", "FGD 里没有的输出永远不会触发。",
                     f"改成这个类有的输出：{', '.join(sorted(io[1])[:12])} …", key=key, where=p, entity=ent_ref(src))
-        for t in ts[:1]:
+        for t in ts:
             io2 = vlogic.io_names(t["classname"].lower())
+            if io2 is None:
+                rep.uncovered("L2", vlogic.fmt_edge(ed), "目标实体类的 FGD I/O 名称未覆盖")
             if io2 and inp not in io2[0]:
                 rep.add("L2", f"{t['classname']} {tname} 没有输入 {inp}（{vlogic.fmt_edge(ed)}）", "FGD 里没有的输入被引擎忽略。",
                         f"改成目标类有的输入：{', '.join(sorted(io2[0])[:12])} …", key=key, where=p, entity=ent_ref(src))
     if f is None:
         rep.notes.append("没找到游戏的 FGD，输出、输入名没查（L2）")
     evs = design.spec.get("events", []) if design else []
+    if design and not evs:
+        for cid in ("L3", "L4", "L5"):
+            rep.inapplicable(cid, "完整设计事件母表没有事件要求")
     for ev in evs:
         rep.ran("L3")
         key = f"events/event/-/{ev['id']}"
@@ -1993,6 +2026,8 @@ def element_ents(md, owner, eid):
 
 def check_interact(c, md, design, W, reach, sim, graph):
     rep = c.rep
+    if not any(e["classname"].lower().startswith(("prop_door", "func_door")) and int(e["spawnflags"] or 0) & 2048 for e in md.ents):
+        rep.inapplicable("I2", "完整 BSP 实体母表没有开局锁定的门")
     for key, owner, o, p, lv in design.objects():
         kind = o.get("kind")
         if kind not in ("button", "elevator") and not (kind == "clutter_block" and o.get("fires")):
@@ -2054,6 +2089,8 @@ def door_key(design, e):
 def check_entities(c, md, design):
     import vlogic
     rep = c.rep
+    if not any(o.get("kind") == "vehicle" for _, _, o, _, _ in design.objects()):
+        rep.inapplicable("E2", "完整设计对象母表没有 vehicle 路径要求")
     for key, owner, o, p, lv in design.objects():
         kind = o.get("kind")
         need = REAL_CLASSES.get(kind)
@@ -2357,8 +2394,8 @@ def check_hazard(c, md, design):
             if not hz:
                 continue
             count += 1
-            rep.ran("H1")
             key = f"{aid}/ground/-/{gz['id']}"
+            rep.object_checked("H1", key)
             g_poly = watercheck.ground_poly(gz.get("polys", []), design)
             if not g_poly.is_valid or g_poly.area <= 0:
                 rep.uncovered("H1", key, "缺有效地面分区几何")
@@ -2386,6 +2423,8 @@ def check_hazard(c, md, design):
                     damage = float(ent["damage"] or 0)
                     dtype = int(ent["damagetype"] or 0)
                     disabled = int(ent["StartDisabled"] or 0)
+                    if not math.isfinite(damage):
+                        raise ValueError("非有限伤害参数")
                 except ValueError:
                     unknown.append("伤害实体参数无法解析")
                     continue
@@ -2768,6 +2807,12 @@ def check_visible(c, md, design, attached_out=None):
     g_mesh = vmap.Grid([vmap.Solid(vmap.axial(m["lo"], m["hi"]), m["lo"], m["hi"], 0, m["src"]) for m in meshes], 128)
     rep.ran("P4", len(vis))
     rep.ran("P5", sum(1 for m in vis if not m["solid"]))
+    if not any(not m["solid"] for m in vis):
+        candidates = [r for r in getattr(c, "object_facts", []) if r.get("model") and r["configuration"].get("player") is False]
+        if candidates:
+            rep.uncovered("P5", "models", "无碰撞模型未进入可解析可见网格母表")
+        else:
+            rep.inapplicable("P5", "完整 BSP 模型配置母表没有无碰撞装饰对象")
     here = lambda p: design.locate(p) if design else None  # noqa: E731
     is_brush = lambda x: isinstance(x, vmap.Solid)  # noqa: E731
     box = lambda x: (x.lo, x.hi) if is_brush(x) else (x["lo"], x["hi"])  # noqa: E731
@@ -3192,6 +3237,7 @@ def run(level, a) -> int:
         want = a.only.split(",")
         groups = [g for g in groups if g in want]
     md = vmap.MapData(bsp)
+    c.md = md
     log_text = log.read_text(encoding="utf-8", errors="ignore") if log.exists() else ""
     # quick or full compile: --build says which one this is meant to be; without it, read from the log
     mode, why = build_mode(vmap.last_runs(log_text))
@@ -3274,6 +3320,7 @@ def kit_version():
 
 
 def write(c, level, step, groups, bsp, vmf, log, a, secs):
+    import checkcontract
     rep = c.rep
     pending = {}
     if c.build == "quick":
@@ -3283,20 +3330,29 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
     fails = [f for f in rep.findings if f["severity"] == "FAIL"]
     warns = [f for f in rep.findings if f["severity"] == "WARN"]
     checks = []
+    inputs = checkcontract.input_manifest(c, getattr(c, "md", None))
     for cid, (g, title) in CHECKS.items():
         if g in groups:
             n_f = sum(1 for f in fails if f["check"] == cid)
             n_w = sum(1 for f in warns if f["check"] == cid)
-            st = "待完整编译" if cid in pending else ("错" if n_f else "提醒" if n_w else "过")
+            coverage = checkcontract.result(cid, rep, cid in pending)
+            labels = {"pass": "通过", "fail": "失败", "not_applicable": "不适用（已证）", "unsupported": "未覆盖", "pending_runtime": "运行待验"}
+            st = "待完整编译" if cid in pending else labels[coverage["state"]]
             checks.append({"id": cid, "group": g, "title": title, "checked": rep.counts.get(cid, 0), "fail": n_f, "warn": n_w,
-                           "pass": None if cid in pending else n_f == 0, "status": st})
+                           "pass": coverage["state"] == "pass", "status": st, **coverage,
+                           "rule_version": checkcontract.rule_version(cid), "inputs": inputs,
+                           "input_sha256": checkcontract.fingerprint(inputs)})
+    uncovered = [r["id"] for r in checks if r["state"] == "unsupported" and r["id"] not in pending]
+    passed = not fails and not uncovered
     build = {"mode": c.build, "from": c.build_from, "log_says": "quick" if c.build_why else "full", "why": c.build_why,
              "vmf_sha": vmf_sha(vmf)}
     out = plain({
-        "schema": "kit.verify/1.0", "level": level, "step": step, "groups": groups,
-        "map": {"bsp": rel(bsp), "vmf": rel(vmf), "log": rel(log), "bsp_mtime": int(bsp.stat().st_mtime), "bsp_size": bsp.stat().st_size},
+        "schema": "kit.verify/2.0", "level": level, "step": step, "groups": groups,
+        "map": {"bsp": rel(bsp), "vmf": rel(vmf), "log": rel(log), "bsp_mtime": int(bsp.stat().st_mtime), "bsp_size": bsp.stat().st_size,
+                "bsp_sha256": checkcontract.file_hash(bsp)},
         "kit": kit_version(), "seconds": round(secs, 1), "build": build, "only": a.only or None,
-        "passed": not fails, "fail": len(fails), "warn": len(warns),
+        "passed": passed, "technical_passed": passed and c.build == "full" and not pending and not a.only,
+        "runtime": "pending_runtime", "static_uncovered": uncovered, "fail": len(fails), "warn": len(warns),
         "pending_full": sorted(pending),
         "provisional": rep.provisional, "decisions_used": sorted(c.used), "notes": rep.notes,
         "checks": checks, "findings": fails + warns,
@@ -3310,23 +3366,25 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
     if c.build == "quick":
         wr(od / "verify-quick.json", out)
     (od / "VERIFY.md").write_text(markdown(out), encoding="utf-8")
-    print(f"kit verify L{level:02d}（到 {step}，{'快速档' if c.build == 'quick' else '完整编译'}）：{'通过' if not fails else f'{len(fails)} 条错误'}"
+    print(f"kit verify L{level:02d}（到 {step}，{'快速档' if c.build == 'quick' else '完整编译'}）：{'静态核验通过，运行待验' if passed else f'{len(fails)} 条错误，{len(uncovered)} 项静态未覆盖'}"
           + (f"，{len(warns)} 条提醒" if warns else "") + (f"，待完整编译 {'、'.join(sorted(pending))}" if pending else "")
           + f"；{rel(od / 'verify.json')}、{rel(od / 'VERIFY.md')}（{secs:.0f} 秒）")
     for ch in checks:
         if ch["id"] in pending:
             if "-v" in sys.argv:
                 print(f"  WAIT {ch['id']} {ch['title']}：待完整编译（{pending[ch['id']]}）")
-        elif ch["fail"] or ch["warn"] or "-v" in sys.argv:
-            print(f"  {'FAIL' if ch['fail'] else 'WARN' if ch['warn'] else 'PASS'} {ch['id']} {ch['title']}：查了 {ch['checked']}，错 {ch['fail']}" + (f"，提醒 {ch['warn']}" if ch["warn"] else ""))
+        elif ch["fail"] or ch["warn"] or ch["state"] in ("unsupported", "pending_runtime") or "-v" in sys.argv:
+            print(f"  {ch['state'].upper()} {ch['id']} {ch['title']}：查了 {ch['checked']}，错 {ch['fail']}" + (f"，提醒 {ch['warn']}" if ch["warn"] else "")
+                  + ("；" + "；".join(r["reason"] for r in ch["reasons"][:3]) if ch["reasons"] else ""))
     if rep.provisional:
         print("  待补的待决定项（用了 Kit 起始值）：" + "、".join(sorted(rep.provisional)))
-    return 1 if fails else 0
+    return 0 if passed else 1
 
 
 def markdown(o):
     L = [f"# kit verify L{o['level']:02d}（到 {o['step']}）", "",
          f"地图 {o['map']['bsp']}；结果：{'通过' if o['passed'] else '没通过'}，错误 {o['fail']} 条，提醒 {o['warn']} 条。Kit {o['kit']}。", "",
+         "静态核验与技术发布门槛、运行验收分开；运行待验：" + o.get("runtime", "pending_runtime") + "。", "",
          f"编译：{'快速档' if o['build']['mode'] == 'quick' else '完整编译'}（按{o['build']['from']}）"
          + (f"；日志里：{'；'.join(o['build']['why'])}" if o["build"]["why"] else "")
          + (f"。待完整编译（快速档上不判，完整编译后再跑一次 kit verify）：{'、'.join(o['pending_full'])}" if o["pending_full"] else "") + "。", "",
@@ -3338,6 +3396,10 @@ def markdown(o):
         L.append("")
     L += ["## 各项检查", "", "| 编号 | 检查 | 结果 | 查了 | 错 | 提醒 |", "|---|---|---|---|---|---|"]
     L += [f"| {c['id']} | {c['title']} | {c['status']} | {c['checked']} | {c['fail']} | {c['warn']} |" for c in o["checks"]]
+    L.append("")
+    for ch in o["checks"]:
+        if ch.get("reasons"):
+            L += [f"- {ch['id']} {ch['state']}：" + "；".join(f"{r.get('object') or ''} {r['reason']}" for r in ch["reasons"])]
     L.append("")
     if o["notes"]:
         L += ["说明：" + "；".join(o["notes"]), ""]

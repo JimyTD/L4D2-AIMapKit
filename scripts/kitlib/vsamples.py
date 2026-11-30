@@ -496,7 +496,7 @@ def hanging_attached_ok(m):
     m.ent("prop_static", model=CEIL_LIGHT, origin="300 560 234", angles="0 0 0", solid="6")
     m.ent("prop_static", model=SHOP_LIGHT, origin="420 560 216.98", angles="0 0 0", solid="6")
     m.ent("prop_static", model=SHELF, origin="200 560 0", angles="0 0 0", solid="6")
-    m.ent("prop_dynamic", model=HANGER, origin="214.5 560 65", angles="0 0 0", solid="0")
+    m.ent("prop_dynamic", model=HANGER, origin="214.5 560 65", angles="0 0 0", solid="6")
     m.ent("prop_static", model=WALL_LIGHT, origin="214.5 540 50", angles="0 270 0", solid="6")
 
 

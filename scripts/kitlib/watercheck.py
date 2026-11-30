@@ -156,7 +156,7 @@ def check(c, md, design):
                     rep.uncovered("H2", key, "设计声称真实水但缺静态验收输入 water.bottom_m/surface_m")
                 continue
             declared += 1
-            rep.ran("H2")
+            rep.object_checked("H2", key)
             if not valid_water(value):
                 rep.add("H2", f"{key} water 声明无效", "绝对米值必须有限且 bottom_m < surface_m。", "修正声明，不重解释 elev_m。", key=key)
                 continue

@@ -131,7 +131,7 @@ def cmd(a) -> int:
     if c == "nav":
         import nav
         if a.sub == "stage":
-            return nav.stage(a.level, a.game_dir, a.addons, a.vpk)
+            return nav.stage(a.level, a.game_dir, a.addons, a.vpk, a.nav_source)
         if a.sub == "collect":
             return nav.collect(a.level, a.game_dir, a.keep_loose)
         return nav.clean(a.game_dir)
@@ -240,6 +240,7 @@ def parser():
     x = s.add_parser("nav", help="导航网格流转：stage 放散装图进游戏生成/修补，collect 收回 nav/ 并清理散装，clean 清理残留")
     ss = x.add_subparsers(dest="sub", required=True)
     y = ss.add_parser("stage", help="把这一关的 .bsp（本地 build 或 VPK 解出）和已有 .nav 放到游戏 left4dead2/maps/")
+    y.add_argument("--nav-source", choices=("repo", "vpk", "none"), help="多个 NAV 候选时明确选择输入来源")
     y.add_argument("level", type=int)
     y.add_argument("--game-dir", help="游戏根目录（默认 kit.local.json 的 game_dir）")
     y.add_argument("--addons", help="VPK 所在 addons 目录（默认 <游戏>/left4dead2/addons）")

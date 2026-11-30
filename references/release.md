@@ -47,8 +47,8 @@ kit release [--upto <关号>] --notes "<这一版改了什么>" [--dry-run] [--a
 
 ## 导航网格与多机流转（`kit nav`）
 
-- 导航文件 `nav/<地图>.nav` 走 Git LFS 提交；**无需重编 BSP**，收回 `.nav` 后重跑 `kit release` 即可 1 秒并排打进 `.vpk`。
-- 在游戏里做导航必须把散装 `.bsp` 放到 `<游戏>/left4dead2/maps/`，用完必须清理：散装 `.bsp`/`.nav` 的加载优先级高于 `addons/*.vpk`，残留会遮蔽后续 VPK。使用 `kit nav stage <关号>` 放入（副机无 `build/` 时自动从 `addons/*.vpk` 或 `--vpk` 解出 `.bsp`），退出游戏后用 `kit nav collect <关号>` 收回 `nav/` 并自动删除散装文件；也可随时用 `kit nav clean` 清理残留（若散装 `.nav` 更新会拒绝误删并提示先 `collect`）。
+- 导航文件 `nav/<地图>.nav` 走 Git LFS 提交；**无需重编 BSP**，收回 `.nav` 后重跑 `kit release` 即可 按当前技术检查和资源闭包要求重新打进 `.vpk`。
+- 游戏里做导航将散装 BSP 放到实际游戏 maps/，用完清理以免遮蔽 VPK。按 [NAV流转](nav-transfer.md) stage/collect/clean：显式包优先无回退、任务绑定保护跨项目、原目标冲突保留现场、收回确认后清理、部分失败凭据可重试。多个 NAV 须明确选源。
 - `kit release` 安装 `.vpk` 到 `addons/` 时若检测到 `left4dead2/maps/` 仍有同名散装 `.bsp`/`.nav`，会打印 `WARN` 提醒清理。
 - **多机/协作者分发 `.vpk`**：推荐走仓库 Release 附件分发，不要把大体积 `.vpk`/`.bsp` 塞进 Git LFS。
 

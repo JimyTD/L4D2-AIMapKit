@@ -8,4 +8,6 @@ A5 检查碰撞和明确能力要求：有形物件默认碰撞，几何确证�
 
 A6 同一 XY 比较闭合网格的局部向上表面和包含它的凸碰撞截面，忽略别的摆件模型；高背板在自己的 XY 单独比较。使用每个近水平三角形三个样点，记录最大采样半径；4096 样点/100000 三角以上、开放/非默认 body、动画、解析失败为未覆盖。这是有采样误差的静态证据，不宣称全表面精确覆盖。真实 PHY 与配置 AABB 分列，AABB 不能证明精确表面一致。
 
-本批解释 base.fgd 中 prop_static、prop_dynamic/override、prop_physics/override/multiplayer 和受支持 brush/blocker 的默认模式/flags；自定义碰撞组、父子运行变换、未知实体及脚本覆盖未覆盖。母表仍保留这些对象。A7 保留打飞、解冻、破坏、拾取、AI 使用的运行待验。静态机检不替代运行验证。
+本批解释 base.fgd 中 prop_static、prop_dynamic/override、prop_physics/override、明确 physicsmode=1 的 prop_physics_multiplayer 和受支持 brush/blocker 的默认模式/flags。multiplayer 自动/非实心模式、自定义碰撞组、父子运行变换、未知实体及脚本覆盖未覆盖。func_brush 缺 Solidity 沿用 FGD 的 Never Solid，不自行假设有碰撞；Toggle 结合初始启用，Always Solid 单列。原始 brush 几何与启用后的碰撞形状分别保留。
+
+A5 静态适用集合是显式模型、完整刷体母表中碰撞能力对象及明确能力要求、player blocker；未知 brush/blocker 配置进入未覆盖。已解释的 trigger_* 与 info_changelevel 触及体不因 BSP contents=SOLID 就被判为实体阻挡，换关功能仍不由此证明。无模型的武器/物品刷点仍在完整实体母表，S1/S2 核对补给/承载，A7 公开生成物的碰撞、物理、拾取与 AI 运行待验，不声称已经核验全部生成物能力。逻辑/灯光等点实体不作为模型局部表面对象。A7 保留打飞、解冻、破坏、拾取、AI 使用的运行待验。静态机检不替代运行验证。

@@ -74,6 +74,9 @@ def check_verified(ck, n, bsp):
     step = v.get("step")
     if step not in STEPS or STEPS.index(step) < STEPS.index(MIN_STEP):
         why.append(f"只跑到 {step}，发布至少要到 {MIN_STEP}")
+    if step in STEPS:
+        import checkcontract
+        why += checkcontract.consume(v, n, bsp)
     if why:
         ck.fail("A1", n, "kit verify：" + "；".join(why), f"完整编译后跑 kit verify {n} --step <做到的那一步> --build full（不加 --only），全过")
         return None
@@ -247,7 +250,14 @@ def run(a) -> int:
     vpk = stage.with_suffix(".vpk")
     if r.returncode != 0 or not vpk.exists():
         raise KitError(f"vpk.exe 打包失败：{(r.stdout + r.stderr)[-400:]}")
-    verified = closure.validate(vpk, selected, vanilla, conf.get("entry_scripts", []))
+    plugin_hashes = {closure.path_key(p.relative_to(stage)): closure.digest(p.read_bytes())
+                     for p in [stage / "addoninfo.txt", stage / "missions" / f"{name}.txt"]}
+    resource_inputs = {}
+    for n in levels:
+        report = rd(root() / "work" / f"L{n:02d}" / "verify.json")
+        resource_inputs[maps[n]] = {p: h for check in report.get("checks", [])
+                                   for p, h in check.get("inputs", {}).get("resources", {}).items()}
+    verified = closure.validate(vpk, selected, vanilla, conf.get("entry_scripts", []), plugin_hashes, resource_inputs)
     wr(stage.parent / "closure.json", verified)
     if not verified["passed"]:
         print("kit release：实际 VPK 资源复验失败；保留候选包与 build/release/closure.json，未安装、未登记版本")

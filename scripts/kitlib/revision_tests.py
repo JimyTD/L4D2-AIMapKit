@@ -15,6 +15,225 @@ import numpy as np
 import vmap
 import kb
 import watercheck
+import nav
+import checkcontract
+import runtimeproof
+
+
+class NavTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="kit_nav_revision_")
+        self.base = Path(self.temp.name)
+        self.proj, self.game = self.base / "project", self.base / "game"
+        self.proj.mkdir()
+        self.game.mkdir()
+        self.maps = self.game / "left4dead2" / "maps"
+        build = self.proj / "build" / "L01"
+        build.mkdir(parents=True)
+        (build / "sample_c1m1.bsp").write_bytes(b"BSP-one")
+        self.patch = patch.object(nav, "root", lambda: self.proj)
+        self.patch.start()
+        self.stream = contextlib.redirect_stdout(io.StringIO())
+        self.stream.__enter__()
+
+    def tearDown(self):
+        self.stream.__exit__(None, None, None)
+        self.patch.stop()
+        self.temp.cleanup()
+
+    def stage(self, **kwargs):
+        return nav.stage(1, str(self.game), **kwargs)
+
+    def collect(self, **kwargs):
+        return nav.collect(1, str(self.game), **kwargs)
+
+    def test_edited_nav_collect_build_rename_and_target_binding(self):
+        self.stage()
+        (self.maps / "sample_c1m1.nav").write_bytes(b"NAV-edited")
+        (self.proj / "build/L01/sample_c1m1.bsp").rename(self.proj / "build/L01/new_c1m1.bsp")
+        self.assertEqual(self.collect(), 0)
+        self.assertEqual((self.proj / "nav/sample_c1m1.nav").read_bytes(), b"NAV-edited")
+        self.assertFalse((self.maps / "sample_c1m1.bsp").exists())
+        self.assertEqual(json.loads(nav._project_manifest(1).read_text(encoding="utf-8"))["state"], "cleaned")
+
+    def test_explicit_package_overrides_old_build_and_nav_selection(self):
+        from srctools.vpk import VPK
+        vp = self.base / "new.vpk"
+        with VPK(vp, mode="w") as v:
+            v.add_file("missions/sample.txt", b'"1" { "Map" "new_c1m1" }')
+            v.add_file("maps/new_c1m1.bsp", b"NEW-package-BSP")
+            v.add_file("maps/new_c1m1.nav", b"PACKAGE-NAV")
+        (self.proj / "nav").mkdir()
+        (self.proj / "nav/new_c1m1.nav").write_bytes(b"REPO-NAV")
+        with self.assertRaises(nav.KitError):
+            self.stage(vpk_arg=str(vp))
+        self.stage(vpk_arg=str(vp), nav_source="vpk")
+        self.assertEqual((self.maps / "new_c1m1.bsp").read_bytes(), b"NEW-package-BSP")
+        self.assertEqual((self.maps / "new_c1m1.nav").read_bytes(), b"PACKAGE-NAV")
+
+    def test_explicit_missing_map_no_fallback_and_same_map_different_bsp(self):
+        from srctools.vpk import VPK
+        vp = self.base / "new.vpk"
+        with VPK(vp, mode="w") as v:
+            v.add_file("maps/other.bsp", b"OTHER")
+        with self.assertRaises(nav.KitError):
+            self.stage(vpk_arg=str(vp))
+        with VPK(vp, mode="w") as v:
+            v.add_file("maps/sample_c1m1.bsp", b"NEW-same-map")
+        self.stage(vpk_arg=str(vp))
+        self.assertEqual((self.maps / "sample_c1m1.bsp").read_bytes(), b"NEW-same-map")
+        (self.maps / "sample_c1m1.nav").write_bytes(b"NAV")
+        (self.maps / "sample_c1m1.bsp").write_bytes(b"replacement")
+        with self.assertRaises(nav.KitError):
+            self.collect()
+        self.assertTrue((self.maps / "sample_c1m1.nav").exists())
+
+    def test_target_updated_and_write_failure_preserve_loose(self):
+        self.stage()
+        (self.maps / "sample_c1m1.nav").write_bytes(b"NAV")
+        target = self.proj / "nav/sample_c1m1.nav"
+        target.parent.mkdir()
+        target.write_bytes(b"OTHERS")
+        with self.assertRaises(nav.KitError):
+            self.collect()
+        target.unlink()
+        original = nav._atomic_bytes
+        def fail_target(path, data):
+            if path == target:
+                raise PermissionError("locked target")
+            return original(path, data)
+        with patch.object(nav, "_atomic_bytes", fail_target), self.assertRaises(nav.KitError):
+            self.collect()
+        self.assertTrue((self.maps / "sample_c1m1.bsp").exists())
+        self.assertTrue((self.maps / "sample_c1m1.nav").exists())
+
+    def test_missing_binding_unbound_nav_and_cross_project(self):
+        self.maps.mkdir(parents=True)
+        (self.maps / "sample_c1m1.nav").write_bytes(b"UNBOUND")
+        with self.assertRaises(nav.KitError):
+            self.stage()
+        with self.assertRaises(nav.KitError):
+            self.collect()
+        with self.assertRaises(nav.KitError):
+            nav.clean(str(self.game))
+        (self.maps / "sample_c1m1.nav").unlink()
+        self.stage()
+        other = self.base / "other"
+        (other / "build/L01").mkdir(parents=True)
+        (other / "build/L01/sample_c1m1.bsp").write_bytes(b"OTHER")
+        with patch.object(nav, "root", lambda: other):
+            with self.assertRaises(nav.KitError):
+                self.stage()
+            self.assertEqual(nav.clean(str(self.game)), 0)
+        self.assertEqual((self.maps / "sample_c1m1.bsp").read_bytes(), b"BSP-one")
+
+    def test_partial_delete_retry_and_changed_nav_protection(self):
+        self.stage()
+        loose = self.maps / "sample_c1m1.nav"
+        loose.write_bytes(b"EDITED")
+        original = Path.unlink
+        def locked(path, *args, **kwargs):
+            if path == loose:
+                raise PermissionError("locked NAV")
+            return original(path, *args, **kwargs)
+        with patch.object(Path, "unlink", locked), self.assertRaises(nav.KitError):
+            self.collect()
+        self.assertFalse((self.maps / "sample_c1m1.bsp").exists())
+        manifest = json.loads(nav._project_manifest(1).read_text(encoding="utf-8"))
+        self.assertEqual(manifest["state"], "cleanup_pending")
+        self.assertEqual(manifest["output_sha256"], closure.digest(b"EDITED"))
+        loose.write_bytes(b"NEW-EDIT")
+        with self.assertRaises(nav.KitError):
+            nav.clean(str(self.game))
+        self.assertEqual(loose.read_bytes(), b"NEW-EDIT")
+        loose.write_bytes(b"EDITED")
+        self.assertEqual(nav.clean(str(self.game)), 0)
+        self.assertFalse(loose.exists())
+
+
+class ContractTests(unittest.TestCase):
+    def test_io_missing_fgd_and_confirmed_empty_graph(self):
+        from collections import defaultdict
+        from types import SimpleNamespace
+        from verify import Report, check_logic
+        import vlogic
+        source = defaultdict(str, classname="logic_relay", targetname="sample")
+        graph = SimpleNamespace(edges=[(source, "ontrigger", "!self", "trigger", "", 0, -1)], targets=lambda *args: [])
+        rep = Report()
+        with patch.object(vlogic, "fgd", lambda: None), patch.object(vlogic, "vanilla_classes", lambda *args: None):
+            check_logic(SimpleNamespace(rep=rep), SimpleNamespace(ents=[]), None, graph)
+        self.assertEqual(checkcontract.result("L2", rep)["state"], "unsupported")
+        graph.edges = []
+        rep = Report()
+        with patch.object(vlogic, "fgd", lambda: None), patch.object(vlogic, "vanilla_classes", lambda *args: None):
+            check_logic(SimpleNamespace(rep=rep), SimpleNamespace(ents=[]), None, graph)
+        self.assertEqual(checkcontract.result("L2", rep)["state"], "not_applicable")
+
+    def test_required_rule_consumer_valid_then_missing_stale_mixed_input(self):
+        import project
+        with tempfile.TemporaryDirectory(prefix="kit_consumer_") as tmp:
+            base = Path(tmp)
+            level = base / "design"
+            level.mkdir()
+            bsp = base / "sample.bsp"
+            paths = [bsp, level / "spec.json", level / "elements.json"]
+            for p in paths:
+                p.write_bytes(b"sample input")
+            inputs = {"files": {str(p.resolve()): checkcontract.file_hash(p) for p in paths},
+                      "decisions": {}, "overrides": {}, "resources": {}}
+            rows = [{"id": cid, "rule_version": checkcontract.rule_version(cid), "state": "pass", "covered": 1,
+                     "uncovered": 0, "inputs": inputs, "input_sha256": checkcontract.fingerprint(inputs)}
+                    for cid in checkcontract.required_rules("G4")]
+            report = {"passed": True, "step": "G4", "checks": rows}
+            with patch.object(checkcontract, "level_dir", lambda n: level), patch.object(project, "decision_items", lambda: []):
+                self.assertEqual(checkcontract.consume(report, 1, bsp), [])
+                removed = rows.pop()
+                self.assertTrue(checkcontract.consume(report, 1, bsp))
+                rows.append(removed)
+                rows[0]["uncovered"] = 1
+                self.assertTrue(checkcontract.consume(report, 1, bsp))
+                rows[0]["uncovered"] = 0
+                old = rows[0]["rule_version"]
+                rows[0]["rule_version"] = {"revision": 1}
+                self.assertTrue(checkcontract.consume(report, 1, bsp))
+                rows[0]["rule_version"] = old
+                bsp.write_bytes(b"same filename, different content")
+                self.assertTrue(any("实际输入" in s for s in checkcontract.consume(report, 1, bsp)))
+
+    def test_zero_mixed_fail_and_runtime(self):
+        from verify import Report
+        r = Report()
+        self.assertEqual(checkcontract.result("H1", r)["state"], "unsupported")
+        r.inapplicable("H1", "complete dry mother table")
+        self.assertEqual(checkcontract.result("H1", r)["state"], "not_applicable")
+        r.ran("H1")
+        r.uncovered("H1", "sloped", "parse failure")
+        self.assertEqual(checkcontract.result("H1", r)["state"], "unsupported")
+        r.add("H1", "bad", "why", "fix")
+        self.assertEqual(checkcontract.result("H1", r)["state"], "fail")
+        r.runtime("A7", "physical", "runtime needed")
+        self.assertEqual(checkcontract.result("A7", r)["state"], "pending_runtime")
+        self.assertNotIn("A6", checkcontract.required_rules("G4"))
+        self.assertIn("A6", checkcontract.required_rules("G9"))
+
+    def test_old_true_missing_rule_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="kit_contract_") as tmp:
+            p = Path(tmp) / "sample.bsp"
+            p.write_bytes(b"BSP")
+            why = checkcontract.consume({"passed": True, "step": "G4", "checks": []}, 1, p)
+            self.assertTrue(any("A5" in x for x in why))
+            self.assertTrue(any("H2" in x for x in why))
+
+    def test_runtime_inheritance_shared_dependencies_and_no_old_pass(self):
+        self.assertEqual(runtimeproof.validate({"result": "pass"})["state"], "unsupported")
+        self.assertEqual(runtimeproof.validate({"result": "pass", "nav_sha256": 42, "dependencies": []})["state"], "unsupported")
+        rec = {k: "evidence" for k in runtimeproof.REQUIRED}
+        rec.update(package_sha256="a"*64, bsp_sha256="b"*64, nav_sha256=None,
+                   result="pass", dependencies={"shared-script": "c"*64, "trigger-chain": "d"*64})
+        self.assertEqual(runtimeproof.inherit(rec, rec["dependencies"], "scope reviewed")["state"], "pass")
+        changed = dict(rec["dependencies"], **{"shared-script": "e"*64})
+        self.assertEqual(runtimeproof.inherit(rec, changed, "scope reviewed")["state"], "pending_runtime")
+        self.assertEqual(runtimeproof.inherit(rec, rec["dependencies"], None)["state"], "unsupported")
 
 
 class WaterTests(unittest.TestCase):
@@ -120,6 +339,31 @@ def solid(lo, hi):
 
 
 class CapabilityTests(unittest.TestCase):
+    def test_brush_defaults_and_multiplayer_modes(self):
+        self.assertFalse(capabilities.configuration({"classname": "func_brush"})["player"])
+        self.assertTrue(capabilities.configuration({"classname": "func_brush", "solidity": "2", "startdisabled": "1"})["player"])
+        self.assertFalse(capabilities.configuration({"classname": "func_brush", "solidity": "0", "startdisabled": "1"})["player"])
+        self.assertFalse(capabilities.configuration({"classname": "func_brush", "solidity": "9"})["supported"])
+        self.assertFalse(capabilities.configuration({"classname": "prop_physics_multiplayer"})["supported"])
+        self.assertTrue(capabilities.configuration({"classname": "prop_physics_multiplayer", "physicsmode": "1"})["player"])
+        self.assertFalse(capabilities.configuration({"classname": "prop_physics_multiplayer", "physicsmode": "2"})["supported"])
+        self.assertFalse(capabilities.configuration({"classname": "trigger_multiple"})["player"])
+        changelevel = capabilities.configuration({"classname": "info_changelevel"})
+        self.assertTrue(changelevel["supported"])
+        self.assertFalse(changelevel["player"])
+
+    def test_unmodeled_brush_and_spawner_coverage(self):
+        from types import SimpleNamespace
+        from verify import Report
+        row = {"id": "brush:0", "kind": "brush", "raw": {"classname": "unknown_brush"}, "model": None,
+               "brush_contents": vmap.C_SOLID, "parse_support": "convex_brush", "configuration": {"supported": False, "reason": "unknown"}}
+        spawn = {"id": "entity:0", "kind": "entity", "raw": {"classname": "weapon_item_spawn"}, "model": None,
+                 "configuration": {"supported": False}}
+        rep = Report()
+        capabilities.check(SimpleNamespace(rep=rep), SimpleNamespace(object_inventory=lambda: [row, spawn]), None)
+        self.assertEqual(checkcontract.result("A5", rep)["state"], "unsupported")
+        self.assertEqual(checkcontract.result("A7", rep)["state"], "pending_runtime")
+
     def test_effective_collision_frozen_debris_unknown(self):
         frozen = capabilities.configuration({"classname": "prop_physics", "spawnflags": "8"})
         self.assertTrue(frozen["player"] and frozen["initial_frozen"])
@@ -168,12 +412,53 @@ class CapabilityTests(unittest.TestCase):
         self.assertTrue(exercise(furniture, [], solid_mode="6").findings)
         unknown = exercise(furniture, [], parse="unsupported_mesh")
         self.assertTrue(unknown.coverage["A5"])
+        self.assertEqual(checkcontract.result("A6", unknown)["state"], "unsupported")
         sticker = (np.array([[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0]], float),
                    np.array([[0, 1, 2], [0, 2, 3]]))
         self.assertFalse(exercise(sticker, []).findings)
 
 
 class ClosureTests(unittest.TestCase):
+    def test_actual_vpk_missing_script_root_and_config_hash(self):
+        from srctools.vpk import VPK
+        with tempfile.TemporaryDirectory(prefix="kit_final_vpk_") as tmp:
+            base = Path(tmp)
+            bsp = base / "sample.bsp"
+            bsp.write_bytes(b"BSP final bytes")
+            config = b'AddonInfo { addonversion "1" }'
+            def pack(include_script=True, config_bytes=config):
+                vp = base / "sample.vpk"
+                with VPK(vp, mode="w") as v:
+                    v.add_file("maps/sample.bsp", bsp.read_bytes())
+                    v.add_file("addoninfo.txt", config_bytes)
+                    v.add_file("missions/sample.txt", b'mission { Map "sample" }')
+                    v.add_file("scripts/vscripts/a.nut", b'IncludeScript("b")')
+                    if include_script:
+                        v.add_file("scripts/vscripts/b.nut", b"// literal")
+                return vp
+            roots = (closure.Layer("bsp:sample", {}), [("scripts/vscripts/a.nut", "BSP script", False)], [])
+            with patch.object(closure, "bsp_view", lambda data, name: roots):
+                expected = {"addoninfo.txt": closure.digest(config)}
+                self.assertTrue(closure.validate(pack(), {"sample": bsp}, [], expected_plugin=expected)["passed"])
+                bindings = {"sample": {"scripts/vscripts/b.nut": closure.digest(b"different static-check input")}}
+                self.assertFalse(closure.validate(pack(), {"sample": bsp}, [], expected_plugin=expected, expected_resources=bindings)["passed"])
+                self.assertFalse(closure.validate(pack(False), {"sample": bsp}, [], expected_plugin=expected)["passed"])
+                self.assertFalse(closure.validate(pack(config_bytes=b"changed config"), {"sample": bsp}, [], expected_plugin=expected)["passed"])
+
+    def test_verified_official_overlay_companion_checksums(self):
+        def deps(p, data, read):
+            return ([("models/a.vvd", "companion", False), ("models/a.dx90.vtx", "companion", False)]
+                    if p.endswith(".mdl") else []), []
+        mdl = b"IDST" + b"\x00"*4 + b"HASH"
+        vvd = b"IDSV" + b"\x00"*4 + b"HASH"
+        vtx = b"\x00"*16 + b"HASH"
+        with patch.object(closure, "dependencies", deps):
+            update = closure.Layer("vanilla:update", {"models/a.mdl": mdl})
+            base = closure.Layer("vanilla:base", {"models/a.vvd": vvd, "models/a.dx90.vtx": vtx})
+            self.assertEqual(closure.Closure([update, base]).walk([("models/a.mdl", "root", False)])["status"], "static_closure_pass")
+            base.files["models/a.vvd"] = vvd[:-4] + b"BAD!"
+            self.assertEqual(closure.Closure([update, base]).walk([("models/a.mdl", "root", False)])["status"], "fail")
+
     def test_material_and_script_transitive(self):
         files = {"materials/a.vmt": b'LightmappedGeneric { "$basetexture" "a" }',
                  "materials/a.vtf": b"texture", "scripts/vscripts/a.nut": b'IncludeScript("b")',
@@ -185,6 +470,8 @@ class ClosureTests(unittest.TestCase):
             bad = closure.Closure([closure.Layer("addon", {k: v for k, v in files.items() if k != missing})])
             self.assertEqual(bad.walk([("materials/a.vmt", "root", False),
                                       ("scripts/vscripts/a.nut", "root", False)])["status"], "fail")
+        deps, _ = closure.dependencies("materials/backslash.vmt", br'LightmappedGeneric { "$basetexture" "models\props\texture" }', lambda p: None)
+        self.assertEqual(deps[0][0], "materials/models/props/texture.vtf")
 
     def test_model_companions_and_optional_phy(self):
         def deps(p, data, read):

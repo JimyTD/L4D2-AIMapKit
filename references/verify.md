@@ -1,5 +1,7 @@
 # kit verify：通用验收
 
+报告状态、规则/依赖版本、输入内容指纹与发布消费见 [check-contract.md](check-contract.md)。碰撞事实/表面支持见 [capabilities.md](capabilities.md)；水柱声明见 [format/area.md](format/area.md)。静态必要条件、技术发布门槛与真实运行验收分开。
+
 生成线的交付门槛。G3–G9 每一步做完跑一次，按结果自己改，直到通过。生成线自己写的检查只作自查，不作任何一步的完成依据。
 
 ## 为什么由 Kit 来查

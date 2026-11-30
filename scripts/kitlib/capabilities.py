@@ -39,18 +39,35 @@ def configuration(raw):
                    breakable_config=(number(r, "health") > 0) if cls == "prop_dynamic_override" else None,
                    pickup_config=False)
     elif cls in PROP_PHYSICS:
+        if cls == "prop_physics_multiplayer" and int(number(r, "physicsmode")) != 1:
+            out.update(supported=False, reason="multiplayer physicsmode 自动/非实心模式的运行碰撞未覆盖")
+            return out
         out.update(collision_mode=6, player=not bool(f & (4 | 4096)), world=True,
-                   physics_objects=None if f & (4 | 4096) else True,
+                   physics_objects={"debris": False, "other": True} if f & (4 | 4096) else True,
                    initial_frozen=bool(f & 8) or number(r, "damagetoenablemotion") > 0 or number(r, "forcetoenablemotion") > 0,
-                   pickup_config=not bool(f & 512))
-    elif cls in ("worldspawn", "func_detail", "func_brush", "func_breakable", "func_door", "func_movelinear", "func_tracktrain"):
-        enabled = not (cls == "func_brush" and int(number(r, "solidity")) == 1) and not (cls == "func_movelinear" and f & 8)
+                   pickup_config=False if f & 512 else None, pickup_not_prevented=not bool(f & 512))
+    elif cls in ("prop_door_rotating", "prop_door_rotating_checkpoint"):
+        out.update(collision_mode=6, player=True, world=True, physics_objects=True,
+                   breakable_config=False if f & 524288 else None, pickup_config=False,
+                   evidence="base.fgd prop_door_rotating；开局转角/门通行另由 D1 核验")
+    elif cls in ("worldspawn", "func_detail", "func_brush", "func_breakable", "func_door", "func_movelinear", "func_tracktrain", "func_button"):
+        enabled = not (cls == "func_movelinear" and f & 8) and not (cls == "func_door" and f & 4)
+        if cls == "func_brush":
+            solidity = int(number(r, "solidity", 1))
+            if solidity not in (0, 1, 2) or r.get("excludednpc") or number(r, "invert_exclusion"):
+                out.update(supported=False, reason="未知 brush solidity 或 NPC 碰撞排除配置")
+                return out
+            enabled = solidity == 2 or (solidity == 0 and not number(r, "startdisabled"))
         out.update(collision_mode="brush", player=enabled, world=enabled, physics_objects=enabled,
                    breakable_config=number(r, "health") > 0 if cls == "func_breakable" else False, pickup_config=False)
     elif cls == "env_player_blocker":
         enabled = int(number(r, "initialstate", 1)) != 0 and int(number(r, "blocktype")) in (0, 1, 4)
         out.update(collision_mode="blocker", player=enabled, world=False, physics_objects=False,
                    breakable_config=False, pickup_config=False)
+    elif cls in ("trigger_multiple", "trigger_once", "trigger_hurt", "trigger_push", "trigger_finale", "info_changelevel"):
+        out.update(collision_mode="trigger", player=False, world=False, physics_objects=False,
+                   breakable_config=False, pickup_config=False,
+                   evidence="base.fgd Trigger/TriggerOnce/TriggerMultiple；left4dead2.fgd info_changelevel Disable Touch；触及体不是阻挡体，BSP brush contents 不代替实体碰撞模式")
     else:
         out.update(supported=False, reason="实体类碰撞/能力语义不在本批支持范围")
     if r.get("collisiongroup") not in (None, "", "0") or r.get("overridescript") or r.get("parentname"):
@@ -60,24 +77,37 @@ def configuration(raw):
 
 def populate(md, row):
     import vmap
-    row["configuration"] = configuration(row["raw"])
+    try:
+        row["configuration"] = configuration(row["raw"])
+    except (ValueError, TypeError) as exc:
+        row["configuration"] = {"supported": False, "reason": "配置参数无法解释：" + str(exc),
+                                 "player": None, "world": None, "physics_objects": None}
     row["model_source"] = None
     row["mesh"], row["phy_shapes"], row["hull_fallback"] = None, [], []
     row["phy_present"], row["parse_support"] = False, "not_model"
     if not row.get("model"):
         if row["kind"] == "brush":
             row["parse_support"] = "convex_brush" if row.get("shape") is not None else "unsupported_brush"
-            row["collision_shapes"] = [row["shape"]] if row.get("shape") else []
+            row["brush_shapes"] = [row["shape"]] if row.get("shape") else []
+            row["collision_shapes"] = list(row["brush_shapes"])
+            if row.get("shape") and row["configuration"].get("supported"):
+                cfg = row["configuration"]
+                cfg["player"] = bool(cfg.get("player") and row["shape"].contents & vmap.MASK_PLAYER)
+                cfg["world"] = bool(cfg.get("world") and row["shape"].contents & (vmap.C_SOLID | vmap.C_WINDOW | vmap.C_GRATE))
+                cfg["physics_objects"] = cfg["world"]
         elif row["raw"].get("classname") == "env_player_blocker":
             r = row["raw"]
             lo = vmap.vec(r.get("mins") or r.get("boxmins")) + row["origin"]
             hi = vmap.vec(r.get("maxs") or r.get("boxmaxs")) + row["origin"]
             row["collision_shapes"] = [vmap.Solid(vmap.axial(lo, hi), lo, hi, vmap.C_PLAYERCLIP, {"object": row["id"]})]
             row["parse_support"] = "blocker_box"
+        if row["configuration"].get("supported") and not any(row["configuration"].get(k) for k in ("player", "world", "physics_objects")):
+            row["collision_shapes"] = []
         return
     mdl = row["model"]
     mi = md.content.model(mdl)
     row["model_source"] = md.content.where(mdl)
+    row["model_source_detail"] = md.content.source(mdl)
     if not mi or mi.get("broken"):
         row["parse_support"] = "missing_or_broken_model"
         return
@@ -95,6 +125,8 @@ def populate(md, row):
         row["phy_shapes"] = vmap.model_solids(mi, row["origin"], row["rotation"], src)
     row["hull_fallback"] = vmap.model_solids(mi, row["origin"], row["rotation"], src, bbox=True)
     row["collision_shapes"] = (row["hull_fallback"] if row["configuration"].get("collision_mode") == 2 else row["phy_shapes"])
+    if not any(row["configuration"].get(k) for k in ("player", "world", "physics_objects")):
+        row["collision_shapes"] = []
     row["collision_precision"] = "hull_configured" if row["configuration"].get("collision_mode") == 2 else "PHY"
     if row["configuration"].get("breakable_config") is None:
         # A positive model prop_data health is static evidence, not a break simulation.
@@ -138,7 +170,10 @@ def surface_gaps(mesh, shapes, tolerance):
         # inferred from a whole-model box; leave those surfaces unsupported.
         if len(z) % 2 or not len(z):
             continue
-        tops = z[1::2]
+        # Only the exposed upper surface at this XY is a standing/table surface.
+        # Drawer interiors/undersides beneath another visible surface aren't it.
+        # This is local XY, never a model-wide highest point or AABB comparison.
+        tops = z[-1:]
         if np.min(np.abs(tops - p[2])) > .1:
             continue
         covered += 1
@@ -194,18 +229,63 @@ def check(c, md, design):
             name = row["raw"].get("targetname", "")
             if name and vlogic.matches(name, owner, obj["id"]):
                 requirements[row["id"]] = (key, obj, owner)
-    nmodels = 0
+    nmodels, surfaces, runtime_objects, static_objects = 0, 0, 0, 0
     for row in rows:
         if not row.get("model"):
+            key, requirement, owner = requirements.get(row["id"], (None, {}, None))
+            row["use_evidence"] = {"key": key, "requirements": requirement}
+            cfg = row["configuration"]
+            # Raw brush objects are audited before effective collision filtering.
+            # Known trigger-only brushes have no static blocking capability even
+            # when compiled brush contents is SOLID. Unknown classes stay uncovered.
+            brush_object = row["kind"] == "brush"
+            blocker = row["raw"].get("classname") == "env_player_blocker"
+            entity_candidate = row["kind"] == "entity" and not row["raw"].get("model", "").startswith("*") and (
+                row["raw"].get("classname", "").startswith("prop_") or requirement.get("blocks") is True or requirement.get("breakable"))
+            applicable = brush_object or blocker or entity_candidate
+            if applicable:
+                static_objects += 1
+                rep.object_checked("A5", row["id"])
+                if not cfg.get("supported"):
+                    rep.uncovered("A5", row["id"], cfg.get("reason", "brush/blocker 配置未覆盖"))
+                elif row["parse_support"] not in ("convex_brush", "blocker_box"):
+                    rep.uncovered("A5", row["id"], "brush/blocker 真实几何未覆盖")
+                elif requirement.get("blocks") is True and not cfg.get("player"):
+                    rep.add("A5", f"{key} 要求挡玩家但 brush/blocker 配置不挡玩家", "阻挡按对应对象配置核验。", "落实已有阻挡要求。", key=key)
+            # BSP spawners do not prove the spawned item's runtime capability.
+            # Keep these omissions visible instead of reporting no pickup objects.
+            from verify import SUPPLY_PLACEMENT_ENTITIES
+            if row["kind"] == "entity" and row["raw"].get("classname") in SUPPLY_PLACEMENT_ENTITIES:
+                runtime_objects += 1
+                rep.runtime("A7", row["id"], "武器/物品刷点已存在；生成物的碰撞、物理、拾取与 AI 使用待运行，未声称配置已全验")
+            if row["kind"] == "brush" and requirement.get("breakable"):
+                if not cfg.get("supported"):
+                    pass  # Already recorded as unsupported above.
+                elif cfg.get("breakable_config") is True:
+                    runtime_objects += 1
+                    rep.runtime("A7", row["id"], "brush 已配置破坏，实际破坏及后续触发待运行")
+                else:
+                    helpers = [r for r in rows if requirements.get(r["id"], (None,))[0] == key
+                               and r["configuration"].get("breakable_config") is True]
+                    if helpers:
+                        rep.uncovered("A5", row["id"], "存在同元素破坏辅助实体，但与本体破坏的关联/覆盖尚未证实")
+                    else:
+                        rep.add("A5", f"{key} 要求破坏但 brush 配置明确不可破", "声明不能代替破坏机制。", "落实可破实体或有证据的替代机制。", key=key)
             continue
         nmodels += 1
+        static_objects += 1
         conf = row["configuration"]
         key, requirement, owner = requirements.get(row["id"], (None, {}, None))
         row["use_evidence"] = {"key": key, "requirements": requirement}
+        if conf.get("physical_entity") or conf.get("breakable_config") or conf.get("pickup_config"):
+            runtime_objects += 1
+            rep.runtime("A7", row["id"], "打飞/解冻/破坏/拾取及 AI 使用仍需运行证据")
         if row["parse_support"] != "rigid_lod0" or not conf["supported"]:
             rep.uncovered("A5", row["id"], row.get("parse_support") + "; " + conf.get("reason", ""))
+            if getattr(c, "step", "G9") in ("G6", "G7", "G9") and not row["raw"].get("classname", "").startswith("prop_door"):
+                rep.uncovered("A6", row["id"], "模型网格/碰撞配置未覆盖，不能证明无承载表面或表面一致")
             continue
-        rep.ran("A5")
+        rep.object_checked("A5", row["id"])
         mesh = row["mesh"]
         V, T = mesh
         planar = np.linalg.matrix_rank(V[np.unique(T)] - V[np.unique(T)].mean(0), tol=.05) < 3
@@ -222,7 +302,7 @@ def check(c, md, design):
             rep.add("A5", f"有形物件 {row['id']} 无有效碰撞", "有形且能使用碰撞的物件默认有碰撞。",
                     "选择支持的碰撞实现；已有独立阻挡须建立对象关联并复算覆盖。", key=key, where=row["origin"],
                     entity={"model": row["model"], "class": row["raw"].get("classname")})
-        if requirement.get("blocks") is True and conf.get("player") is False:
+        if requirement.get("blocks") is True and conf.get("player") is False and not alternatives:
             rep.add("A5", f"{key} 要求挡玩家但有效配置不挡玩家", "有 PHY 不代表挡玩家，碎屑碰撞组另有语义。", "修正对应对象的碰撞配置。", key=key)
         if conf.get("physics_objects") is None:
             rep.uncovered("A5", row["id"], "碎屑对相关物理对象的碰撞组细分未覆盖")
@@ -231,10 +311,13 @@ def check(c, md, design):
                 rep.add("A5", f"{key} 要求破坏但配置明确不可破", "声明不能代替破坏实现。", "实现并验证破坏机制。", key=key)
             elif conf.get("breakable_config") is None:
                 rep.uncovered("A5", row["id"], "破坏要求缺静态能力证据")
-        if conf.get("physical_entity") or conf.get("breakable_config") or conf.get("pickup_config"):
-            rep.runtime("A7", row["id"], "打飞/解冻/破坏/拾取及 AI 使用仍需运行证据")
+        if getattr(c, "step", "G9") not in ("G6", "G7", "G9"):
+            continue
+        if row["raw"].get("classname", "").startswith("prop_door"):
+            continue
         if row.get("collision_shapes") and not planar:
-            rep.ran("A6")
+            surfaces += 1
+            rep.object_checked("A6", row["id"])
             gaps, radius, samples = surface_gaps(mesh, row["collision_shapes"], float(c.dec("ground_snap_tol_u")))
             row["surface_sample_radius_u"] = radius
             if gaps:
@@ -247,9 +330,14 @@ def check(c, md, design):
                 rep.uncovered("A6", row["id"], "hull/AABB 是已配置回退，不能代替精确 PHY 表面证据")
         elif collision_required:
             rep.uncovered("A6", row["id"], "缺可用碰撞几何，无法比较表面")
+    if not static_objects:
+        rep.inapplicable("A5", "完整 BSP 实体/static prop/刷体母表无静态碰撞能力对象或明确能力要求")
     if not nmodels:
-        for cid in ("A5", "A6", "A7"):
-            rep.inapplicable(cid, "完整 BSP 实体/static prop 母表无模型对象")
+        rep.inapplicable("A6", "完整 BSP 实体/static prop 母表无模型局部承载表面")
+    if not runtime_objects:
+        rep.inapplicable("A7", "完整对象配置母表没有已配置物理/破坏/拾取对象；未知能力仍在 A5 未覆盖")
+    if not surfaces and nmodels:
+        rep.inapplicable("A6", "完整对象母表无受支持的非平面局部承载对象；解析失败仍列未覆盖")
 
 
 def public_facts(rows):
@@ -257,9 +345,9 @@ def public_facts(rows):
     from closure import digest
     out = []
     for row in rows:
-        rec = {k: v for k, v in row.items() if k not in ("entity", "rotation", "shape", "mesh", "phy_shapes", "hull_fallback", "collision_shapes")}
+        rec = {k: v for k, v in row.items() if k not in ("entity", "rotation", "shape", "mesh", "phy_shapes", "hull_fallback", "collision_shapes", "brush_shapes")}
         rec["geometry"] = {}
-        for field in ("phy_shapes", "hull_fallback", "collision_shapes"):
+        for field in ("phy_shapes", "hull_fallback", "collision_shapes", "brush_shapes"):
             rec["geometry"][field] = [{"planes": s.planes, "lo": s.lo, "hi": s.hi} for s in row.get(field, [])]
         if row.get("mesh"):
             V, T = row["mesh"]

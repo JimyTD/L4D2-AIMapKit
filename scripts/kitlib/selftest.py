@@ -179,6 +179,8 @@ def run() -> int:
     bad += verify_samples()
     bad += release_samples()
     bad += nav_checks()
+    import revision_tests
+    bad += revision_tests.run()
     print("selftest: " + ("全部通过" if not bad else f"{bad} 项没通过"))
     return 1 if bad else 0
 
@@ -679,7 +681,8 @@ def verify_samples(only=None) -> int:
             elif name == "good" or name in vsamples.MUST_PASS:
                 ok = res["passed"]
                 print(("OK   " if ok else "FAIL ") + ("kit verify 好样本全过" if name == "good" else f"kit verify 应通过的样本 {name}（{what}）全过")
-                      + ("" if ok else "：" + "；".join(f"{f['check']} {f['what'][:90]}" for f in res["findings"] if f["severity"] == "FAIL")[:1500]))
+                      + ("" if ok else "：" + "；".join(f"{f['check']} {f['what'][:90]}" for f in res["findings"] if f["severity"] == "FAIL")[:1500]
+                         + "；静态未覆盖 " + "、".join(res.get("static_uncovered", []))))
             else:
                 miss = [c for c in must if c not in got]
                 ok = not miss and (code == 1 or bool(run.get("warn")))
@@ -786,6 +789,7 @@ def release_samples(only=None) -> int:
                 print(f"FAIL kit release 样本 {name}：准备地图时出错：{err}")
                 bad += 1
                 continue
+            release_resource_fixture(proj)
             code, out = kit(proj, "release", "--addons", str(addons), *args)
             if name == "good":
                 inst = list(addons.glob("*.vpk")) if addons.exists() else []
@@ -805,6 +809,50 @@ def release_samples(only=None) -> int:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     return bad
+
+
+def release_resource_fixture(proj):
+    """Lock a tiny isolated resource snapshot, never claim production provenance.
+
+    Reads the same real assets used by compiled fictional samples, stores their full
+    static closure in a test VPK. No dependency on raw game files during validation.
+    """
+    import closure
+    import vmap
+    from srctools.vpk import VPK
+    files = {}
+    for bsp in (proj / "build").glob("L*/*.bsp"):
+        md = vmap.MapData(bsp)
+        class FixtureFiles(dict):
+            def get(self, p, default=None):
+                value = md.content.read(p)
+                return value if value is not None else default
+        packed, roots, unknown = closure.bsp_view(bsp.read_bytes(), bsp.stem)
+        report = proj / "work" / bsp.parent.name / "verify.json"
+        if report.exists():
+            records = json.loads(report.read_text(encoding="utf-8")).get("checks", [])
+            if records:
+                roots += [(p, "actual checker input fixture", False) for p, h in records[0].get("inputs", {}).get("resources", {}).items() if h is not None]
+        walker = closure.Closure([packed, closure.Layer("vanilla:test-snapshot", FixtureFiles())])
+        walker.walk(roots)
+        if walker.failures:
+            raise AssertionError("资源样本无法闭合：" + "；".join(walker.failures))
+        for path, rec in walker.records.items():
+            if not rec["source"].startswith("bsp:"):
+                value = walker.resolve(path)[0]
+                if path in files and files[path] != value:
+                    raise AssertionError("样本资源同名冲突：" + path)
+                files[path] = value
+    fixture = proj / "resource-fixture_dir.vpk"
+    with VPK(fixture, mode="w") as vp:
+        for path, value in files.items():
+            vp.add_file(path, value)
+    identity = closure.archive_layer(fixture, "fixture").identity
+    locp = proj / "kit.local.json"
+    conf = json.loads(locp.read_text(encoding="utf-8"))
+    conf["release"] = {"vanilla_layers": [{"id": "selftest-snapshot", "path": str(fixture),
+                         "sha256": identity["sha256"], "provenance": "isolated fictional selftest resource snapshot"}]}
+    locp.write_text(json.dumps(conf, ensure_ascii=False), encoding="utf-8")
 
 
 def nav_checks() -> int:
@@ -881,6 +929,7 @@ def nav_checks() -> int:
         vsamples.compile_rest(bsp, G, fast=False)
         code, out = kit(proj, "verify", "1", "--step", "G4", "--build", "full")
         assert code == 0, out[-600:]
+        release_resource_fixture(proj)
 
         maps_dir2 = tmp_game2 / "left4dead2" / "maps"
         addons_dir2 = tmp_game2 / "left4dead2" / "addons"
@@ -889,9 +938,10 @@ def nav_checks() -> int:
         import subprocess
         subprocess.run(["cmd", "/c", "mklink", "/J", str(bin_link), str(G / "bin")],
                        capture_output=True, check=True)
-        (proj / "kit.local.json").write_text(
-            json.dumps({"python": sys.executable, "game_dir": str(tmp_game2), "agents": {}}), encoding="utf-8"
-        )
+        locp = proj / "kit.local.json"
+        conf = json.loads(locp.read_text(encoding="utf-8"))
+        conf["game_dir"] = str(tmp_game2)
+        locp.write_text(json.dumps(conf), encoding="utf-8")
 
         # Leave a loose .bsp in fake_game2/left4dead2/maps/ and run kit release -> expect WARN
         loose_bsp = maps_dir2 / f"{bsp.stem}.bsp"
