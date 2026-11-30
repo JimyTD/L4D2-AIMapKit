@@ -14,6 +14,20 @@ PROP_DYNAMIC = {"prop_dynamic", "prop_dynamic_override"}
 PROP_PHYSICS = {"prop_physics", "prop_physics_override", "prop_physics_multiplayer"}
 
 
+def model_provenance(detail):
+    """Classify the actual resolver source, never model names or path prefixes.
+
+    The existing archive label does not authenticate Valve authorship; it does
+    establish that the selected resource came from the configured game archive.
+    """
+    kind = (detail or {}).get("kind")
+    if kind == "game_archive_source_unconfirmed":
+        return "stock_archive"
+    if kind in ("BSP", "development_raw"):
+        return "project"
+    return "unknown"
+
+
 def number(raw, key, default=0):
     value = float(raw.get(key.lower(), default) or default)
     if not math.isfinite(value):
@@ -321,9 +335,18 @@ def check(c, md, design):
             gaps, radius, samples = surface_gaps(mesh, row["collision_shapes"], float(c.dec("ground_snap_tol_u")))
             row["surface_sample_radius_u"] = radius
             if gaps:
-                rep.add("A6", f"{row['id']} 可见局部台面上方被本体碰撞盖住", "整盒碰撞会令玩家悬在可见台面上方。",
-                        "台面、高背板等分开建碰撞，保留合理台面摆件。", key=key,
-                        where=[*gaps[0]["xy"], gaps[0]["visible_z"]], extra={"samples": gaps[:8], "sample_radius_u": radius})
+                source = model_provenance(row.get("model_source_detail"))
+                row["surface_gap_samples"] = gaps[:8]
+                if source == "unknown":
+                    rep.uncovered("A6", row["id"], "模型实际来源无法确认，表面差异未覆盖；保留采样证据")
+                else:
+                    stock = source == "stock_archive"
+                    rep.add("A6", f"{row['id']} 可见局部台面上方被本体碰撞盖住",
+                            "原版简化碰撞与外观不一致，保持原版" if stock else "整盒碰撞会令玩家悬在可见台面上方。",
+                            "保持原版模型，结合样点检查实际摆放。" if stock else "台面、高背板等分开建碰撞，保留合理台面摆件。",
+                            key=key, severity="WARN" if stock else "FAIL",
+                            where=[*gaps[0]["xy"], gaps[0]["visible_z"]],
+                            extra={"samples": gaps[:8], "sample_radius_u": radius})
             if not samples:
                 rep.uncovered("A6", row["id"], "缺可判定的闭合局部承载表面或超过采样支持范围")
             if row["collision_precision"] == "hull_configured":
