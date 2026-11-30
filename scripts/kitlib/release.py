@@ -14,12 +14,13 @@ a VPK with the game's vpk.exe and copies it to the addons folder.
 from __future__ import annotations
 
 import re
+import os
 import shutil
 import subprocess
 import time
 from pathlib import Path
 
-from project import KIT, KitError, campaign, game_dir, rd, root, wr
+from project import KIT, KitError, campaign, game_dir, local, rd, root, wr
 
 STEPS = ["G3", "G4", "G5", "G6", "G7", "G9"]
 MIN_STEP = "G4"
@@ -203,6 +204,8 @@ def run(a) -> int:
         return 0
     # stage the add-on: <addon>/addoninfo.txt, missions/<name>.txt, maps/<map>.bsp (+ .nav)
     stage = root() / "build" / "release" / name
+    if not stage.resolve().is_relative_to((root() / "build" / "release").resolve()):
+        raise KitError("发布临时目录越出 build/release")
     shutil.rmtree(stage, ignore_errors=True)
     (stage / "maps").mkdir(parents=True)
     (stage / "missions").mkdir()
@@ -212,6 +215,30 @@ def run(a) -> int:
         shutil.copy2(bsps[n], stage / "maps" / bsps[n].name)
         if navs[n]:
             shutil.copy2(navs[n], stage / "maps" / navs[n].name)
+    import closure
+    conf = local().get("release", {})
+    vanilla = closure.locked_vanilla(conf)
+    development = []
+    for folder in conf.get("development_roots", []):
+        folder = Path(folder).resolve()
+        development.append(closure.Layer("development:" + str(folder),
+                           {closure.path_key(p.relative_to(folder)): p.read_bytes for p in folder.rglob("*") if p.is_file()}))
+    # Collection can also use game raw directories, but they never become vanilla.
+    if game_dir():
+        from game import CONTENT
+        for d in CONTENT:
+            folder = game_dir() / d
+            files = {}
+            for top in ("models", "materials", "scripts", "sound"):
+                files.update({closure.path_key(p.relative_to(folder)): p.read_bytes
+                              for p in (folder / top).rglob("*") if p.is_file()})
+            development.append(closure.Layer("development:" + str(folder), files))
+    selected = {maps[n]: bsps[n] for n in levels}
+    collected = closure.collect(stage, selected, vanilla, development, conf.get("entry_scripts", []))
+    wr(stage.parent / "closure-collection.json", collected)
+    if any(r["status"] == "fail" for r in collected.values()):
+        print("kit release：资源收集失败；诊断 build/release/closure-collection.json，未安装、未登记版本")
+        return 1
     g = game_dir()
     vpk_exe = g / "bin" / "vpk.exe" if g else None
     if not vpk_exe or not vpk_exe.exists():
@@ -220,10 +247,22 @@ def run(a) -> int:
     vpk = stage.with_suffix(".vpk")
     if r.returncode != 0 or not vpk.exists():
         raise KitError(f"vpk.exe 打包失败：{(r.stdout + r.stderr)[-400:]}")
+    verified = closure.validate(vpk, selected, vanilla, conf.get("entry_scripts", []))
+    wr(stage.parent / "closure.json", verified)
+    if not verified["passed"]:
+        print("kit release：实际 VPK 资源复验失败；保留候选包与 build/release/closure.json，未安装、未登记版本")
+        return 1
+    entry["resources"] = verified
+    entry["technical"] = "passed"
+    entry["runtime"] = "pending_runtime"
     addons = Path(a.addons).resolve() if a.addons else (g / "left4dead2" / "addons")
     addons.mkdir(parents=True, exist_ok=True)
     try:
-        shutil.copy2(vpk, addons / vpk.name)
+        candidate = addons / (vpk.name + ".candidate")
+        shutil.copy2(vpk, candidate)
+        if closure.digest(candidate.read_bytes()) != verified["vpk"]["parts"][vpk.name]:
+            raise KitError("安装候选指纹与复验 VPK 不符，保留旧版本")
+        os.replace(candidate, addons / vpk.name)
     except OSError as e:
         raise KitError(f"装不进 {addons}（游戏开着会锁住文件，关掉游戏再跑）：{e}")
     entry["vpk"] = str(addons / vpk.name)
@@ -235,6 +274,8 @@ def run(a) -> int:
     if not guide.exists():
         shutil.copy2(KIT / "assets" / "project-template" / "RELEASE-GUIDE.md", guide)
     print(f"  打包 {vpk.name}，装进 {addons}；更新说明 release/CHANGELOG.md；怎么试玩、怎么反馈见 RELEASE-GUIDE.md（没启动游戏、没上传）")
+    for mp, result in verified["maps"].items():
+        print(f"  {mp}：{'已覆盖静态依赖通过（动态未覆盖）' if result.get('unsupported') else '静态资源闭包通过'}；运行待验")
     maps_dir = g / "left4dead2" / "maps"
     if maps_dir.exists():
         loose = []
@@ -256,6 +297,10 @@ def changelog(p, title, history):
         L += [f"## 版本 {h['version']}（{h['date']}）", "", h.get("notes") or "（没写）", ""]
         L += ["| 关 | 地图 | 做到 | 导航 |", "|---|---|---|---|"]
         L += [f"| L{x['level']:02d} | {x['map']} | {x['step']} | {x['nav']}" + (f"：{x['nav_note']}" if x.get("nav_note") else "") + " |" for x in h["levels"]]
+        if h.get("resources"):
+            L += ["", "技术门槛通过；真实客户端挂载、加载、联机与 NAV 行为待运行验证。"]
+            for mp, result in h["resources"]["maps"].items():
+                L += [f"- {mp}：{result['status']}；未覆盖：" + "；".join(result.get("unsupported", []))]
         L.append("")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text("\n".join(L), encoding="utf-8")
