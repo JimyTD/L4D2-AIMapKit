@@ -27,6 +27,7 @@
 
 ## 5. 导航网格（生成或重做）
 
+- 写进游戏 `left4dead2/cfg/` 目录的文件必须纯 ASCII，视点、进图和导航 cfg 都一样。`kit nav stage` 复制视点 cfg 前会检查：非 ASCII 时报源文件与首个字节偏移并拒绝复制，项目源文件需由所属线修正后再试。
 - 用 `kit nav` 流转（无需重编 BSP）：
   1. 放入散装目录：kit nav stage <关号>；明确发布包用 --vpk <包>，它决定地图身份/BSP来源，不回退旧 build。包和仓库有多个 NAV 时用 --nav-source repo|vpk|none 选择；同名无绑定残留/其他任务拒绝接管。
   2. 启动游戏单开那一关：`sv_cheats 1; map <地图名>; nav_edit 1`，用 `nav_generate` 或修补并标好安全屋/起点属性后执行 `nav_analyze; nav_save`。

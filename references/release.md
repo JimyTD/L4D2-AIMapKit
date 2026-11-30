@@ -47,6 +47,7 @@ kit release [--upto <关号>] --notes "<这一版改了什么>" [--dry-run] [--a
 
 ## 导航网格与多机流转（`kit nav`）
 
+- 写进游戏 `left4dead2/cfg/` 目录的文件必须纯 ASCII，包括视点、进图和导航 cfg。`kit nav stage` 复制视点 cfg 前按字节检查，发现非 ASCII 报源文件和首个字节偏移并拒绝复制，不改写项目文件。此规则防范已有 cfg 编码事故，不推断所有中文注释都会被引擎执行。
 - 导航文件 `nav/<地图>.nav` 走 Git LFS 提交；**无需重编 BSP**，收回 `.nav` 后重跑 `kit release` 即可 按当前技术检查和资源闭包要求重新打进 `.vpk`。
 - 游戏里做导航将散装 BSP 放到实际游戏 maps/，用完清理以免遮蔽 VPK。按 [NAV流转](nav-transfer.md) stage/collect/clean：显式包优先无回退、任务绑定保护跨项目、原目标冲突保留现场、收回确认后清理、部分失败凭据可重试。多个 NAV 须明确选源。
 - `kit release` 安装 `.vpk` 到 `addons/` 时若检测到 `left4dead2/maps/` 仍有同名散装 `.bsp`/`.nav`，会打印 `WARN` 提醒清理。

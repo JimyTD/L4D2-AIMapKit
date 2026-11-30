@@ -13,7 +13,6 @@ import re
 import os
 import uuid
 import json
-import shutil
 from pathlib import Path
 
 from project import KitError, campaign, game_dir, rd, root
@@ -431,10 +430,16 @@ def _copy_views_cfg(n: int, map_name: str, g: Path) -> Path | None:
             src = cfgs[0]
     if not src:
         return None
+    data = src.read_bytes()
+    non_ascii = next((i for i, byte in enumerate(data) if byte > 127), None)
+    if non_ascii is not None:
+        raise KitError(
+            f"游戏 cfg 必须纯 ASCII，拒绝复制：{src}；"
+            f"首个非 ASCII 字节偏移 {non_ascii}（从 0 开始），值 0x{data[non_ascii]:02X}"
+        )
     cfg_dir = g / "left4dead2" / "cfg"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
     dst = cfg_dir / src.name
-    shutil.copy2(src, dst)
+    _atomic_bytes(dst, data)
     return dst
 
 

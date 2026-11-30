@@ -1,4 +1,4 @@
-"""Isolated positive/negative regression samples for the five revision packages."""
+"""Isolated positive/negative regression samples for Kit revisions."""
 from __future__ import annotations
 
 import contextlib
@@ -46,6 +46,69 @@ class NavTests(unittest.TestCase):
 
     def collect(self, **kwargs):
         return nav.collect(1, str(self.game), **kwargs)
+
+    def test_ascii_views_cfg_stage_copies_exact_bytes(self):
+        src = self.proj / "build/L01/views/sample_c1m1_views.cfg"
+        src.parent.mkdir()
+        data = b'// ASCII comment\r\nsetpos 1 2 3\r\nbind "v" "exec sample_c1m1_views"\r\n'
+        src.write_bytes(data)
+        self.assertEqual(self.stage(), 0)
+        dst = self.game / "left4dead2/cfg" / src.name
+        self.assertEqual(dst.read_bytes(), data)
+        self.assertEqual(src.read_bytes(), data)
+        self.assertEqual(list(dst.parent.glob("*.tmp")), [])
+
+    def test_non_ascii_views_cfg_stage_refuses_without_cfg_artifact(self):
+        src = self.proj / "build/L01/views/sample_c1m1_views.cfg"
+        src.parent.mkdir()
+        data = b'// ' + "注释".encode("utf-8") + b'\nexec sample_c1m1_views\n'
+        src.write_bytes(data)
+        with self.assertRaises(nav.KitError) as caught:
+            self.stage()
+        self.assertIn(str(src), str(caught.exception))
+        self.assertIn("偏移 3（从 0 开始）", str(caught.exception))
+        self.assertIn("0xE6", str(caught.exception))
+        self.assertEqual(src.read_bytes(), data)
+        self.assertFalse((self.game / "left4dead2/cfg").exists())
+
+    def test_non_ascii_views_cfg_preserves_existing_target(self):
+        src = self.proj / "build/L01/sample_c1m1_views.cfg"
+        dst = self.game / "left4dead2/cfg" / src.name
+        dst.parent.mkdir(parents=True)
+        dst.write_bytes(b"original target\n")
+        for data, offset in ((b"\xef\xbb\xbfsetpos 1 2 3", 0),
+                             (b"setpos 1 2 3\n\xff", 13),
+                             ("setpos 1 2 3".encode("utf-16"), 0)):
+            with self.subTest(data=data):
+                src.write_bytes(data)
+                with self.assertRaises(nav.KitError) as caught:
+                    nav._copy_views_cfg(1, "sample_c1m1", self.game)
+                self.assertIn(f"偏移 {offset}（从 0 开始）", str(caught.exception))
+                self.assertEqual(dst.read_bytes(), b"original target\n")
+                self.assertEqual(src.read_bytes(), data)
+                self.assertEqual(sorted(p.name for p in dst.parent.iterdir()), [dst.name])
+
+    def test_ascii_views_cfg_fallback_and_missing_file(self):
+        self.assertIsNone(nav._copy_views_cfg(1, "sample_c1m1", self.game))
+        self.assertFalse((self.game / "left4dead2/cfg").exists())
+        src = self.proj / "build/L01/views/other_views.cfg"
+        src.parent.mkdir()
+        src.write_bytes(b"setpos 4 5 6\n")
+        dst = nav._copy_views_cfg(1, "sample_c1m1", self.game)
+        self.assertEqual(dst.name, src.name)
+        self.assertEqual(dst.read_bytes(), src.read_bytes())
+
+    def test_ascii_views_cfg_failed_replace_leaves_no_partial_file(self):
+        src = self.proj / "build/L01/sample_c1m1_views.cfg"
+        src.write_bytes(b"setpos 1 2 3\n")
+        dst = self.game / "left4dead2/cfg" / src.name
+        dst.parent.mkdir(parents=True)
+        dst.write_bytes(b"original target\n")
+        with patch.object(nav.os, "replace", side_effect=OSError("sample locked target")):
+            with self.assertRaises(OSError):
+                nav._copy_views_cfg(1, "sample_c1m1", self.game)
+        self.assertEqual(dst.read_bytes(), b"original target\n")
+        self.assertEqual(sorted(p.name for p in dst.parent.iterdir()), [dst.name])
 
     def test_edited_nav_collect_build_rename_and_target_binding(self):
         self.stage()
