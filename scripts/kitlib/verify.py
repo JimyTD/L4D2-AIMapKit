@@ -2026,13 +2026,18 @@ def element_ents(md, owner, eid):
     return [e for e in md.ents if e["targetname"] and vlogic.matches(e["targetname"], owner, eid)]
 
 
+def needs_use(o):
+    """Existing design semantics: breakable clutter fires on break, other firing clutter on use."""
+    return o.get("kind") in ("button", "elevator") or (
+        o.get("kind") == "clutter_block" and bool(o.get("fires")) and o.get("breakable") is not True)
+
+
 def check_interact(c, md, design, W, reach, sim, graph):
     rep = c.rep
     if not any(e["classname"].lower().startswith(("prop_door", "func_door")) and int(e["spawnflags"] or 0) & 2048 for e in md.ents):
         rep.inapplicable("I2", "完整 BSP 实体母表没有开局锁定的门")
     for key, owner, o, p, lv in design.objects():
-        kind = o.get("kind")
-        if kind not in ("button", "elevator") and not (kind == "clutter_block" and o.get("fires")):
+        if not needs_use(o):
             continue
         rep.ran("I1")
         use = [e for e in element_ents(md, owner, o["id"]) if e["classname"].lower() in USABLE]

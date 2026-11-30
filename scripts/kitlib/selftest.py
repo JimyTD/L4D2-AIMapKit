@@ -183,6 +183,8 @@ def run() -> int:
     bad += revision_tests.run()
     import verify_v4_tests
     bad += verify_v4_tests.run()
+    import verify_v5_tests
+    bad += verify_v5_tests.run()
     print("selftest: " + ("全部通过" if not bad else f"{bad} 项没通过"))
     return 1 if bad else 0
 
