@@ -32,7 +32,9 @@ def init(target: Path, name: str) -> int:
     target = target.resolve()
     if target.exists() and any(target.iterdir()):
         raise KitError(f"{target} 不是空目录；kit init 只建新项目")
-    shutil.copytree(KIT / "assets" / "project-template", target, dirs_exist_ok=True)
+    template = KIT / "assets" / "project-template"
+    shutil.copytree(template, target, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("AGENTS.md"))
     dec = rd(KIT / "assets" / "decisions-template.json")
     wr(target / "standards" / "decisions.json", dec)
     for f in ("PROJECT.md", "README.md"):
@@ -481,7 +483,7 @@ def status() -> int:
     import kb
     kb.adoption_notice()
     import agents
-    stale = agents.status_text()
+    stale = agents.status_text(r)
 
     def add(step, state, hint=None, read=None):
         nonlocal nxt
@@ -661,7 +663,7 @@ def status() -> int:
     if stale:
         print(stale)
     import coverage
-    problems = coverage.coverage_issues() + coverage.uncovered_issues()
+    problems = coverage.coverage_issues(r) + coverage.uncovered_issues(r)
     print("问题清单")
     if problems:
         for item in problems:

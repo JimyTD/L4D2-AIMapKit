@@ -11,8 +11,8 @@ from project import KitError, rd, root
 CLOSED = ("已关闭", "已驳回")
 
 
-def ledgers() -> list[tuple[str, dict]]:
-    r = root()
+def ledgers(project: Path | None = None) -> list[tuple[str, dict]]:
+    r = project or root()
     out = []
     main = r / "issues.json"
     if main.exists():
@@ -25,25 +25,24 @@ def ledgers() -> list[tuple[str, dict]]:
     return out
 
 
-def issues() -> list[dict]:
-    return [item for _, data in ledgers() for item in data]
+def issues(project: Path | None = None) -> list[dict]:
+    return [item for _, data in ledgers(project) for item in data]
 
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def coverage_issues() -> list[str]:
+def coverage_issues(project: Path | None = None) -> list[str]:
     """D1: fixed items must have evidence, a regress field and a hash matching the named BSP."""
     out = []
-    r = root()
-    fixed = [item for item in issues() if item.get("status") == "已修复"]
+    r = project or root()
+    fixed = [item for item in issues(project) if item.get("status") == "已修复"]
     if any(not item.get("evidence") for item in fixed):
         out.append(f"已修复但没有 evidence：{sum(1 for item in fixed if not item.get('evidence'))} 条")
-    if any(not isinstance(item.get("regress"), list) for item in fixed):
-        out.append(f"已修复但缺 regress 字段：{sum(1 for item in fixed if not isinstance(item.get('regress'), list))} 条")
-    if any(isinstance(item.get("regress"), list) and not item["regress"] for item in fixed):
-        out.append(f"已修复但缺 regress 字段：{sum(1 for item in fixed if isinstance(item.get('regress'), list) and not item['regress'])} 条")
+    missing_regress = sum(1 for item in fixed if "regress" not in item or not isinstance(item["regress"], list))
+    if missing_regress:
+        out.append(f"已修复但缺 regress 字段：{missing_regress} 条")
     stale = 0
     for item in fixed:
         em = item.get("evidence_map") or {}
@@ -54,7 +53,7 @@ def coverage_issues() -> list[str]:
             stale += 1
     if stale:
         out.append(f"已修复但 evidence_map.sha256 和当前地图不一致：{stale} 条")
-    user_open = sum(1 for item in issues() if item.get("to") == "user" and item.get("status") not in CLOSED)
+    user_open = sum(1 for item in issues(project) if item.get("to") == "user" and item.get("status") not in CLOSED)
     if user_open:
         out.append(f"交给用户的未关闭条目：{user_open} 条")
     todo = r / "TODO.md"
@@ -66,10 +65,10 @@ def coverage_issues() -> list[str]:
     return out
 
 
-def unsupported() -> dict[str, list[str]]:
+def unsupported(project: Path | None = None) -> dict[str, list[str]]:
     """D2: check -> object ids taken from verify.json's per-object reasons."""
     out: dict[str, list[str]] = {}
-    for report in sorted((root() / "work").glob("L[0-9]*/verify.json")):
+    for report in sorted(((project or root()) / "work").glob("L[0-9]*/verify.json")):
         data = rd(report)
         for check in data.get("checks", []):
             if check.get("state") != "unsupported":
@@ -81,21 +80,22 @@ def unsupported() -> dict[str, list[str]]:
     return {key: sorted(set(value)) for key, value in out.items()}
 
 
-def verdicts() -> list[dict]:
+def verdicts(project: Path | None = None) -> list[dict]:
     rows = []
-    for report in sorted((root() / "work").glob("L[0-9]*/uncovered.json")):
+    r = project or root()
+    for report in sorted((r / "work").glob("L[0-9]*/uncovered.json")):
         data = rd(report)
         if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
-            raise KitError(f"{report.relative_to(root()).as_posix()} 应为对象数组")
+            raise KitError(f"{report.relative_to(r).as_posix()} 应为对象数组")
         rows.extend(data)
     return rows
 
 
-def uncovered_issues() -> list[str]:
+def uncovered_issues(project: Path | None = None) -> list[str]:
     """D2: every unsupported object must have a verdict; a verdict with problems must link an issue."""
-    declared = verdicts()
+    declared = verdicts(project)
     seen = {(row.get("check"), row.get("object")) for row in declared}
-    missing = [(check, obj) for check, objects in unsupported().items() for obj in objects
+    missing = [(check, obj) for check, objects in unsupported(project).items() for obj in objects
                if (check, obj) not in seen]
     out = []
     if missing:
@@ -105,23 +105,3 @@ def uncovered_issues() -> list[str]:
     if bad_issues:
         out.append(f"uncovered.json 标“有问题”但没登记条目：{len(bad_issues)} 条")
     return out
-
-
-def completion() -> dict:
-    """D3: completion signal for G9, without changing passed or C7."""
-    reports = sorted((root() / "work").glob("L[0-9]*/verify.json"))
-    data = rd(reports[-1]) if reports else {}
-    pending = unsupported()
-    rows = verdicts()
-    covered = {(row.get("check"), row.get("object")) for row in rows}
-    missing = [(check, obj) for check, objects in pending.items() for obj in objects
-               if (check, obj) not in covered]
-    problems = [row for row in rows if row.get("verdict") == "有问题"]
-    only_uncovered = bool(pending) and data.get("failed", 0) == 0
-    return {
-        "passed": bool(data.get("passed")),
-        "complete": bool(data.get("passed")) or (only_uncovered and not missing and not problems),
-        "uncovered_count": sum(len(objects) for objects in pending.values()),
-        "missing_count": len(missing),
-        "problem_count": len(problems),
-    }

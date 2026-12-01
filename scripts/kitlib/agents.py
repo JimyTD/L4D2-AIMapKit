@@ -6,6 +6,7 @@ project's own area and is never rewritten here.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from project import KIT, KitError, root
@@ -27,7 +28,8 @@ def section(name: str, heading: str) -> str:
 def block() -> str:
     hard = section("SKILL.md", "## 硬规则（违反就停下）")
     roles = section("references/sessions.md", "## 有哪些会话")
-    return "\n".join([BEGIN, "# 工作规则", "", hard, "", roles, "", NOTE, END])
+    text = "\n".join([BEGIN, "# 工作规则", "", hard, "", roles, "", NOTE, END])
+    return re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
 
 
 def parts(path: Path) -> tuple[str, str]:
@@ -42,16 +44,16 @@ def parts(path: Path) -> tuple[str, str]:
     return text[:text.index(END) + len(END)], project
 
 
-def status_text() -> str:
-    path = root() / "AGENTS.md"
+def status_text(project: Path | None = None) -> str:
+    path = (project or root()) / "AGENTS.md"
     if not path.exists():
         return "AGENTS.md 的 Kit 区过期：跑 kit agents"
     current, _ = parts(path)
     return "" if current == block() else "AGENTS.md 的 Kit 区过期：跑 kit agents"
 
 
-def agents() -> int:
-    path = root() / "AGENTS.md"
+def agents(project: Path | None = None) -> int:
+    path = (project or root()) / "AGENTS.md"
     if path.exists():
         current, project = parts(path)
         if not current:

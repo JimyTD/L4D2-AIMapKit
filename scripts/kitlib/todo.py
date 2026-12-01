@@ -12,8 +12,8 @@ HEADER = "由 kit todo 生成，不手改"
 CLOSED = ("已关闭", "已驳回")
 
 
-def ledgers() -> list[tuple[str, dict]]:
-    r = root()
+def ledgers(project: Path | None = None) -> list[tuple[str, dict]]:
+    r = project or root()
     out = []
     main = r / "issues.json"
     if main.exists():
@@ -45,8 +45,6 @@ def blocks(rows: list[tuple[str, dict]]) -> list[str]:
                 if isinstance(task, str) and task:
                     accepting[task].append((identity, item))
             continue
-        if status == "已修复":
-            continue
         if owner == "user":
             waiting.append((identity, item, source))
             continue
@@ -66,7 +64,7 @@ def blocks(rows: list[tuple[str, dict]]) -> list[str]:
         for task in sorted(accepting):
             out.append(f"- {task}：进游戏测什么")
             for identity, item in accepting[task]:
-                detail = value(item, "regress_why") or value(item, "problem") or "（没写测什么）"
+                detail = value(item, "problem") or "（没写测什么）"
                 out.append(f"  - {identity}：{detail}")
     else:
         out.append("无")
@@ -85,17 +83,17 @@ def blocks(rows: list[tuple[str, dict]]) -> list[str]:
     return out
 
 
-def render() -> str:
+def render(project: Path | None = None) -> str:
     rows = []
-    for source, data in ledgers():
+    for source, data in ledgers(project):
         for item in data:
             rows.append((source, item))
     return HEADER + "\n\n# 待办\n\n" + "\n".join(blocks(rows))
 
 
-def todo() -> int:
-    path = root() / "TODO.md"
-    text = render()
+def todo(project: Path | None = None) -> int:
+    path = (project or root()) / "TODO.md"
+    text = render(project)
     if path.exists():
         old = path.read_text(encoding="utf-8")
         if not old.startswith(HEADER):

@@ -93,7 +93,7 @@ const STEPS=[
  {lane:'plan',title:'规划阶段：做几关，每关走哪、玩什么、节奏怎样'},
  {id:'P0',t:'开项目',o:'建骨架、体检依赖、请示并安装、仓库设置',own:{chip:'拍：依赖',when:'停一次，文字即可',what:'依赖安装清单批不批；主模型和轻量模型用什么；想同时推进几关'},chips:['gate','own'],
   in:['用户给的主题（真实地点或虚构概念）'],
-  do:['<code>kit init</code> 复制项目模板：资料库、标准、设计、工具输出目录、要人做的步骤清单（HUMAN.md）、项目 AGENTS.md（讨论只读、不推送、不启动游戏）',
+  do:['<code>kit init</code> 复制项目模板：资料库、标准、设计、工具输出目录、要人做的步骤清单（HUMAN.md）；生成项目 AGENTS.md（讨论只读、不推送、不启动游戏）',
       '<b>体检</b>：<code>kit doctor</code> 逐项查两条线的依赖（设计线：Python 和虚拟环境、srctools 等库、L4D2 本体、git 和 Git LFS、网络；搭建线：Authoring Tools、Blender 和 Source Tools、中文字体），列出缺什么、版本、装在哪',
       '<b>请示并安装</b>：把缺的列成一张清单一次请用户批准；批准后由 agent 安装。清单就是批准范围，以后新增依赖要改清单并再请示。只有 Steam 里的游戏和 Authoring Tools 要用户登录账号自己装，写进 HUMAN.md 并附步骤',
       '本机路径（游戏目录、Blender）写进项目的本机配置 <code>kit.local.json</code>（不提交），脚本不写死',
@@ -442,7 +442,7 @@ document.getElementById('tree').textContent=
 '│  ├─ kitlib/                    各子命令的实现\n'+
 '│  └─ check_clean.py             公开仓库防线：提交前扫项目关键词\n'+
 '├─ assets/\n'+
-'│  ├─ project-template/          新项目骨架（PROJECT.md、HUMAN.md、AGENTS.md、资料库、.gitattributes）\n'+
+'│  ├─ project-template/          新项目骨架（PROJECT.md、HUMAN.md、资料库、.gitattributes）；AGENTS.md 由 kit init 生成\n'+
 '│  ├─ decisions-template.json    待决定列表：引擎事实已填，其余为空并标明哪一步定\n'+
 '│  ├─ requirements.json          kit doctor 检查的依赖\n'+
 '│  ├─ review-pages/              评审页模板（结构体、开放区、整关）\n'+

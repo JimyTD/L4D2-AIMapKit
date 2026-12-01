@@ -71,7 +71,7 @@ D0 之后每关一条设计线（D1–D7）和一条生成线（G1–G10），�
 | [project-layout.md](references/project-layout.md) | 找项目里的文件；资料索引、待决定列表、拍板记录的字段 |
 | [format/](references/format/README.md) | 写设计数据时，只查用到的那一页 |
 | [rules.md](references/rules.md) | 设计规则：P3、D2、D3、D4 动手前读 |
-| [review.md](references/review.md) | 交评审、记拍板、处理修改和过期 |
+| [review.md](references/review.md) | 交评审、记拍板 |
 | [rework.md](references/rework.md) | 任何阶段收到用户意见时：核实、分类、按步骤派工 |
 | [subagents.md](references/subagents.md) | 派子 agent 前读 |
 | [sessions.md](references/sessions.md) | 开会话、换会话前读 |
