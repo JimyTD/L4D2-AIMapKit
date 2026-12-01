@@ -43,6 +43,9 @@ def cmd(a) -> int:
     if c == "agents":
         import agents
         return agents.agents()
+    if c == "todo":
+        import todo
+        return todo.todo()
     if c == "doctor":
         return manage.doctor(a.write)
     if c == "status":
@@ -164,6 +167,7 @@ def parser():
     x.add_argument("dir")
     x.add_argument("--name", required=True, help="项目名（写进 PROJECT.md）")
     s.add_parser("agents", help="按当前 Kit 重写 AGENTS.md 的 Kit 区；项目区不动")
+    s.add_parser("todo", help="从 issues.json 和各关 gaps.json 生成 TODO.md；不覆盖手写文件")
     x = s.add_parser("doctor", help="P0 体检依赖")
     x.add_argument("--write", action="store_true", help="把找到的游戏目录和 python 写进 kit.local.json")
     x = s.add_parser("status", help="按项目文件算进度、过期和下一步；Kit 更新过会列出要重读的页面")

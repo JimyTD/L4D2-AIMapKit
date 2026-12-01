@@ -5,6 +5,7 @@
 ```text
 <项目>/
   PROJECT.md            项目状态：阶段、主线分工、交接、生成方式
+  TODO.md               由 kit todo 生成，不手改：等你定、等你验收、开发中、已关闭
   HUMAN.md              要用户亲手做的事
   AGENTS.md             项目的工作规则
   kit.local.json        本机配置（不提交）：python、game_dir、agents
@@ -24,6 +25,7 @@
   standards/art.md      美术规范（G0）
   logs/L<nn>-design.md、L<nn>-build.md   每条线的日志：每段结束追加一节交接
   issues.json           跨线的问题（交给规划、跨关、没有线认领的），见 references/rework.md
+   work/L<nn>/uncovered.json  静态未覆盖对象的逐个结论
   work/                 生成线不能重新生成的文件，提交
     refs/               参照板 refs.json（外观类型、自制清单、缺口提问）
     style.json models.json licenses.json assets-src/   项目共用的外观规则、模型清单、素材许可、自制资源源文件

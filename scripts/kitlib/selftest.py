@@ -181,6 +181,8 @@ def run() -> int:
     bad += nav_checks()
     import v8_a_tests
     bad += v8_a_tests.run()
+    import v8_c_tests
+    bad += v8_c_tests.run()
     import revision_tests
     bad += revision_tests.run()
     import verify_v4_tests
