@@ -430,14 +430,15 @@ document.getElementById('tree').textContent=
 '│  ├─ steps/                     每步一页：P0-init.md … P4-plan-final.md，D0-detail-prep.md … D7-handoff.md，G0-art-standard.md … G10-handover.md\n'+
 '│  ├─ format/                    交付物格式，按对象分页（common、plan、world、structure、area、level、scaffold）\n'+
 '│  ├─ rules.md                   设计规则\n'+
-'│  ├─ review.md                  交评审、拍板、修改和过期\n'+
+'│  ├─ review.md                  交评审、拍板\n'+
 '│  ├─ subagents.md               子 agent 档位、派活格式\n'+
-'│  ├─ sessions.md                会话分段与接力、问题交回、返工、依赖、文件归属\n'+
+'│  ├─ sessions.md                会话分段与接力、文件归属\n'+
+'│  ├─ rework.md                  返工：台账、状态、处理循环、改了以后\n'+
 '│  ├─ engine-facts.md            引擎写死的事实（带出处）\n'+
 '│  ├─ tools.md                   读游戏文件、编辑器和编译工具在哪\n'+
 '│  └─ project-layout.md          项目目录、资料索引、待决定列表\n'+
 '├─ scripts/\n'+
-'│  ├─ kit.py                     init / doctor / status / approve / sources / check / geo / plan / game / detail / spec / page / selftest\n'+
+'│  ├─ kit.py                     init / agents / doctor / status / approve / sources / check / geo / plan / game / detail / spec / page / selftest\n'+
 '│  ├─ kitlib/                    各子命令的实现\n'+
 '│  └─ check_clean.py             公开仓库防线：提交前扫项目关键词\n'+
 '├─ assets/\n'+
@@ -454,7 +455,7 @@ tbl('layers',['层','管什么','什么时候读'],[
  ['SKILL.md','开工顺序、硬规则、流程表（项目处于哪一步就读哪一页）','每次开工'],
  ['steps/*.md','这一步的完整做法','走到这一步时只读这一页'],
  ['format/','字段和取值，按对象分页','写数据时只查用到的那一页'],
- ['rules / review / subagents / engine-facts / tools','规则、评审、派活、引擎事实、读游戏文件','对应场合'],
+ ['rules / review / rework / subagents / engine-facts / tools','规则、评审、返工、派活、引擎事实、读游戏文件','对应场合'],
  ['scripts/','判定和生成，不靠 agent 自觉','每步结束跑'],
  ['assets/','复制到项目的模板','开项目、出评审页时']]);
 tbl('bound',['放在 Kit','放在项目'],[

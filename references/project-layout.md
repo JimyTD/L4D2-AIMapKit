@@ -23,7 +23,7 @@
                         followups.closed.json（生成线关掉的跟进项）、BLIND-REVIEW.json（D6 盲审分类）
   standards/art.md      美术规范（G0）
   logs/L<nn>-design.md、L<nn>-build.md   每条线的日志：每段结束追加一节交接
-  issues.json           跨线的问题（交给规划、跨关、没有线认领的），见 references/sessions.md
+  issues.json           跨线的问题（交给规划、跨关、没有线认领的），见 references/rework.md
   work/                 生成线不能重新生成的文件，提交
     refs/               参照板 refs.json（外观类型、自制清单、缺口提问）
     style.json models.json licenses.json assets-src/   项目共用的外观规则、模型清单、素材许可、自制资源源文件
