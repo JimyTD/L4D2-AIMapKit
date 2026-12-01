@@ -7,3 +7,5 @@
 规则版本依相关函数与声明依赖，不依任意 Kit commit 或不相关 KB。G4 发布消费 G4 集合，不补仅 G6/G9 适用检查。测试发布仍需技术门槛，不要求 G9 拍板、所有关完成或运行全验；说明公开动态资源未知与运行待验。
 
 运行记录留在已有 playtest/交付产物，含 package_sha256、bsp_sha256、nav_sha256（无 NAV 明确 null）、starting_conditions、operation、expected、actual、evidence、result，以及 dependencies 内容 hash 和 dependency_scope_evidence。编译日志不是游戏日志。`runtimeproof.validate` 核对完整性，`inherit` 只在范围证据和相关依赖集合完整且 hash 全未变时继承；共享脚本、模板、碰撞、触发链也是依赖，单个 key 不代证。范围不明待分析，已知改变定点重验，无证据旧 PASS 不迁移。
+
+人工任务可另记 issue_id，填所回归的 issues.json / gaps.json 条目 id；常规试走可为 null。它是可选的条目关联字段，不改变运行证据的核验要求。
