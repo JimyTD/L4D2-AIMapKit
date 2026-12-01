@@ -1,6 +1,6 @@
 # 核验状态与发布消费
 
-每项规则区分 `pass`、`fail`、`not_applicable`（完整适用母表证据）、`unsupported`（缺输入/解析支持）与 `pending_runtime`。计数含 applicable、covered、uncovered、pending_runtime；原因、证据、相关规则/依赖版本和实际输入内容 SHA256 可查。混合已覆盖/未覆盖仍是 unsupported；零对象/零错误不能自动 pass。快速档的完整编译待办单列，不伪造通过，也不当内容失败。
+每项规则区分 `pass`、`fail`、`not_applicable`（完整适用母表证据）、`unsupported`（缺输入/解析支持）与 `pending_runtime`。计数含 applicable、covered、uncovered、pending_runtime；原因、证据、相关规则/依赖版本和实际输入内容 SHA256 可查。混合已覆盖/未覆盖仍是 unsupported；零对象/零错误不能自动 pass。未覆盖不算通过；交付须在 `work/L<nn>/uncovered.json` 按对象逐个给结论，不得整组以支持范围放过。快速档的完整编译待办单列，不伪造通过，也不当内容失败。
 
 `kit.verify/2.0` 保留旧字段，但 `passed` 只指已执行静态项无失败、无静态未覆盖；`technical_passed` 还要求完整编译、无待办、无 --only。运行状态独立。旧总值 true 不转换为新增能力已验。发布按声明实际步骤消费必验静态规则 ID、相关规则/依赖版本、实际 BSP/VMF/实例/设计/日志/已读标准及资源内容指纹；缺失、过期、失败、未覆盖不算技术通过。
 

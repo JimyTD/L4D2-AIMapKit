@@ -660,6 +660,15 @@ def status() -> int:
         print(f"{step:<22} {state}")
     if stale:
         print(stale)
+    import coverage
+    problems = coverage.coverage_issues() + coverage.uncovered_issues()
+    print("问题清单")
+    if problems:
+        for item in problems:
+            print(f"- {item}")
+        print("明细看 TODO.md")
+    else:
+        print("无偏差；明细看 TODO.md")
     if nxt:
         print(f"\n下一步：{nxt[0]}：{nxt[1]}\n读：references/steps/{nxt[2]}.md")
     if pm.exists() and nxt and nxt[0].split()[0] not in pm.read_text(encoding="utf-8"):

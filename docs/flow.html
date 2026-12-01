@@ -438,7 +438,7 @@ document.getElementById('tree').textContent=
 '│  ├─ tools.md                   读游戏文件、编辑器和编译工具在哪\n'+
 '│  └─ project-layout.md          项目目录、资料索引、待决定列表\n'+
 '├─ scripts/\n'+
-'│  ├─ kit.py                     init / agents / doctor / status / todo / approve / sources / check / geo / plan / game / detail / spec / page / selftest\n'+
+'│  ├─ kit.py                     init / agents / doctor / status / todo / approve / sources / check / geo / plan / game / detail / spec / page / verify / selftest\n'+
 '│  ├─ kitlib/                    各子命令的实现\n'+
 '│  └─ check_clean.py             公开仓库防线：提交前扫项目关键词\n'+
 '├─ assets/\n'+
@@ -467,6 +467,7 @@ tbl('bound',['放在 Kit','放在项目'],[
 tbl('scripts',['子命令','做什么','判定什么','对应步骤'],[
  ['<code>kit init</code>','建项目骨架、空待决定列表','—','P0'],
  ['<code>kit status</code>','读项目文件，报告每步状态和下一步；和 PROJECT.md 对比；按依赖列出过期产物','交付物在不在、核验过没过、拍板记了没（按文件指纹判断拍板后是否改过）、产物是否比输入旧、PROJECT.md 是否过期','任何时候'],
+  ['<code>kit todo</code>','从 issues.json 和各关 gaps.json 生成项目根目录的 TODO.md；不覆盖手写文件','等你定、等你验收、开发中、已关闭','交接和评审后'],
  ['<code>kit sources add / check / find</code>','登记资料、合并子 agent 的候选；按对象 × 用途查可用资料','编号唯一、文件存在、等级和用途合法','P2、交接、任何时候'],
  ['<code>kit doctor</code>','体检依赖、本机路径、agent 配置；只列清单，不自己装','依赖齐全','P0、换机器'],
  ['<code>kit check campaign</code>','检查战役目标文件','关数、时长范围、真实度档位齐全','P1'],
