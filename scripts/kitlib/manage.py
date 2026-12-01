@@ -38,6 +38,8 @@ def init(target: Path, name: str) -> int:
     for f in ("PROJECT.md", "README.md"):
         p = target / f
         p.write_text(p.read_text(encoding="utf-8").replace("{{NAME}}", name), encoding="utf-8")
+    import agents
+    (target / "AGENTS.md").write_text(agents.block(), encoding="utf-8")
     print(f"项目骨架建在 {target}；下一步 kit doctor --project {target}")
     return 0
 
@@ -478,6 +480,8 @@ def status() -> int:
     kit_notice()
     import kb
     kb.adoption_notice()
+    import agents
+    stale = agents.status_text()
 
     def add(step, state, hint=None, read=None):
         nonlocal nxt
@@ -654,6 +658,8 @@ def status() -> int:
     pm = r / "PROJECT.md"
     for step, state in rows:
         print(f"{step:<22} {state}")
+    if stale:
+        print(stale)
     if nxt:
         print(f"\n下一步：{nxt[0]}：{nxt[1]}\n读：references/steps/{nxt[2]}.md")
     if pm.exists() and nxt and nxt[0].split()[0] not in pm.read_text(encoding="utf-8"):

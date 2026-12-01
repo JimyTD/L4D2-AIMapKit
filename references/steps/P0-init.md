@@ -4,7 +4,7 @@
 
 ## 做
 
-1. `kit init <目录> --name <项目名>`：复制项目骨架。骨架包括资料库、待决定列表、`PROJECT.md`、`HUMAN.md`、项目 `AGENTS.md`。
+1. `kit init <目录> --name <项目名>`：复制项目骨架。骨架包括资料库、待决定列表、`PROJECT.md`、`HUMAN.md`、项目 `AGENTS.md`。`kit init` 生成 `AGENTS.md`。
 2. `kit doctor --write`：体检依赖，把找到的游戏目录和 python 写进 `kit.local.json`（这个文件不提交）。
 3. **请示并安装**：把 `kit doctor` 报缺的项整理成一张清单，一次请用户批准，批准后由你安装。清单就是批准范围；以后再要新依赖，改清单重新请示。游戏本体和 Authoring Tools 需要用户登录 Steam 自己装：写进 `HUMAN.md`，附上步骤。
 4. 再跑一次 `kit doctor`，直到全部通过。
