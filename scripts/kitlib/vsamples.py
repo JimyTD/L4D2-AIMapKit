@@ -523,6 +523,19 @@ def hanging_attached_ok(m):
     m.ent("prop_static", model=WALL_LIGHT, origin="214.5 540 50", angles="0 270 0", solid="6")
 
 
+def mount_height_ok(m):
+    m.ent("prop_static", model=WALL_LIGHT, origin=f"{WALL_X0} 200 120", angles="0 90 0", solid="6")
+
+
+def wall_on_floor(m):
+    m.ent("prop_static", model=WALL_LIGHT, origin=f"{WALL_X0} 200 6.38", angles="0 90 0", solid="6")
+
+
+def mount_args(height):
+    value = [{"model": WALL_LIGHT, "mount": {"kind": "wall", "bottom_m": height}}]
+    return ["--step", "G6", "--only", "placement", "--set", f"hanging_models={json.dumps(value)}"]
+
+
 _HAZARD_GROUND_TYPES = json.dumps([
     {"id": "road", "walkable": True, "elev_m": 0},
     {"id": "grass", "walkable": True, "elev_m": 0},
@@ -587,11 +600,15 @@ SAMPLES = [
     ("ground_profile_ok", "设计坡面在最终 BSP 出坡且高度吻合", slope_brush, []),
     ("ground_profile_flat", "设计坡面被做成平地", None, ["B3"]),
     ("ground_route_steep", "实际坡面吻合，但主路线纵坡超限", slope_brush, ["B3"]),
+    ("mount_height_ok", "可见网格底边符合挂高", mount_height_ok, []),
+    ("mount_height_wrong", "贴墙但挂高不符", mount_height_ok, ["P6"]),
+    ("wall_on_floor", "背靠墙放在地上", wall_on_floor, ["P6"]),
+    ("mount_height_legacy", "旧条目缺挂高声明，只提醒", mount_height_ok, []),
 ]
 
 # samples that must pass every check (a change that must not be reported)
 MUST_PASS = {"other_level_generator", "unused_decision", "full_after_quick", "desk_on_floor", "hazard_covered", "supply_on_floor_and_table", "hanging_attached_ok"}
-MUST_PASS.add("ground_profile_ok")
+MUST_PASS.update({"ground_profile_ok", "mount_height_ok", "mount_height_legacy"})
 
 # samples run with their own kit verify arguments instead of --step G6; "warn": the named checks count as found
 # when they warn; "absent": checks that must not report anything; "compile": run vvis and vrad after vbsp
@@ -601,6 +618,11 @@ RUN = {
     "ground_profile_ok": {"args": ["--step", "G3", "--only", "geometry"]},
     "ground_profile_flat": {"args": ["--step", "G3", "--only", "geometry"]},
     "ground_route_steep": {"args": ["--step", "G3", "--only", "geometry", "--set", "max_route_slope_pct=4"]},
+    "mount_height_ok": {"args": mount_args((120 - 6.38) * METRES_PER_U)},
+    "mount_height_wrong": {"args": mount_args(2.0), "finding": ("P6", "挂高实测", "FAIL")},
+    "wall_on_floor": {"args": mount_args(0), "finding": ("P6", "按落地摆放，与挂墙声明不符", "FAIL")},
+    "mount_height_legacy": {"args": ["--step", "G6", "--only", "placement", "--set", f"hanging_models={json.dumps([WALL_LIGHT])}"],
+                            "finding": ("P6", "缺挂高声明", "WARN")},
     "lights_at_waypoints": {"args": ["--step", "G7", "--only", "light", "--set", "light_gap_max_u=600"], "warn": True},
     "lights_evenly": {"args": ["--step", "G7", "--only", "light", "--set", "light_gap_max_u=600"], "absent": ["G2"]},
     "whitebox_floor": {"args": ["--step", "G6", "--build", "quick"], "compile": "quick"},

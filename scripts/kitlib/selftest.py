@@ -746,6 +746,11 @@ def verify_samples(only=None) -> int:
                 miss = [c for c in must if c not in got]
                 ok = not miss and (code == 1 or bool(run.get("warn")))
                 print(("OK   " if ok else "MISS ") + f"kit verify 坏样本 {name}（{what}）→ " + ("、".join(sorted(got)) if ok else f"缺 {'、'.join(miss)}，报出的是 {'、'.join(sorted(got)) or '无'}"))
+            if run.get("finding"):
+                cid, text, severity = run["finding"]
+                if not any(f["check"] == cid and text in f["what"] and f["severity"] == severity for f in res["findings"]):
+                    print(f"FAIL 样本 {name} 缺 {cid} {severity} {text}")
+                    ok = False
             bad += 0 if ok else 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

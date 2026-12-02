@@ -253,11 +253,20 @@
   {
    "id": "hanging_models",
    "value": null,
-   "unit": "模型路径通配",
+   "unit": "模型路径通配及挂高声明",
    "status": "暂定",
    "step": "G6",
    "start": [],
-   "hint": "kit verify 摆放：声明按挂墙、吊顶或挂架方式安装的模型（无需下方水平承托面），仍须紧贴墙面、顶棚或已落位支撑模型；贴墙/贴顶模型本来就会按贴附放行，严禁当作屏蔽悬空报错的豁免垃圾桶，如 models/props_lighting/*"
+   "hint": "kit verify 摆放：每条写 model（可通配）及 mount（kind 和 bottom_m 或 bottom_range_m，见 G6）；旧字符串仅提示缺挂高声明。仍须紧贴墙、顶棚或已落位支撑模型。"
+  },
+  {
+   "id": "hang_min_clear_m",
+   "value": null,
+   "unit": "m",
+   "status": "暂定",
+   "step": "G6",
+   "start": 0.15,
+   "hint": "kit verify 挂高：墙挂件的可见底边在连续地面上应至少离地这么高"
   },
   {
    "id": "text_materials",

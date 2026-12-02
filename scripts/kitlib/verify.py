@@ -112,6 +112,7 @@ for _cid, _g, _t in [
     ("P1", "placement", "模型和模型不相交"), ("P2", "placement", "模型不穿进墙和地面"), ("P3", "placement", "模型不悬空"),
     ("P4", "placement", "看得见的模型落在承载面上：不悬空、不陷进地面台面、层板不穿过它（有没有碰撞都查）"),
     ("P5", "placement", "不做碰撞的装饰模型不和别的模型、墙穿插"),
+    ("P6", "placement", "挂件的可见底面离地高度和挂架接触符合设计"),
     ("Q1", "looks", "编译的地图带外观：看得见的面没有白盒材质"),
     ("Q2", "dressing", "编译的地图带摆件：设计里的空间有模型"),
     ("G1", "light", "跑过 vrad，补丁数在上限内"), ("G2", "light", "路线上光源间距不超标，事件触发物附近有光"),
@@ -2735,6 +2736,13 @@ def check_level(c, md, design):
 
 # ---------------------------------------------------------------- placement
 
+def hanging_entries(c):
+    """Accept both the legacy pattern list and declarations with a mount."""
+    return [(item.lower(), None) if isinstance(item, str) else (item["model"].lower(), item.get("mount"))
+            for item in c.dec("hanging_models") if isinstance(item, str) or
+            (isinstance(item, dict) and isinstance(item.get("model"), str))]
+
+
 def check_placement(c, md, design, settled=None, vis_attached=None):
     """Models against models and structure in the final map. vbsp has already merged the main map and every
     func_instance into one world, so main-map props against instance props are compared like any others.
@@ -2746,7 +2754,7 @@ def check_placement(c, md, design, settled=None, vis_attached=None):
     wall_max = float(c.dec("model_brush_intersect_max_u"))
     snap = float(c.dec("ground_snap_tol_u"))
     tol = max(2.0, snap)
-    hang = [p.lower() for p in c.dec("hanging_models")]
+    hang = [pattern for pattern, _ in hanging_entries(c)]
     solids = md.solids()
     # door leaves sit in their frames and hang on hinges by design; D1 measures them
     props = [s for s in solids if s.src.get("kind") in ("prop_static", "prop_entity") and not str(s.src.get("entity", "")).startswith("prop_door")]
@@ -3050,7 +3058,7 @@ def check_visible(c, md, design, attached_out=None):
     tol = max(2.0, snap)
     pen_max = float(c.dec("model_overlap_max_u"))
     wall_max = float(c.dec("model_brush_intersect_max_u"))
-    hang = [p.lower() for p in c.dec("hanging_models")]
+    hang = [pattern for pattern, _ in hanging_entries(c)]
     vis = md.visible_models()
     terrain = md.displacements()
     # brushes the player sees: a brush with tool textures (nodraw, clip, trigger ...) on every face is not a surface
@@ -3271,6 +3279,85 @@ def check_visible(c, md, design, attached_out=None):
                 key=here(p), where=p, entity={"model": ref(m)},
                 extra={"attach_dist": round(float(dist), 1) if dist is not None else None, "hanging": True})
     return settled
+
+
+def check_mount_heights(c, md, design, anchored):
+    from groundz import finite
+    from vdesign import U
+    import vmap
+
+    rep = c.rep
+    entries = hanging_entries(c)
+    configured = {}
+    for pattern, mount in entries:
+        if mount is None:
+            rep.add("P6", f"{pattern} 缺挂高声明", "旧挂件条目没有高度要求。", "在 hanging_models 补 mount。", severity="WARN")
+            continue
+        if isinstance(mount, dict) and mount.get("kind") in ("wall", "ceiling", "bracket"):
+            if "bottom_m" in mount and "bottom_range_m" not in mount and finite(mount["bottom_m"]):
+                configured[pattern] = (mount["kind"], mount["bottom_m"], None)
+                continue
+            interval = mount.get("bottom_range_m")
+            if ("bottom_m" not in mount and isinstance(interval, list) and len(interval) == 2
+                    and all(finite(v) for v in interval) and interval[0] <= interval[1]):
+                configured[pattern] = (mount["kind"], *interval)
+                continue
+        rep.add("P6", f"{pattern} mount 声明无效", "需要安装类型和单值或范围。", "按 G6 修正挂高声明。")
+    if not configured:
+        rep.inapplicable("P6", "没有可按声明高度量测的挂件模式")
+        return
+    vis = md.visible_models()
+    checked = set()
+    terrain = Terrain(md)
+    tol = float(c.dec("ground_snap_tol_u"))
+    clearance = float(c.dec("hang_min_clear_m"))
+    for i, m in enumerate(vis):
+        src = m["src"]
+        model = src["model"].lower()
+        matches = [(pattern, rule) for pattern, rule in configured.items() if fnmatch.fnmatch(model, pattern)]
+        if not matches:
+            continue
+        # Exact model declarations override a broad wildcard.
+        _, (kind, low, high) = next((entry for entry in matches if entry[0] == model), matches[0])
+        identity = (src["kind"], src.get("index"), src.get("hammerid"))
+        checked.add(identity)
+        key = f"{src['kind']}:{src.get('index', src.get('hammerid'))}"
+        rep.object_checked("P6", key)
+        lo, hi = m["lo"], m["hi"]
+        p = np.r_[(lo[:2] + hi[:2]) / 2, lo[2]]
+        center = design.locate(p) if design else None
+        heights = [terrain.heights(x, y, -COORD_MAX_U, lo[2] + tol)
+                   for x in np.linspace(lo[0], hi[0], 5)[1:-1] for y in np.linspace(lo[1], hi[1], 5)[1:-1]]
+        floor = [max(h) for h in heights if h]
+        if floor:
+            bottom = (lo[2] - max(floor)) / U
+            extra = {"bottom_m": float(bottom), "ground_z_m": float(max(floor) / U)}
+            outside = abs(bottom - low) > tol / U if high is None else not low - 1e-6 <= bottom <= high + 1e-6
+            if outside:
+                want = f"{low} m（容差 {tol / U:.3f} m）" if high is None else f"[{low}, {high}] m"
+                rep.add("P6", f"{model} 挂高实测 {bottom:.3f} m，设计要求 {want}", "底面高度按可见网格和地面量测。",
+                        "调到声明的安装高度。", key=center, where=p, entity=src, extra=extra)
+            if kind == "wall" and bottom < clearance and len(floor) == len(heights) and max(floor) - min(floor) <= tol:
+                rep.add("P6", f"{model} 按落地摆放，与挂墙声明不符", f"连续地面上底面离地不足 {clearance} m。",
+                        "抬到挂装高度，或按设计改为落地件。", key=center, where=p, entity=src, extra=extra)
+        else:
+            rep.add("P6", f"{model} 无法量到当地地面或踏步", "需要从最终地图量到参考地面。", "核对挂件下方的地面。", key=center, where=p, entity=src)
+        if kind == "bracket":
+            contact = any(j != i and (rack["src"]["kind"], rack["src"].get("index"), rack["src"].get("hammerid")) in anchored
+                          and _any_tri_hits_box(rack["verts"], rack["tris"], lo - tol, hi + tol)
+                          and _any_tri_hits_box(m["verts"], m["tris"], rack["lo"] - tol, rack["hi"] + tol)
+                          for j, rack in enumerate(vis))
+            if not contact:
+                rep.add("P6", f"{model} 没有接触已落位的挂架", "挂架应实际承托挂件。", "让挂件网格接触挂架。", key=center, where=p, entity=src)
+    for i, prop in enumerate(md.bsp.props):
+        if ("prop_static", i, None) not in checked and any(fnmatch.fnmatch(prop.model.lower(), p) for p in configured):
+            rep.uncovered("P6", f"prop_static:{i}", "声明了挂高的模型没有可解析的可见网格")
+    for ent in md.ents:
+        if (("prop_entity", None, ent["hammerid"]) not in checked and ent["classname"].startswith("prop_")
+                and any(fnmatch.fnmatch(ent["model"].lower(), p) for p in configured)):
+            rep.uncovered("P6", f"prop_entity:{ent['hammerid']}", "声明了挂高的实体没有可解析的可见网格")
+    if not checked and "P6" not in rep.coverage:
+        rep.inapplicable("P6", "最终 BSP 没有匹配挂高声明的模型")
 
 
 def mounted(m, g_brush, tol=2.0):
@@ -3541,6 +3628,7 @@ def run(level, a) -> int:
         vis_attached = set()
         settled = check_visible(c, md, design, vis_attached)
         check_placement(c, md, design, settled, vis_attached)
+        check_mount_heights(c, md, design, set(settled) | vis_attached)
     if "looks" in groups:
         check_looks(c, md, design)
     if "dressing" in groups:
