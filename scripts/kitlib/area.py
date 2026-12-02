@@ -26,6 +26,7 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 
 import fmt
+import groundz
 import imagery
 from geo import load
 from project import KIT, decisions, decisions_stamp, level_dir, need, plan_level, root, sources
@@ -41,9 +42,55 @@ RASTER = 0.5
 
 def gpoly(p):
     """Ground polygon: either a ring [[x, y], ...] or {"shell": ring, "holes": [ring, ...]}."""
-    if isinstance(p, dict):
-        return Polygon(p["shell"], p.get("holes", []))
-    return Polygon(p)
+    return groundz.polygon(p)
+
+
+def check_slopes(ok, gpolys, dec):
+    from verify import starts
+    from watercheck import valid_water
+
+    if not any(groundz.sloped(zone) or "edge" in zone or "basis" in zone for zone, _ in gpolys):
+        return
+    heights = {}
+    for i, (zone, region) in enumerate(gpolys):
+        label = zone["id"]
+        if "edge" in zone:
+            ok("地面", f"{label} edge 合法", zone["edge"] in ("curb", "ramp", "flush"))
+        if "basis" in zone:
+            ok("地面", f"{label} basis 合法", groundz.sloped(zone) and zone["basis"] in ("measured", "mapped", "inferred"))
+        if not groundz.sloped(zone):
+            if groundz.finite(zone.get("elev_m")):
+                heights[i] = None
+            continue
+        try:
+            surface = heights[i] = groundz.surface(zone)
+        except ValueError as exc:
+            ok("地面", f"{label} 坡面写法合法", False, str(exc))
+            continue
+        limit = dec.get("max_ground_slope_pct", starts()["max_ground_slope_pct"]["start"])
+        ok("地面", f"{label} 坡度不超过 max_ground_slope_pct", surface.slope_pct <= limit,
+           f"{surface.slope_pct:.3f}% / {limit}%")
+        water = zone.get("water")
+        if valid_water(water):
+            samples = list(groundz.grid(region)) + list(groundz.line_samples(region.boundary))
+            samples += [xy for xy in surface.knots if region.covers(Point(xy))]
+            high = max((groundz.z(zone, *xy) for xy in samples), default=-math.inf)
+            ok("地面", f"{label} 真实水面高于坡面", high < water["surface_m"],
+               f"最高采样 {high:.3f} m / 水面 {water['surface_m']} m")
+    for i, (a, ga) in enumerate(gpolys):
+        for j in range(i + 1, len(gpolys)):
+            b, gb = gpolys[j]
+            if i not in heights or j not in heights or "flush" not in (a.get("edge"), b.get("edge")):
+                continue
+            edge = ga.boundary.intersection(gb.boundary)
+            if edge.length <= 0:
+                continue
+            samples = list(groundz.line_samples(edge))
+            for surface in (heights[i], heights[j]):
+                if surface is not None:
+                    samples.extend(xy for xy in surface.knots if edge.distance(Point(xy)) < 1e-9)
+            gap = max(abs(groundz.z(a, *xy) - groundz.z(b, *xy)) for xy in samples)
+            ok("地面", f"{a['id']} / {b['id']} flush 接边高差 ≤ 0.02 m", gap <= 0.02 + 1e-9, f"{gap:.3f} m")
 
 
 def vehicle_path(spec, o):
@@ -281,6 +328,7 @@ def check(spec, world, dec, srcs, plan_level):
         check_src(f"地面 {gz['id']}", gz)
         if gz["surface"] in surfaces and not surfaces[gz["surface"]].get("walkable", True):
             ok("地面", f"主路线不穿过 {gz['id']}（{gz['surface']}）", main.intersection(g).length < 0.5, f"{main.intersection(g).length:.1f} m")
+    check_slopes(ok, gpolys, dec)
     worst = max((a[1].intersection(b[1]).area for i, a in enumerate(gpolys) for b in gpolys[i + 1:]), default=0)
     ok("地面", "地面分区互不重叠", worst < 1.0, f"{worst:.1f} m²")
     cover = unary_union([g for _, g in gpolys]).intersection(open_ground).area / open_ground.area if gpolys else 0

@@ -37,6 +37,29 @@ SIGN = "signs/hotel_sign003"                           # 512 x 512, text
 WALL_X0, WALL_X1 = 640, 672
 DOOR_Y0, DOOR_W = 352, 64
 LEVEL_H = 256
+METRES_PER_U = 0.0254
+
+
+def slope_zone():
+    lo, hi = (800, 280), (1088, 488)
+    a, b = [[coord * METRES_PER_U for coord in p] for p in (lo, hi)]
+    return {"id": "ramp", "surface": "road", "src": {"grade": "改动", "why": "坡面样例"},
+            "polys": [[a, [b[0], a[1]], b, [a[0], b[1]]]],
+            "profile": {"line": [[a[0], 384 * METRES_PER_U], [b[0], 384 * METRES_PER_U]],
+                        "z_m": [0, 24 * METRES_PER_U]}}
+
+
+def slope_brush(m):
+    from groundz import z
+
+    zone = slope_zone()
+    a, _, b, _ = zone["polys"][0]
+    s = m.box((a[0] / METRES_PER_U, a[1] / METRES_PER_U, -8),
+              (b[0] / METRES_PER_U, b[1] / METRES_PER_U, 24))
+    for side in s.sides:
+        if all(p.z == 24 for p in side.planes):
+            for p in side.planes:
+                p.z = z(zone, p.x * METRES_PER_U, p.y * METRES_PER_U) / METRES_PER_U
 
 
 class Map:
@@ -561,16 +584,23 @@ SAMPLES = [
     ("hanging_cabinet_floating", "列入 hanging_models 的原点贴地但网格与碰撞悬空的医疗柜孤立悬在半空", hanging_cabinet_floating, ["P3", "P4"]),
     ("hanging_pair_floating", "两个列入 hanging_models 的挂件在半空互相抱团贴靠、未附着任何墙顶或落地支撑", hanging_pair_floating, ["P3", "P4"]),
     ("hanging_attached_ok", "（应通过）列入 hanging_models 的模型分别贴墙、贴顶（含吊杆网格贴顶）及挂在落地支撑架上，P3/P4 全过", hanging_attached_ok, []),
+    ("ground_profile_ok", "设计坡面在最终 BSP 出坡且高度吻合", slope_brush, []),
+    ("ground_profile_flat", "设计坡面被做成平地", None, ["B3"]),
+    ("ground_route_steep", "实际坡面吻合，但主路线纵坡超限", slope_brush, ["B3"]),
 ]
 
 # samples that must pass every check (a change that must not be reported)
 MUST_PASS = {"other_level_generator", "unused_decision", "full_after_quick", "desk_on_floor", "hazard_covered", "supply_on_floor_and_table", "hanging_attached_ok"}
+MUST_PASS.add("ground_profile_ok")
 
 # samples run with their own kit verify arguments instead of --step G6; "warn": the named checks count as found
 # when they warn; "absent": checks that must not report anything; "compile": run vvis and vrad after vbsp
 # ("quick": both -fast, "full": both without); "quick_first": run kit verify --build quick on a quick compile of
 # the same VMF before the full compile; "pending": checks that must come out "待完整编译"
 RUN = {
+    "ground_profile_ok": {"args": ["--step", "G3", "--only", "geometry"]},
+    "ground_profile_flat": {"args": ["--step", "G3", "--only", "geometry"]},
+    "ground_route_steep": {"args": ["--step", "G3", "--only", "geometry", "--set", "max_route_slope_pct=4"]},
     "lights_at_waypoints": {"args": ["--step", "G7", "--only", "light", "--set", "light_gap_max_u=600"], "warn": True},
     "lights_evenly": {"args": ["--step", "G7", "--only", "light", "--set", "light_gap_max_u=600"], "absent": ["G2"]},
     "whitebox_floor": {"args": ["--step", "G6", "--build", "quick"], "compile": "quick"},
@@ -596,6 +626,14 @@ RUN = {
     "hanging_pair_floating": {"args": ["--step", "G6", "--set", f"hanging_models={_HANGING_MODELS}"]},
     "hanging_attached_ok": {"args": ["--step", "G6", "--set", f"hanging_models={_HANGING_MODELS}"]},
 }
+
+
+def sample_design(name, spec):
+    if name in ("ground_profile_ok", "ground_profile_flat", "ground_route_steep"):
+        data = spec["areas"][0]["data"]
+        zone = slope_zone()
+        data["ground"][0]["polys"][0]["holes"].append(zone["polys"][0])
+        data["ground"].append(zone)
 
 
 def compile_rest(bsp: Path, game: Path, fast: bool):

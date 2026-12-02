@@ -12,6 +12,8 @@ import math
 import numpy as np
 from shapely.geometry import Point, Polygon
 
+from groundz import z
+
 U = 1 / 0.0254
 
 
@@ -55,8 +57,6 @@ class Design:
         polys = []
         for idx, a in enumerate(areas):
             for g in a["data"].get("ground", []):
-                elev = g.get("elev_m", self.ground0)
-                elev = self.ground0 if elev is None else elev
                 for poly in g.get("polys", []):
                     ring = poly["shell"] if isinstance(poly, dict) else poly
                     holes = poly.get("holes", []) if isinstance(poly, dict) else []
@@ -65,12 +65,14 @@ class Design:
                     except ValueError:
                         continue
                     if pg.buffer(0.01).contains(p):
-                        return elev
-                    polys.append((0 if idx == 0 and area_id in self.areas else 1, pg.distance(p), elev))
+                        height = z(g, x, y)
+                        return self.ground0 if height is None else height
+                    polys.append((0 if idx == 0 and area_id in self.areas else 1, pg.distance(p), g))
         near = [item for item in polys if item[1] <= snap_m]
         if near:
             near.sort(key=lambda item: (item[0], item[1]))
-            return near[0][2]
+            height = z(near[0][2], x, y)
+            return self.ground0 if height is None else height
         return self.ground0
 
     # ---- keys

@@ -193,6 +193,7 @@ def run() -> int:
     bad += verify_v5_tests.run()
     import verify_v6_tests
     bad += verify_v6_tests.run()
+    bad += ground_slope_checks()
     print("selftest: " + ("全部通过" if not bad else f"{bad} 项没通过"))
     return 1 if bad else 0
 
@@ -588,6 +589,44 @@ def route_geom_checks() -> int:
     return bad
 
 
+def ground_slope_checks() -> int:
+    from copy import deepcopy
+    from area import check_slopes
+    from groundz import polygon, z
+    from vsamples import slope_zone
+
+    slope = slope_zone()
+    a, _, b, _ = slope["polys"][0]
+    flat = {"id": "flat", "elev_m": 0, "edge": "flush",
+            "polys": [[[a[0] - 1, a[1]], a, [a[0], b[1]], [a[0] - 1, b[1]]]]}
+    xyz = deepcopy(slope)
+    xyz["points"] = {"at": [[x, y, z(slope, x, y)] for x, y in slope["polys"][0]]}
+    del xyz["profile"]
+    mid = [(a[k] + b[k]) / 2 for k in range(2)]
+    tests = [
+        ("profile 查询", abs(z(slope, *mid) - 0.3048) < 1e-9),
+        ("points 三角网查询", abs(z(xyz, *mid) - 0.3048) < 1e-9),
+    ]
+    for label, zone, flat_z, limit, expected_fail in (
+        ("坡面和平面 flush", slope, 0, 10, ""),
+        ("flush 高差超限", slope, 0.03, 10, "flush"),
+        ("坡度超限", slope, 0, 5, "max_ground_slope_pct"),
+        ("真实水低于坡面", {**slope, "water": {"bottom_m": -1, "surface_m": .3}}, 0, 10, "真实水面"),
+    ):
+        failures = []
+
+        def ok(_group, name, passed, _detail=""):
+            if not passed:
+                failures.append(name)
+
+        flat["elev_m"] = flat_z
+        check_slopes(ok, [(item, polygon(item["polys"][0])) for item in (zone, flat)], {"max_ground_slope_pct": limit})
+        tests.append((label, len(failures) == 1 and expected_fail in failures[0] if expected_fail else not failures))
+    for label, passed in tests:
+        print(("OK   " if passed else "FAIL ") + label)
+    return sum(not passed for _, passed in tests)
+
+
 def verify_samples(only=None) -> int:
     """kit verify against the known-bad maps (scripts/kitlib/vsamples.py): each must be reported by the checks it
     names, the good map must pass. Needs the game and its vbsp; skipped (and said so) without them."""
@@ -611,18 +650,26 @@ def verify_samples(only=None) -> int:
         dec_text = dec_p.read_text(encoding="utf-8")
         ld = proj / L
         ld.mkdir(parents=True, exist_ok=True)
-        vsamples.design(ld)
         import time as _t
         for name, what, fn, must in [("good", "好样本", None, [])] + vsamples.SAMPLES:
             if only and name not in only:
                 continue
             _t.sleep(1.1)  # file times: the map must be newer than the design and the generator
+            vsamples.design(ld)
+            edit(proj, f"{L}/spec.json", lambda spec: vsamples.sample_design(name, spec))
             (proj / "generator" / "gen.py").write_text("# sample generator\n", encoding="utf-8")
             dec_p.write_text(dec_text, encoding="utf-8")
             os.utime(ld / "spec.json")
             os.utime(ld / "elements.json")
             _t.sleep(1.1)
             bsp = vsamples.build(proj, name, fn, vbsp, Path(g))
+            if name == "good":
+                import hashlib
+                expected = {"\r\n": "5e1e14c3aca6c3c2dd3acf54509169573cc3948ad6109fb294de4b3b093a7390",
+                            "\n": "53096771059d592248f3afdf91b4c3e318813460a0746ce0fe50547814ae18a4"}
+                ok = hashlib.sha256(bsp.with_suffix(".vmf").read_bytes()).hexdigest() == expected[os.linesep]
+                print(("OK   " if ok else "FAIL ") + "常值 elev_m 样例 VMF 与 v8 基线一致")
+                bad += not ok
             run = vsamples.RUN.get(name, {})
             if name == "prt_bloat":
                 # first run good map on --build quick to establish prt-baseline.json, then recompile bloated map

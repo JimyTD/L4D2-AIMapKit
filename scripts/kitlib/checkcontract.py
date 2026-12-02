@@ -15,7 +15,7 @@ from pathlib import Path
 from project import KIT, level_dir, root
 
 GROUP_FUNCTIONS = {
-    "fresh": ["check_fresh"], "compile": ["check_compile"], "geometry": ["check_geometry"],
+    "fresh": ["check_fresh"], "compile": ["check_compile"], "geometry": ["check_geometry", "check_ground"],
     "walk": ["play", "check_walk", "check_corridors"], "doors": ["play", "check_doors"],
     "logic": ["check_logic"], "interact": ["play", "check_interact"],
     "entities": ["check_entities"], "supply": ["check_supply"], "hazard": ["check_hazard"],
@@ -49,7 +49,7 @@ def rule_version(cid):
         names.add(name)
         todo += [n.id for n in ast.walk(definitions[name]) if isinstance(n, ast.Name) and n.id in definitions]
     code = {n: ast.dump(definitions[n], include_attributes=False) for n in sorted(names)}
-    dependencies = ["project.py", "vdesign.py"]
+    dependencies = ["project.py", "vdesign.py", "groundz.py"]
     if group not in ("fresh",):
         dependencies += ["vmap.py"]
     if group in ("walk", "doors", "logic", "interact", "entities", "level"):

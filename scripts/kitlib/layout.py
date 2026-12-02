@@ -77,13 +77,14 @@ def check(spec, dec, srcs):
         ok("开放区", f"{s['id']} 有搭建数据", bj.exists())
         if bj.exists():
             sites[s["id"]] = json.loads(bj.read_text(encoding="utf-8"))
+    from groundz import z
     ground = []
     for sid, sd in sites.items():
         for g in sd["ground"]:
-            ground.append((sid, g["id"], g["elev_m"], unary_union([gpoly(p) for p in g["polys"]])))
+            ground.append((sid, g, unary_union([gpoly(p) for p in g["polys"]])))
 
     def ground_at(pt):
-        hits = [(e, f"{sid}/{gid}") for sid, gid, e, g in ground if g.buffer(0.05).contains(Point(pt))]
+        hits = [(z(zone, *pt), f"{sid}/{zone['id']}") for sid, zone, g in ground if g.buffer(0.05).contains(Point(pt))]
         if hits:
             return max(hits)
         return (spec["default_ground_m"], "未设计区域（default_ground_m）")
@@ -132,6 +133,15 @@ def check(spec, dec, srcs):
 
 def export(spec, placed, ents):
     ox, oy = spec["origin_m"]
+    from groundz import sloped
+    import project
+
+    def site_has_slopes(site):
+        build = (project.root() / site["file"]).with_suffix(".build.json")
+        return build.is_file() and any(sloped(zone) for zone in project.rd(build).get("ground", []))
+
+    ground_note = ("地面标高按 ground 分区求值。" if any(site_has_slopes(site) for site in spec["areas"])
+                   else "地面标高直接用 elev_m。")
     insts = []
     for b, data in placed:
         fx, fy = data["frame"]["origin"]
@@ -148,7 +158,7 @@ def export(spec, placed, ents):
         "level": spec["level"],
         "convention": "Hammer x = (东 米 - origin_m.x) / 0.0254；Hammer y = (北 米 - origin_m.y) / 0.0254；z = 标高 米 / 0.0254。"
                       "结构体模块（func_instance）的原点放在 origin_hammer，yaw = angles_hammer[1]，模块内 +X 是结构体 u 轴、+Y 是 v 轴、z=0 是 1F 楼面。"
-                      "开放区文件的坐标是世界米，按同一公式换算，地面标高直接用 elev_m。",
+                      "开放区文件的坐标是世界米，按同一公式换算，" + ground_note,
         "origin_m": spec["origin_m"], "origin_why": spec.get("origin_why", ""), "default_ground_m": spec["default_ground_m"],
         "compression": spec["compression"],
         "instances": insts,

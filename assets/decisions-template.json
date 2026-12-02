@@ -215,6 +215,33 @@
    "hint": "kit verify 摆放：模型碰撞体最多插进墙、结构多深"
   },
   {
+   "id": "max_ground_slope_pct",
+   "value": null,
+   "unit": "%",
+   "status": "暂定",
+   "step": "D3",
+   "start": 25,
+   "hint": "坡面分区的最大坡度（100 × 竖向高差 / 水平距离）"
+  },
+  {
+   "id": "max_route_slope_pct",
+   "value": null,
+   "unit": "%",
+   "status": "暂定",
+   "step": "G3",
+   "start": 15,
+   "hint": "kit verify 地面：主路线经过坡面分区时的最大纵坡"
+  },
+  {
+   "id": "ground_slope_tol_m",
+   "value": null,
+   "unit": "m",
+   "status": "暂定",
+   "step": "G3",
+   "start": 0.05,
+   "hint": "kit verify 地面：设计坡面与最终 BSP 采样的最大高度差"
+  },
+  {
    "id": "ground_snap_tol_u",
    "value": null,
    "unit": "u",

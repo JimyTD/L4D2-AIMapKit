@@ -88,6 +88,7 @@ for _cid, _g, _t in [
     ("X2", "compile", "完整 vvis 前 .prt 膨胀预警（portal 数、最大面积、高连接度簇或局部碎 portal 暴涨）"),
     ("B1", "geometry", "设计墙体和门洞轮廓与最终地图一致（没有删墙、挖空洞或撑大门洞）"),
     ("B2", "geometry", "没有用模型缩放（modelscale != 1）绕过碰撞或塞进狭小空间"),
+    ("B3", "geometry", "最终地图的坡面高度和主路线纵坡符合设计"),
     ("W1", "walk", "从起点走到终点（站立或蹲伏碰撞体）"), ("W2", "walk", "设计路线上每个点都走得到"), ("W3", "walk", "必达点都走得到"),
     ("W4", "walk", "过道净宽不小于设计"),
     ("D1", "doors", "开门后门洞和门前 0.9 m 的净宽、净高不小于路线门最小尺寸"),
@@ -862,6 +863,91 @@ def check_geometry(c, md, design):
 
 
 # ---------------------------------------------------------------- resources, text, models
+
+class Terrain:
+    """Height queries against actual BSP solids and displacement triangles in Hammer units."""
+
+    def __init__(self, md, *, displacements_only=False):
+        import vmap
+
+        brushes = [s for s in md.solids() if s.src.get("kind") == "brush" and _is_visible_brush(s)] if not displacements_only else []
+        self.brushes = vmap.Grid(brushes, 256)
+        self.meshes = md.displacements()
+        self.mesh_grid = vmap.Grid([vmap.Solid(vmap.axial(m["lo"], m["hi"]), m["lo"], m["hi"], 0, m["src"])
+                                    for m in self.meshes], 256)
+
+    def heights(self, x, y, low, high):
+        import vmap
+
+        lo, hi = np.array([x, y, low]), np.array([x, y, high])
+        values = [vmap.top_at(s, x, y) for s in self.brushes.query(lo, hi)]
+        for entry in self.mesh_grid.query(lo, hi):
+            mesh = self.meshes[entry.idx]
+            triangles = vmap.near_tris(mesh["verts"], mesh["tris"], lo, hi)
+            values.extend(vmap.axis_hits(mesh["verts"], triangles, lo[None, :], 2)[0])
+        return [z for z in values if z is not None and low <= z <= high]
+
+
+def check_ground(c, md, design):
+    from itertools import pairwise
+    from shapely import union_all
+    from shapely.geometry import LineString
+    import groundz
+    from vdesign import U
+
+    rep = c.rep
+    zones = [(aid, area["data"], zone) for aid, area in design.areas.items()
+             for zone in area["data"].get("ground", []) if groundz.sloped(zone)]
+    if not zones:
+        rep.inapplicable("B3", "设计没有声明坡面分区")
+        return
+    terrain = Terrain(md)
+    tolerance, limit = float(c.dec("ground_slope_tol_m")), float(c.dec("max_route_slope_pct"))
+    for aid, data, zone in zones:
+        key = f"{aid}/ground/-/{zone['id']}"
+        rep.object_checked("B3", key)
+        try:
+            groundz.surface(zone)
+        except ValueError as exc:
+            rep.add("B3", f"{key} 的坡面声明无效", str(exc), "先用 kit detail area 修正设计坡面。", key=key)
+            continue
+        region = union_all([groundz.polygon(part) for part in zone["polys"]])
+
+        def sample(xy):
+            expected = groundz.z(zone, *xy)
+            p = design.area_pt(*xy, z_m=expected)
+            values = terrain.heights(*p[:2], -COORD_MAX_U, COORD_MAX_U)
+            actual = min(values, key=lambda z: abs(z - p[2])) / U if values else None
+            return expected, actual, p
+
+        worst = (0, None, None, None)
+        for xy in groundz.grid(region):
+            expected, actual, p = sample(xy)
+            gap = abs(actual - expected) if actual is not None else math.inf
+            if gap > worst[0]:
+                worst = gap, expected, actual, p
+        gap, expected, actual, p = worst
+        if gap > tolerance:
+            detail = f"高差 {gap:.3f} m，容差 {tolerance} m" if actual is not None else "采样点下无可解析刷面或位移面"
+            rep.add("B3", f"{key} 的最终坡面与设计不符（{detail}）", "地面高度影响落位和走位。",
+                    "让最终地图的承载坡面符合地面标高查询。", key=key, where=p,
+                    extra={"expected_m": expected, "actual_m": actual})
+        points = (data.get("route") or {}).get("main") or []
+        if len(points) < 2:
+            continue
+        peak = (0, None)
+        for line in groundz.lines(region.intersection(LineString(points))):
+            measured = ((xy, sample(xy)) for xy in groundz.line_samples(line))
+            for (xy0, (_, z0, _)), (xy1, (_, z1, p)) in pairwise(measured):
+                distance = math.dist(xy0, xy1)
+                if distance > 1e-8 and z0 is not None and z1 is not None:
+                    slope = 100 * abs(z1 - z0) / distance
+                    if slope > peak[0]:
+                        peak = slope, p
+        if peak[0] > limit:
+            rep.add("B3", f"{key} 的主路线实测纵坡 {peak[0]:.2f}% 超过 {limit}%", "过陡坡面影响通行。",
+                    "检查此段坡面和路线。", key=key, where=peak[1], extra={"route_slope_pct": peak[0]})
+
 
 def check_resources(c, md, design):
     rep, ct = c.rep, md.content
@@ -2724,6 +2810,7 @@ def check_placement(c, md, design, settled=None, vis_attached=None):
         rep.add("P2", f"{s.src.get('model')} 陷进地面或台面 {d:.0f} 单位（容许 {snap:.0f}）", "陷地的东西看起来半截没了。", "把它抬到地面或台面上。",
                 key=design.locate(p) if design else None, where=p, entity=solid_ref(s), extra={"depth": round(d, 1)})
     allg = vmap.Grid(brushes + props, 256)
+    terrain = Terrain(md, displacements_only=True) if hasattr(md, "displacements") else None
     # a model's overall box top counts as a surface too: furniture collision is often hollow (a counter is a front,
     # a back and a lip), while what sits on it rests on what the player sees
     anchored_p3, pending_hang = set(), []
@@ -2756,6 +2843,10 @@ def check_placement(c, md, design, settled=None, vis_attached=None):
                     best = z
                 elif t.lo[2] <= lo[2] + snap < z:
                     inside = True  # its bottom is sunk into something below it: P1 or P2 reports that, not P3
+        if terrain and terrain.meshes:
+            ground = [z for x, y, _ in pts for z in terrain.heights(x, y, lo[2] - 512, lo[2] + snap)]
+            if ground:
+                best = max(ground + ([] if best is None else [best]))
         import capabilities
         stock = capabilities.model_provenance(md.content.source(m) if hasattr(md, "content") else None) == "stock_archive"
         visible = visible_by_group.get(g)
@@ -3413,6 +3504,7 @@ def run(level, a) -> int:
     runs = check_compile(c, md, log_text, design) if "compile" in groups else vmap.last_runs(log_text)
     if "geometry" in groups:
         check_geometry(c, md, design)
+        check_ground(c, md, design)
     graph = vlogic.Graph(md)
     W = reach = sim = start = None
     if {"walk", "doors", "interact"} & set(groups):

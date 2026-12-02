@@ -7,9 +7,7 @@
 | `id`、`level`、`title` | id；关号；标题 |
 | `area` | 可玩范围多边形，顶点顺序就是边界顺序 |
 | `structures` | 范围内和看得到的每个结构体：`{"outline", "name", "grade", "file" 或 "pending", "note", "src"}`；`远景` 级要写 `height_m` 和 `look` |
-| `ground` | 地面分区：`{"id", "surface": 项目 ground_types 里的 id, "polys": [环 或 {"shell", "holes"}], "elev_m", "src"}`，铺满范围内结构体以外的地面 |
-
-真实水可选显式声明 `water: {"bottom_m": <绝对Z米>, "surface_m": <绝对Z米>}`，必须有限且 bottom_m < surface_m。要求该分区 polys 扣洞后的整段高度有真实 WATER contents；与 elev_m 独立，不默认深度，不重解释旧标高。不同河床深度分区声明。只有外观的装饰水面不需要该声明；明确真实水意图而未声明的列缺静态验收输入，不根据分区名字/贴图/move 猜水。
+| `ground` | 地面分区：`{"id", "surface": 项目 ground_types 里的 id, "polys": [环 或 {"shell", "holes"}], "src", ...}`，铺满范围内结构体以外的地面。标高见下文。 |
 | `fixtures` | 同结构体的第 2 档构件，不写 `level`、`in` |
 | `atmosphere` | 同结构体；`scope` 写 `["area"]` 表示整段 |
 | `blockers` | 封路：`{"id", "label", "line", "width_m", "h_m", "five", "cross", "src"}` |
@@ -20,6 +18,19 @@
 | `links` | 和结构体的衔接：`{"id", "at", "file", "door"}`；结构体文件还没做时写 `pending` |
 | `route` | `{"main": 折线, "alts": [{"name", "path"}], "must_reach": {名字: 点}, "must_not_reach": {名字: 点}, "end_link": link id}` |
 | `plan_refs`、`plan_deviations`、`questions`、`src_defs` | 见 [common.md](common.md) |
+
+## 地面标高
+
+每个分区保留 `elev_m`（常值），或用以下一项替代，单位都是项目米。
+
+- `profile: {"line": [[x,y], ...], "z_m": [z0, z1, ...]}`。折线至少两点，坐标与标高有限且一一对应。查询点投影至最近线段，按投影沿段的距离线性插值。线两侧沿横向延用投影点标高。
+- `points: {"at": [[x,y,z], ...]}`。至少三个有限、不共线且 XY 不重复的分区内测点。按分区外环及洞边约束的三角网作线性插值。超出测点凸包的分区边界顶点采用最近凸包边上的插值。
+
+`scripts/kitlib/groundz.py` 的 `z(area_data, x, y)` 接受开放区地面数据或单个地面分区。构件定位和路线吸附以同一地面查询为基准，物件的 `z_m` 从当地地面起算。
+
+接边可写 `edge: curb|ramp|flush`，分别表示路缘、坡道和平接。相邻任一分区标了 `flush` 的共边，标高差不得超过 0.02 m。分区内部坡度上限为 `max_ground_slope_pct`。`src` 仍必填，坡面可另标 `basis: measured|mapped|inferred`。
+
+真实水可选显式声明 `water: {"bottom_m": <绝对Z米>, "surface_m": <绝对Z米>}`，必须有限且 bottom_m < surface_m。要求该分区 polys 扣洞后的整段高度有真实 WATER contents；与 elev_m 独立，不默认深度，不重解释旧标高。坡面采样标高须低于 `surface_m`。不同河床深度分区声明。只有外观的装饰水面不需要该声明；明确真实水意图而未声明的列缺静态验收输入，不根据分区名字/贴图/move 猜水。
 
 ## 载具 `vehicle`
 
