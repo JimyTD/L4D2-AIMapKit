@@ -98,6 +98,10 @@
 
 **`objects`**：`{"id", "level", "in", "at", "yaw_deg", "size_m", "z_m", "kind", "what", "src", "plan", "blocks", "see_through", "vault"}`，再按 `kind` 补字段：
 
+- `yaw_deg` 是模型本地 +X 轴在物件坐标框架中的方向，逆时针为正，0° 指框架 u 轴。
+- `face_deg` 是交互面向外的方向（按钮、柜门、招牌正面），使用相同坐标框架。省略时等于 `yaw_deg`。
+- 结构体角度相对于该物件所用 `frame` 的 u/v 轴，含显式指定的子框架。世界方向 = `u_angle_deg` + 字段角度。开放区角度相对于项目坐标轴，直接是项目方向。
+
 | kind | 补什么 | 对应原版实体 |
 |---|---|---|
 | `item_spawn` | `items: [{"entity", "count", "options"}]`，二选一加 `pick: 1` | `items` 里的类名 |

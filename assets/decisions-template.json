@@ -260,6 +260,15 @@
    "hint": "kit verify 摆放：每条写 model（可通配）及 mount（kind 和 bottom_m 或 bottom_range_m，见 G6）；旧字符串仅提示缺挂高声明。仍须紧贴墙、顶棚或已落位支撑模型。"
   },
   {
+   "id": "placement_yaw_tol_deg",
+   "value": null,
+   "unit": "度",
+   "status": "暂定",
+   "step": "G6",
+   "start": 5,
+   "hint": "kit verify 朝向：成品正面与设计的 face_deg 最多相差多少度"
+  },
+  {
    "id": "hang_min_clear_m",
    "value": null,
    "unit": "m",

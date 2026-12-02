@@ -113,6 +113,7 @@ for _cid, _g, _t in [
     ("P4", "placement", "看得见的模型落在承载面上：不悬空、不陷进地面台面、层板不穿过它（有没有碰撞都查）"),
     ("P5", "placement", "不做碰撞的装饰模型不和别的模型、墙穿插"),
     ("P6", "placement", "挂件的可见底面离地高度和挂架接触符合设计"),
+    ("P7", "placement", "成品交互面的朝向符合设计"),
     ("Q1", "looks", "编译的地图带外观：看得见的面没有白盒材质"),
     ("Q2", "dressing", "编译的地图带摆件：设计里的空间有模型"),
     ("G1", "light", "跑过 vrad，补丁数在上限内"), ("G2", "light", "路线上光源间距不超标，事件触发物附近有光"),
@@ -3360,6 +3361,61 @@ def check_mount_heights(c, md, design, anchored):
         rep.inapplicable("P6", "最终 BSP 没有匹配挂高声明的模型")
 
 
+def check_orientation(c, md, design):
+    import vmap
+    from groundz import finite
+    from vdesign import U
+
+    rep = c.rep
+    targets = [row for row in design.objects() if "face_deg" in row[2]]
+    if not targets:
+        rep.inapplicable("P7", "设计没有显式声明 face_deg 的物件")
+        return
+    manifest = root() / "work" / "models.json"
+    c.rule_input_paths = getattr(c, "rule_input_paths", set()) | {manifest}
+    try:
+        rows = rd(manifest) if manifest.is_file() else []
+    except (OSError, ValueError):
+        rows = []
+    axes = {row["path"].lower(): row.get("front_axis") for row in rows if isinstance(row, dict)
+            and isinstance(row.get("path"), str)} if isinstance(rows, list) else {}
+    axis_vectors = {"+x": (1, 0, 0), "+y": (0, 1, 0), "-x": (-1, 0, 0), "-y": (0, -1, 0)}
+    tol = float(c.dec("placement_yaw_tol_deg"))
+    props = [(p.model.lower(), np.array([p.origin.x, p.origin.y, p.origin.z]),
+              vmap.rot((p.angles.pitch, p.angles.yaw, p.angles.roll)), {"model": p.model, "index": i})
+             for i, p in enumerate(md.bsp.props)]
+    for key, owner, obj, point, _ in targets:
+        if not finite(obj["face_deg"]) or ("yaw_deg" in obj and not finite(obj["yaw_deg"])):
+            rep.add("P7", f"{key} 朝向声明无效", "角度必须是有限数值。", "修正物件的 yaw_deg / face_deg。", key=key)
+            continue
+        ents = element_ents(md, owner, obj["id"])
+        models = [(e["model"].lower(), vmap.vec(e["origin"]), vmap.rot(e["angles"] or "0 0 0"), ent_ref(e))
+                  for e in ents if e["model"].lower().endswith(".mdl") and e["classname"].startswith("prop_")]
+        if not models and point is not None:
+            # BSP static props have no targetname. Only a unique prop near the design or named interaction anchor is attributable.
+            anchors = [vmap.vec(e["origin"]) for e in ents if e["classname"] in USABLE] or [point]
+            radius = 0.9 * U
+            models = [item for item in props if any(np.linalg.norm(item[1] - anchor) <= radius for anchor in anchors)]
+        if len(models) != 1:
+            rep.uncovered("P7", key, "最终地图未找到能唯一对应设计物件的模型")
+            continue
+        model, origin, rotation, ref = models[0]
+        name = axes.get(model)
+        axis = axis_vectors.get(name.lower()) if isinstance(name, str) else None
+        if axis is None:
+            rep.uncovered("P7", key, f"{model} 的模型正面轴缺声明，无法从 BSP 位姿推出正面")
+            continue
+        front = np.asarray(axis) @ rotation
+        expected = design.object_world_yaw(owner, obj, obj["face_deg"])
+        actual = math.degrees(math.atan2(front[1], front[0])) % 360
+        gap = abs((actual - expected + 180) % 360 - 180)
+        rep.object_checked("P7", key)
+        if np.linalg.norm(front[:2]) < 1e-6 or gap > tol:
+            rep.add("P7", f"{key} 成品正面 {actual:.2f}°，设计要求 {expected:.2f}°（容差 {tol}°）",
+                    "最终交互面的朝向须与 face_deg 一致。", "按物件坐标框架换算设计角，再按模型正面轴摆放。",
+                    key=key, where=origin, entity=ref, extra={"design_face_deg": expected, "map_face_deg": actual})
+
+
 def mounted(m, g_brush, tol=2.0):
     """Hung on a wall or a ceiling, by the visible mesh's box: a brush beside it (not under it) or right above its top."""
     import vmap
@@ -3629,6 +3685,7 @@ def run(level, a) -> int:
         settled = check_visible(c, md, design, vis_attached)
         check_placement(c, md, design, settled, vis_attached)
         check_mount_heights(c, md, design, set(settled) | vis_attached)
+        check_orientation(c, md, design)
     if "looks" in groups:
         check_looks(c, md, design)
     if "dressing" in groups:

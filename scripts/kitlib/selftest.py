@@ -657,6 +657,7 @@ def verify_samples(only=None) -> int:
             _t.sleep(1.1)  # file times: the map must be newer than the design and the generator
             vsamples.design(ld)
             edit(proj, f"{L}/spec.json", lambda spec: vsamples.sample_design(name, spec))
+            vsamples.sample_work(name, proj)
             (proj / "generator" / "gen.py").write_text("# sample generator\n", encoding="utf-8")
             dec_p.write_text(dec_text, encoding="utf-8")
             os.utime(ld / "spec.json")

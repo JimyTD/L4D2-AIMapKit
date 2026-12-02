@@ -226,6 +226,16 @@ class Design:
         return out
 
     # ---- objects in world
+    def object_world_yaw(self, owner, obj, angle):
+        st = self.structs.get(owner)
+        if st is None:
+            return float(angle) % 360
+        data = st["data"]
+        main_yaw = data["frame"]["u_angle_deg"]
+        frame = data.get("frames", {}).get(obj.get("frame"))
+        offset = frame["u_angle_deg"] - main_yaw if frame else 0
+        return (st["angles_hammer"][1] + offset + float(angle)) % 360
+
     def objects(self):
         """[(key, owner, object dict, Hammer point or None, level)]"""
         out = []

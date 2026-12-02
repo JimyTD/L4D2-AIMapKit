@@ -536,6 +536,13 @@ def mount_args(height):
     return ["--step", "G6", "--only", "placement", "--set", f"hanging_models={json.dumps(value)}"]
 
 
+def facing_map(yaw):
+    def mutate(m):
+        m.ent("prop_dynamic", targetname="A-o_face", model=CRATE, origin="460 500 0", angles=f"0 {yaw} 0", solid="6")
+
+    return mutate
+
+
 _HAZARD_GROUND_TYPES = json.dumps([
     {"id": "road", "walkable": True, "elev_m": 0},
     {"id": "grass", "walkable": True, "elev_m": 0},
@@ -604,11 +611,14 @@ SAMPLES = [
     ("mount_height_wrong", "贴墙但挂高不符", mount_height_ok, ["P6"]),
     ("wall_on_floor", "背靠墙放在地上", wall_on_floor, ["P6"]),
     ("mount_height_legacy", "旧条目缺挂高声明，只提醒", mount_height_ok, []),
+    ("facing_ok", "模块 yaw 30° 加局部 face_deg 60°，最终正面为 90°", facing_map(90), []),
+    ("facing_yaw_wrong", "最终正面朝 yaw_deg 而非不同角的 face_deg", facing_map(30), ["P7"]),
+    ("facing_only_wrong", "只写 face_deg，最终仍朝默认方向", facing_map(0), ["P7"]),
 ]
 
 # samples that must pass every check (a change that must not be reported)
 MUST_PASS = {"other_level_generator", "unused_decision", "full_after_quick", "desk_on_floor", "hazard_covered", "supply_on_floor_and_table", "hanging_attached_ok"}
-MUST_PASS.update({"ground_profile_ok", "mount_height_ok", "mount_height_legacy"})
+MUST_PASS.update({"ground_profile_ok", "mount_height_ok", "mount_height_legacy", "facing_ok"})
 
 # samples run with their own kit verify arguments instead of --step G6; "warn": the named checks count as found
 # when they warn; "absent": checks that must not report anything; "compile": run vvis and vrad after vbsp
@@ -623,6 +633,9 @@ RUN = {
     "wall_on_floor": {"args": mount_args(0), "finding": ("P6", "按落地摆放，与挂墙声明不符", "FAIL")},
     "mount_height_legacy": {"args": ["--step", "G6", "--only", "placement", "--set", f"hanging_models={json.dumps([WALL_LIGHT])}"],
                             "finding": ("P6", "缺挂高声明", "WARN")},
+    "facing_ok": {"args": ["--step", "G6", "--only", "placement"]},
+    "facing_yaw_wrong": {"args": ["--step", "G6", "--only", "placement"], "finding": ("P7", "成品正面", "FAIL")},
+    "facing_only_wrong": {"args": ["--step", "G6", "--only", "placement"], "finding": ("P7", "成品正面", "FAIL")},
     "lights_at_waypoints": {"args": ["--step", "G7", "--only", "light", "--set", "light_gap_max_u=600"], "warn": True},
     "lights_evenly": {"args": ["--step", "G7", "--only", "light", "--set", "light_gap_max_u=600"], "absent": ["G2"]},
     "whitebox_floor": {"args": ["--step", "G6", "--build", "quick"], "compile": "quick"},
@@ -656,6 +669,21 @@ def sample_design(name, spec):
         zone = slope_zone()
         data["ground"][0]["polys"][0]["holes"].append(zone["polys"][0])
         data["ground"].append(zone)
+    if name in ("facing_ok", "facing_yaw_wrong", "facing_only_wrong"):
+        st = spec["structures"][0]
+        st["angles_hammer"][1] = st["data"]["frame"]["u_angle_deg"] = 30
+        obj = {"id": "o_face", "level": 1, "kind": "prop", "at": [16.47, 5.16], "face_deg": 60}
+        if name != "facing_only_wrong":
+            obj["yaw_deg"] = 0
+        st["data"]["objects"].append(obj)
+
+
+def sample_work(name, proj):
+    models = proj / "work" / "models.json"
+    models.unlink(missing_ok=True)
+    if name in ("facing_ok", "facing_yaw_wrong", "facing_only_wrong"):
+        models.parent.mkdir(exist_ok=True)
+        models.write_text(json.dumps([{"path": CRATE, "front_axis": "+x"}]), encoding="utf-8")
 
 
 def compile_rest(bsp: Path, game: Path, fast: bool):

@@ -20,7 +20,7 @@ GROUP_FUNCTIONS = {
     "logic": ["check_logic"], "interact": ["play", "check_interact"],
     "entities": ["check_entities"], "supply": ["check_supply"], "hazard": ["check_hazard"],
     "level": ["check_level"], "resources": ["check_resources"], "text": ["check_text"],
-    "models": ["check_models"], "placement": ["check_visible", "check_placement", "check_mount_heights"],
+    "models": ["check_models"], "placement": ["check_visible", "check_placement", "check_mount_heights", "check_orientation"],
     "looks": ["check_looks"], "dressing": ["check_dressing"], "light": ["check_light"], "vis": ["check_vis"],
 }
 RUNTIME_IDS = {"A7", "H3"}
