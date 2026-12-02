@@ -107,6 +107,7 @@ for _cid, _g, _t in [
     ("A7", "entities", "物理、破坏、拾取与 AI 使用的运行验证"),
     ("V1", "level", "换关不指回本图，两边 landmark 同名都在"), ("V2", "level", "已做出的最后一关是临时终局"),
     ("R1", "resources", "没有缺失或 0 字节的资源"), ("R2", "resources", "自制贴图是 VTF 7.4、尺寸是 2 的幂"),
+    ("R3", "resources", "必须可辨认的要素有当前地图证据"),
     ("T1", "text", "文字不镜像"), ("T2", "text", "文字不超出承载面、不重复、不被截断"),
     ("M1", "models", "模型三角面数在档位内"), ("M2", "models", "贴图不拉伸"),
     ("P1", "placement", "模型和模型不相交"), ("P2", "placement", "模型不穿进墙和地面"), ("P3", "placement", "模型不悬空"),
@@ -1014,6 +1015,90 @@ def check_resources(c, md, design):
         if (v1, v2) != (7, 4) or w & (w - 1) or h & (h - 1):
             rep.add("R2", f"{n} 是 VTF {v1}.{v2}、{w}×{h}", "L4D2 用 7.4；不是 2 的幂的贴图在一些显卡和画质设置下显示错。",
                     "用 VTF 7.4 重新转换，尺寸调到 2 的幂。", entity={"file": n})
+
+
+def check_ident(c):
+    from checkcontract import file_hash
+
+    rep = c.rep
+    work = root() / "work" / f"L{c.level:02d}"
+    design_path, done_path = (work / name for name in ("ident.json", "ident.done.json"))
+    c.rule_input_paths = getattr(c, "rule_input_paths", set()) | {design_path, done_path}
+    if not (design_path.exists() or done_path.exists()):
+        rep.inapplicable("R3", "本关未建立识别要素台账")
+        return
+
+    def report(key, message):
+        rep.add("R3", message, "必须的识别要素需逐条对应当前交付地图证据。",
+                "按 G2、G5 的识别要素台账口径补齐。", key=key)
+
+    def read_rows(path):
+        try:
+            rows = rd(path)
+        except FileNotFoundError:
+            if path == design_path:
+                report(None, "缺 ident.json")
+            return {}
+        except (OSError, ValueError):
+            rows = None
+        if not isinstance(rows, list):
+            report(None, f"{path.name} 须为 JSON 数组")
+            return {}
+        entries = {}
+        for row in rows:
+            key = row.get("id") if isinstance(row, dict) else None
+            if not text(key) or key in entries:
+                report(key if isinstance(key, str) else None, f"{path.name} 存在缺失或重复的 id")
+                continue
+            entries[key] = row
+        return entries
+
+    def text(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    expected, delivered = read_rows(design_path), read_rows(done_path)
+    must, complete, dropped = 0, 0, []
+    map_hash = file_hash(c.bsp_path)
+    for key, row in expected.items():
+        if type(row.get("must")) is not bool or not all(text(row.get(k)) for k in ("what", "where", "src")):
+            report(key, f"{key} 的 what、where、src 或 must 无效")
+            continue
+        required = row["must"]
+        must += required
+        item = delivered.get(key)
+        done = item.get("done") if item else None
+        if item is None:
+            report(key, f"{key} 缺识别要素完成条目")
+            continue
+        rep.object_checked("R3", key)
+        if done == "dropped":
+            reason, approval = item.get("reason"), item.get("approval")
+            dropped.append({"id": key, "reason": reason, "approval": approval})
+            if not (text(reason) and text(approval)):
+                report(key, f"{key} dropped 缺理由或用户同意记录")
+        elif type(done) is not bool:
+            report(key, f"{key} 的 done 必须为 true、false 或 dropped")
+        if not required:
+            continue
+        if done is not True:
+            report(key, f"{key} 为必做识别要素，done 必须为 true")
+            continue
+        evidence = item.get("evidence")
+        if not (isinstance(evidence, dict) and evidence.get("kind") in ("closeup", "measurement")
+                and text(evidence.get("path")) and evidence.get("bsp_sha256") == map_hash):
+            report(key, f"{key} 缺当前 BSP 的近景或几何复算证据")
+            continue
+        path = (root() / evidence["path"]).resolve()
+        if not path.is_relative_to(root()) or not path.is_file() or not path.stat().st_size:
+            report(key, f"{key} 的证据文件不存在、为空或不在项目内")
+            continue
+        c.rule_input_paths.add(path)
+        complete += 1
+    for key in delivered.keys() - expected.keys():
+        report(key, f"{key} 在 ident.json 中没有对应条目")
+    if not expected and not delivered and not any(f["check"] == "R3" for f in rep.findings):
+        rep.inapplicable("R3", "识别要素台账为空")
+    c.ident = {"must": must, "complete": complete, "dropped": dropped}
 
 
 def check_text(c, md, design):
@@ -3676,6 +3761,7 @@ def run(level, a) -> int:
         check_level(c, md, design)
     if "resources" in groups:
         check_resources(c, md, design)
+        check_ident(c)
     if "text" in groups:
         check_text(c, md, design)
     if "models" in groups:
@@ -3759,6 +3845,7 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
         "pending_full": sorted(pending),
         "provisional": rep.provisional, "decisions_used": sorted(c.used), "notes": rep.notes,
         "checks": checks, "findings": fails + warns,
+        **({"ident": c.ident} if hasattr(c, "ident") else {}),
         "entity_encoding": encoding,
     })
     od = c.out_dir
@@ -3808,6 +3895,14 @@ def markdown(o):
     L.append("")
     if o["notes"]:
         L += ["说明：" + "；".join(o["notes"]), ""]
+    if "ident" in o:
+        ident = o["ident"]
+        L += ["## 外观识别要素", "", f"必做 {ident['must']} 项，完成 {ident['complete']} 项。", ""]
+        if ident["dropped"]:
+            L += ["已放弃的条目", ""]
+            L += [f"- {row['id']}（{row['reason'] or '缺理由'}，{row['approval'] or '缺用户同意记录'}）"
+                  for row in ident["dropped"]]
+            L.append("")
     if o["findings"]:
         L += ["## 问题", ""]
         for i, f in enumerate(o["findings"], 1):

@@ -31,6 +31,7 @@ G2 的参照板 `work/refs/refs.json`（外观类型、自制清单）；G3 的�
 
 ## 产物
 
+- `work/L<nn>/ident.done.json`：按 G2 的每个 id 写一条 `{"id", "done", "evidence"}`。`done` 取 `true`、`false` 或 `"dropped"`。`dropped` 加 `reason` 和 `approval`，分别写理由和用户同意记录。必做项需要 `done: true` 和 `evidence: {"kind": "closeup" 或 "measurement", "path": 项目内证据路径, "bsp_sha256": 本次 BSP 的 SHA256}`。近景须看清对应要素，几何证据写从最终地图复算的数值，采用 [G9 的视觉证据口径](G9-delivery.md)。
 - `work/style.json`：外观规则，项目共用。结构由项目定，每条规则有唯一 id 和参照编号（或“推断”加规范节号）。
 - `work/models.json`：模型清单，`[{"path", "size_u", "tier", "axis_ok", "refs"}]`。供显式 `face_deg` 物件使用的模型附已核对的本地 `front_axis`。
 - `work/licenses.json`：素材来源和许可记录。

@@ -614,11 +614,15 @@ SAMPLES = [
     ("facing_ok", "模块 yaw 30° 加局部 face_deg 60°，最终正面为 90°", facing_map(90), []),
     ("facing_yaw_wrong", "最终正面朝 yaw_deg 而非不同角的 face_deg", facing_map(30), ["P7"]),
     ("facing_only_wrong", "只写 face_deg，最终仍朝默认方向", facing_map(0), ["P7"]),
+    ("ident_ok", "必做识别要素有当前 BSP 复算，选做项有同意后放弃记录", None, []),
+    ("ident_no_evidence", "必做条目标完成但缺证据", None, ["R3"]),
+    ("ident_drop_no_reason", "选做条目标放弃但缺理由", None, ["R3"]),
+    ("ident_stale_evidence", "必做条目引用旧 BSP 证据", None, ["R3"]),
 ]
 
 # samples that must pass every check (a change that must not be reported)
 MUST_PASS = {"other_level_generator", "unused_decision", "full_after_quick", "desk_on_floor", "hazard_covered", "supply_on_floor_and_table", "hanging_attached_ok"}
-MUST_PASS.update({"ground_profile_ok", "mount_height_ok", "mount_height_legacy", "facing_ok"})
+MUST_PASS.update({"ground_profile_ok", "mount_height_ok", "mount_height_legacy", "facing_ok", "ident_ok"})
 
 # samples run with their own kit verify arguments instead of --step G6; "warn": the named checks count as found
 # when they warn; "absent": checks that must not report anything; "compile": run vvis and vrad after vbsp
@@ -636,6 +640,10 @@ RUN = {
     "facing_ok": {"args": ["--step", "G6", "--only", "placement"]},
     "facing_yaw_wrong": {"args": ["--step", "G6", "--only", "placement"], "finding": ("P7", "成品正面", "FAIL")},
     "facing_only_wrong": {"args": ["--step", "G6", "--only", "placement"], "finding": ("P7", "成品正面", "FAIL")},
+    "ident_ok": {"args": ["--step", "G5", "--only", "resources"]},
+    "ident_no_evidence": {"args": ["--step", "G5", "--only", "resources"], "finding": ("R3", "缺当前 BSP", "FAIL")},
+    "ident_drop_no_reason": {"args": ["--step", "G5", "--only", "resources"], "finding": ("R3", "dropped 缺理由", "FAIL")},
+    "ident_stale_evidence": {"args": ["--step", "G5", "--only", "resources"], "finding": ("R3", "缺当前 BSP", "FAIL")},
     "lights_at_waypoints": {"args": ["--step", "G7", "--only", "light", "--set", "light_gap_max_u=600"], "warn": True},
     "lights_evenly": {"args": ["--step", "G7", "--only", "light", "--set", "light_gap_max_u=600"], "absent": ["G2"]},
     "whitebox_floor": {"args": ["--step", "G6", "--build", "quick"], "compile": "quick"},
@@ -684,6 +692,32 @@ def sample_work(name, proj):
     if name in ("facing_ok", "facing_yaw_wrong", "facing_only_wrong"):
         models.parent.mkdir(exist_ok=True)
         models.write_text(json.dumps([{"path": CRATE, "front_axis": "+x"}]), encoding="utf-8")
+
+
+def sample_ident(name, proj, bsp):
+    from hashlib import sha256
+    from srctools.bsp import BSP
+
+    work = proj / "work" / "L01"
+    design, done = work / "ident.json", work / "ident.done.json"
+    if not name.startswith("ident_"):
+        design.unlink(missing_ok=True)
+        done.unlink(missing_ok=True)
+        return
+    work.mkdir(parents=True, exist_ok=True)
+    first = {"id": "crate", "what": "角落里的箱子", "where": "院子西南角", "src": "S0001", "must": True}
+    second = {"id": "optional", "what": "箱旁地标", "where": "箱子旁", "src": "S0001", "must": False}
+    design.write_text(json.dumps([first, second], ensure_ascii=False), encoding="utf-8")
+    pos = next(prop.origin for prop in BSP(bsp).props if prop.model.lower() == CRATE)
+    measure = work / "crate-position.json"
+    measure.write_text(json.dumps({"origin_u": list(pos)}), encoding="utf-8")
+    evidence = {"kind": "measurement", "path": measure.relative_to(proj).as_posix(),
+                "bsp_sha256": sha256(bsp.read_bytes()).hexdigest() if name != "ident_stale_evidence" else "0" * 64}
+    discard = {"id": "optional", "done": "dropped", "reason": "样例选择", "approval": "样例同意记录"}
+    if name == "ident_drop_no_reason":
+        del discard["reason"]
+    done.write_text(json.dumps([{"id": "crate", "done": True, "evidence": None if name == "ident_no_evidence" else evidence},
+                                discard], ensure_ascii=False), encoding="utf-8")
 
 
 def compile_rest(bsp: Path, game: Path, fast: bool):

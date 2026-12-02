@@ -23,6 +23,7 @@ spec 和 `grades.json`（分级、地标）；G1 的种类清单 `build/L<nn>/ki
 
 ## 交给下一步
 
+- `work/L<nn>/ident.json`：识别要素数组，每条写 `{"id", "what", "where", "src", "must"}`。`what` 写要辨认的颜色、构件、形状或相对位置，`where` 写段落、墙面或构件，`src` 写照片或资料编号，`must: true` 表示缺了或做错就认不出，`false` 表示可选。
 - refs.json：key 和部位槽、kind 用同一套名字，G5、G6 直接按 key 取参照；types 给 G5 定风格、G9 筛视点。
 - 自制清单，每项带搜索词。
 - 缺口提问：G4 之后的停顿一起交。

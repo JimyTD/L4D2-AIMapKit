@@ -709,6 +709,7 @@ def verify_samples(only=None) -> int:
                 _t.sleep(1.1)
                 vm = next((proj / "build" / "L01").glob("*.vmf"))
                 vm.write_text(vm.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            vsamples.sample_ident(name, proj, bsp)
             code, out = kit(proj, "verify", "1", *(run.get("args") or ["--step", "G6"]))
             try:
                 res = json.loads((proj / "work" / "L01" / "verify.json").read_text(encoding="utf-8"))

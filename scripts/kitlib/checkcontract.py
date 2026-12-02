@@ -19,7 +19,7 @@ GROUP_FUNCTIONS = {
     "walk": ["play", "check_walk", "check_corridors"], "doors": ["play", "check_doors"],
     "logic": ["check_logic"], "interact": ["play", "check_interact"],
     "entities": ["check_entities"], "supply": ["check_supply"], "hazard": ["check_hazard"],
-    "level": ["check_level"], "resources": ["check_resources"], "text": ["check_text"],
+    "level": ["check_level"], "resources": ["check_resources", "check_ident"], "text": ["check_text"],
     "models": ["check_models"], "placement": ["check_visible", "check_placement", "check_mount_heights", "check_orientation"],
     "looks": ["check_looks"], "dressing": ["check_dressing"], "light": ["check_light"], "vis": ["check_vis"],
 }

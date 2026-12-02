@@ -25,6 +25,8 @@ G3–G7 的产物；美术规范、G5 的外观规则 `work/style.json`；gaps.j
 
 ## 产物
 
+交付消息的「外观」项附 `ident.json` 必做项数与完成数，逐条列出 `dropped` 的条目及理由和用户同意记录。数量可从 `VERIFY.md` 的「外观识别要素」抄录。
+
 `build/L<nn>/<地图>.bsp`、`build/L<nn>/REPORT.md`、`work/L<nn>/invalidated.json`、`work/L<nn>/delivered/parts.json`、测试视点清单、拍板消息里的视点清单。
 
 ## 交给下一步
