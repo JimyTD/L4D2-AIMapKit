@@ -30,7 +30,19 @@ import groundz
 import imagery
 from geo import load
 from project import KIT, decisions, decisions_stamp, level_dir, need, plan_level, root, sources
-from structure import FIVE, GRADES, load_spec, m2u, page_sources, plan_refs_valid, root_rel
+from structure import FIVE, GRADES, layout_shift, level_frame, load_spec, m2u, page_sources, plan_refs_valid, root_rel
+
+
+def structure_shift(level, file):
+    """shift_m of a structure in this level's layout.json; [0, 0] without a layout or an entry for it."""
+    lay = level_dir(level) / "layout.json"
+    if not lay.exists():
+        return (0, 0)
+    want = Path(file).as_posix()
+    for b in json.loads(lay.read_text(encoding="utf-8")).get("structures", []):
+        if Path(b.get("file", "")).as_posix() == want:
+            return layout_shift(b)
+    return (0, 0)
 
 BUILDING_GRADES = {"可进入", "外立面", "远景", "省略"}
 SEG_KINDS = {"building", "blocker", "barrier", "exit"}
@@ -459,12 +471,8 @@ def check(spec, world, dec, srcs, plan_level):
             if exists:
                 bsrc = load_spec(p)  # a structure another level wrote and this level extends: frame and doors come merged
                 door = next((d for fl in bsrc.get("floors", []) for d in fl.get("doors", []) if d["id"] == lk["door"]), None)
-                fr = bsrc["frames"][door["frame"]] if door and door.get("frame") else bsrc["frame"]
-                a = math.radians(fr["u_angle_deg"])
                 if door:
-                    u, v = door["at"]
-                    wx = fr["origin"][0] + math.cos(a) * u - math.sin(a) * v
-                    wy = fr["origin"][1] + math.sin(a) * u + math.cos(a) * v
+                    wx, wy = level_frame(bsrc, door.get("frame"), structure_shift(spec["level"], f)).xy(*door["at"])
                     dd = math.dist((wx, wy), lk["at"])
                     ok("衔接", f"{lk['id']} 门点和结构体文件的门 {lk['door']} 一致", dd <= 0.5, f"{dd:.2f} m")
                 else:

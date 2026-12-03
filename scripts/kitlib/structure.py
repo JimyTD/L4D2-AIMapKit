@@ -150,6 +150,18 @@ class Frame:
         return (dx * self.u[0] + dy * self.u[1], dx * self.v[0] + dy * self.v[1])
 
 
+def layout_shift(entry):
+    """Compression shift of a structure entry in layout.json (format/level.md); [0, 0] when absent."""
+    sx, sy = entry.get("shift_m") or (0, 0)
+    return (sx, sy)
+
+
+def level_frame(spec, name=None, shift=(0, 0)):
+    """Frame in level-world metres: the structure's main frame (or sub-frame `name`) moved by its layout shift."""
+    fr = spec["frames"][name] if name else spec["frame"]
+    return Frame((fr["origin"][0] + shift[0], fr["origin"][1] + shift[1]), fr["u_angle_deg"])
+
+
 def rbox(r):
     u0, v0, u1, v1 = r
     return box(min(u0, u1), min(v0, v1), max(u0, u1), max(v0, v1))
