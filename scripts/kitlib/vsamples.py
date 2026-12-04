@@ -62,6 +62,55 @@ def slope_brush(m):
                 p.z = z(zone, p.x * METRES_PER_U, p.y * METRES_PER_U) / METRES_PER_U
 
 
+def _disp_map(mode):
+    """Build a test map whose eastern half (x 752..1536) has only a world displacement ramp (z 0 -> 48)
+    and no flat brush under it (sealed far below at z -256)."""
+    from srctools import Vec
+    m = good()
+    L, W, H = 1536, 768, LEVEL_H
+    sky = "tools/toolsskybox"
+    m.v.brushes[:] = m.v.brushes[6:]
+    m.box((-16, -16, -256), (768, W + 16, 0))
+    m.box((752, -16, -272), (L + 16, W + 16, -256))
+    m.box((-16, -16, H), (L + 16, W + 16, H + 16), mat=sky)
+    m.box((-16, -16, -272), (0, W + 16, H), mat=sky)
+    m.box((L, -16, -272), (L + 16, W + 16, H), mat=sky)
+    m.box((0, -16, -272), (L, 0, H), mat=sky)
+    m.box((0, W, -272), (L, W + 16, H), mat=sky)
+    for e in list(m.v.entities):
+        if e["targetname"] == "yard-o_btn":
+            m.v.remove_ent(e)
+        elif e["targetname"] == "end_finale":
+            e["origin"] = f"{L - 96} 384 64"
+        elif e["targetname"] == "end_room":
+            e["origin"] = f"{L - 96} 384 88"
+            e.solids.clear()
+            m.box((L - 192, 256, 32), (L - 16, 512, 144), mat="tools/toolstrigger", ent=e)
+    b = m.ent("func_button", targetname="yard-o_btn", spawnflags="1025", wait="-1", origin="1152 624 80")
+    m.box((1144, 616, 72), (1160, 632, 88), mat="tools/toolsnodraw", ent=b)
+    m.out(b, "OnPressed", "@ev_ev_btn", "Trigger")
+    db = m.box((752, 0, -16), (1536, 768, 0), mat="concrete/blacktop_ext_01")
+    top = next(sd for sd in db.sides if round(sd.normal().z) == -1)
+    from srctools.vmf import DispVertex
+    top.disp_power = 3
+    top.disp_pos = Vec(752, 0, 0)
+    top.disp_allowed_vert = [-1] * 10
+    top._disp_verts = [DispVertex(ix, iy) for iy in range(9) for ix in range(9)]
+    for iy in range(9):
+        for ix in range(9):
+            dv = top[ix, iy]
+            px = 752 + (1536 - 752) * (ix / 8.0)
+            py = 0 + 768 * (iy / 8.0)
+            z_ramp = 48.0 * max(0.0, (px - 752.0) / (1536.0 - 752.0))
+            if mode == "wall" and ix in (2, 3):
+                z_ramp = 160.0
+            if mode == "sight" and ix in (3, 4, 5) and iy in (5, 6, 7):
+                z_ramp = 160.0
+            dv.normal = Vec(0, 0, 1)
+            dv.distance = z_ramp
+    return m
+
+
 class Map:
     def __init__(self):
         from srctools.vmf import VMF
@@ -626,11 +675,14 @@ SAMPLES = [
     ("ident_no_evidence", "必做条目标完成但缺证据", None, ["R3"]),
     ("ident_drop_no_reason", "选做条目标放弃但缺理由", None, ["R3"]),
     ("ident_stale_evidence", "必做条目引用旧 BSP 证据", None, ["R3"]),
+    ("disp_walk_ok", "应该通过：主路线、must_reach 和可交互按钮架设在可走置换斜坡上", lambda m: None, []),
+    ("disp_blocked_wall", "陡峭置换土墙阻断主路线", lambda m: None, ["W1", "W2"]),
+    ("disp_sight_blocked", "凸起置换土脊遮挡按钮视线", lambda m: None, ["I1"]),
 ]
 
 # samples that must pass every check (a change that must not be reported)
 MUST_PASS = {"other_level_generator", "unused_decision", "full_after_quick", "desk_on_floor", "hazard_covered", "supply_on_floor_and_table", "hanging_attached_ok"}
-MUST_PASS.update({"ground_profile_ok", "mount_height_ok", "mount_height_legacy", "facing_ok", "ident_ok"})
+MUST_PASS.update({"ground_profile_ok", "mount_height_ok", "mount_height_legacy", "facing_ok", "ident_ok", "disp_walk_ok"})
 
 # samples run with their own kit verify arguments instead of --step G6; "warn": the named checks count as found
 # when they warn; "absent": checks that must not report anything; "compile": run vvis and vrad after vbsp
@@ -682,6 +734,12 @@ RUN = {
 
 
 def sample_design(name, spec):
+    if name in ("disp_walk_ok", "disp_blocked_wall", "disp_sight_blocked"):
+        U = 0.0254
+        for o in spec["areas"][0]["data"]["objects"]:
+            if o["id"] == "o_btn":
+                o["at"] = [round(1152 * U, 3), round(624 * U, 3)]
+                o["z_m"] = round(80 * U, 3)
     if name in ("ground_profile_ok", "ground_profile_flat", "ground_route_steep"):
         data = spec["areas"][0]["data"]
         zone = slope_zone()
@@ -781,7 +839,14 @@ def build(proj: Path, name: str, mutate, vbsp: Path, game: Path, level: int = 1)
         shutil.rmtree(bd)
     bd.mkdir(parents=True)
     mp = f"kitsample_c1m{level}"
-    m = good()
+    if name == "disp_walk_ok":
+        m = _disp_map("ok")
+    elif name == "disp_blocked_wall":
+        m = _disp_map("wall")
+    elif name == "disp_sight_blocked":
+        m = _disp_map("sight")
+    else:
+        m = good()
     m.instance = None
     if mutate:
         mutate(m)

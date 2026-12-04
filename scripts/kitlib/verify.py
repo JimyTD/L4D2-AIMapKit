@@ -1283,7 +1283,7 @@ class Columns:
     are active this round. Solids are bucketed by their plan box grown by the hull, so a column needs one bucket."""
     B = 64.0
 
-    def __init__(self, solids, hw):
+    def __init__(self, solids, hw, disps=()):
         self.solids, self.hw = solids, hw
         bk = {}
         for i, s in enumerate(solids):
@@ -1291,6 +1291,109 @@ class Columns:
                 for by in range(int(math.floor((s.lo[1] - hw) / self.B)), int(math.floor((s.hi[1] + hw) / self.B)) + 1):
                     bk.setdefault((bx, by), []).append(i)
         self.raw, self.pack = bk, {}
+        self._init_disps(disps, hw)
+
+    def _init_disps(self, disps, hw):
+        self.disps = list(disps)
+        self.disp_raw = {}
+        self.disp_pack = {}
+        if not self.disps:
+            self.disp_tv = None
+            return
+        tvs, nms, dis = [], [], []
+        for di, d in enumerate(self.disps):
+            tv = d.verts[d.tris]
+            if not len(tv):
+                continue
+            nrm = -np.cross(tv[:, 1] - tv[:, 0], tv[:, 2] - tv[:, 0])
+            ln = np.linalg.norm(nrm, axis=1, keepdims=True)
+            ok = ln[:, 0] > 1e-6
+            if not ok.any():
+                continue
+            tv = tv[ok]
+            nrm = nrm[ok] / ln[ok]
+            tvs.append(tv)
+            nms.append(nrm)
+            dis.append(np.full(len(tv), di, dtype=np.int32))
+        if not tvs:
+            self.disp_tv = None
+            return
+        tv = np.vstack(tvs)
+        nm = np.vstack(nms)
+        di_arr = np.concatenate(dis)
+        self.disp_tv = tv
+        self.disp_nm = nm
+        self.disp_di = di_arr
+        self.disp_d = np.einsum("ij,ij->i", nm, tv[:, 0])
+        self.disp_lo = tv.min(1)
+        self.disp_hi = tv.max(1)
+        # 2D edge outward normals (pointing away from opposite vertex) for exact triangle-square overlap
+        xy = tv[:, :, :2]
+        e = np.roll(xy, -1, axis=1) - xy
+        opp = np.roll(xy, 1, axis=1) - xy
+        en = np.stack([e[:, :, 1], -e[:, :, 0]], axis=2)
+        sgn = np.where(np.einsum("ijk,ijk->ij", en, opp) > 0, -1.0, 1.0)
+        self.disp_en = en * sgn[:, :, None]
+        self.disp_ed = np.einsum("ijk,ijk->ij", self.disp_en, xy)
+        self.disp_er = (np.abs(self.disp_en[:, :, 0]) + np.abs(self.disp_en[:, :, 1])) * hw
+        bx0 = np.floor((self.disp_lo[:, 0] - hw) / self.B).astype(np.int64)
+        bx1 = np.floor((self.disp_hi[:, 0] + hw) / self.B).astype(np.int64)
+        by0 = np.floor((self.disp_lo[:, 1] - hw) / self.B).astype(np.int64)
+        by1 = np.floor((self.disp_hi[:, 1] + hw) / self.B).astype(np.int64)
+        bk = {}
+        for tid in range(len(tv)):
+            for bx in range(int(bx0[tid]), int(bx1[tid]) + 1):
+                for by in range(int(by0[tid]), int(by1[tid]) + 1):
+                    bk.setdefault((bx, by), []).append(tid)
+        self.disp_raw = bk
+
+    def _disp_bucket(self, k):
+        if k in self.disp_pack:
+            return self.disp_pack[k]
+        tids = self.disp_raw.get(k)
+        if not tids:
+            self.disp_pack[k] = None
+            return None
+        idx = np.asarray(tids, dtype=np.int32)
+        p = (idx, self.disp_lo[idx], self.disp_hi[idx], self.disp_nm[idx], self.disp_d[idx],
+             self.disp_en[idx], self.disp_ed[idx], self.disp_er[idx], self.disp_di[idx])
+        self.disp_pack[k] = p
+        return p
+
+    def disp_records(self, x, y):
+        if self.disp_tv is None:
+            return np.zeros((0, 5))
+        k = (int(math.floor(x / self.B)), int(math.floor(y / self.B)))
+        p = self._disp_bucket(k)
+        if p is None:
+            return np.zeros((0, 5))
+        idx, lo, hi, nm, d, en, ed, er, di = p
+        hw = self.hw
+        hit = (lo[:, 0] <= x + hw) & (hi[:, 0] >= x - hw) & (lo[:, 1] <= y + hw) & (hi[:, 1] >= y - hw)
+        if not hit.any():
+            return np.zeros((0, 5))
+        en_h, ed_h, er_h = en[hit], ed[hit], er[hit]
+        sat = ((en_h[:, :, 0] * x + en_h[:, :, 1] * y) <= ed_h + er_h + 1e-4).all(axis=1)
+        if not sat.any():
+            return np.zeros((0, 5))
+        sel = np.flatnonzero(hit)[sat]
+        nm_s, d_s = nm[sel], d[sel]
+        lo_s, hi_s, di_s = lo[sel], hi[sel], di[sel]
+        nz = nm_s[:, 2]
+        abs_nz = np.abs(nz)
+        slope_ok = abs_nz > 1e-4
+        zmin = lo_s[:, 2].copy()
+        zmax = hi_s[:, 2].copy()
+        if slope_ok.any():
+            zc = (d_s[slope_ok] - nm_s[slope_ok, 0] * x - nm_s[slope_ok, 1] * y) / nz[slope_ok]
+            dz = (np.abs(nm_s[slope_ok, 0]) + np.abs(nm_s[slope_ok, 1])) * hw / abs_nz[slope_ok]
+            zmin[slope_ok] = np.maximum(zmin[slope_ok], zc - dz)
+            zmax[slope_ok] = np.minimum(zmax[slope_ok], zc + dz)
+        walk = nz >= 0.7
+        U = zmax
+        Ls = zmin - PLAYER_H
+        Ld = zmin - DUCK_H
+        return np.c_[U, Ls, Ld, walk, -1 - di_s]
 
     def _bucket(self, k):
         if k in self.pack:
@@ -1343,10 +1446,17 @@ class Walker:
         self.region = region
         self._inreg = {}
         self.base = md.solids()
+        self.disps = [
+            vmap.DispMesh(d["verts"], d["tris"], d["lo"], d["hi"], d.get("contents", vmap.C_SOLID),
+                          d.get("flags", 0), d.get("player_coll", True), d.get("sight_coll", True), d["src"])
+            for d in (md.displacements() if hasattr(md, "displacements") else ())
+            if d.get("player_coll", True) or d.get("sight_coll", True)
+        ]
+        self.player_disps = [d for d in self.disps if d.player_coll]
         extra = self._movers()
         self.all = self.base + extra
-        self.grid = vmap.Grid(self.all)
-        self.cols = Columns(self.all, PLAYER_HALF_W - self.GRID / 2)
+        self.grid = vmap.Grid(self.all + self.disps)
+        self.cols = Columns(self.all, PLAYER_HALF_W - self.GRID / 2, self.player_disps)
         self.recs = {}
         self.reset()
 
@@ -1426,9 +1536,14 @@ class Walker:
         rk = self.recs.get(k)
         if rk is None:
             rk = self.cols.records(ix * self.GRID, iy * self.GRID)
+            drk = self.cols.disp_records(ix * self.GRID, iy * self.GRID)
+            if len(drk):
+                rk = np.vstack([rk, drk]) if len(rk) else drk
             self.recs[k] = rk
         if len(rk):
-            r = rk[self.act[rk[:, 4].astype(int)]]
+            ids = rk[:, 4].astype(int)
+            keep = np.where(ids >= 0, self.act[np.maximum(ids, 0)], True)
+            r = rk[keep]
             rows = r[np.argsort(r[:, 0])].tolist()
         else:
             rows = []
@@ -1443,7 +1558,8 @@ class Walker:
             stand = not any(L < U - 0.01 and U < UU - 0.01 for L, UU in ivs)
             if out and abs(out[-1][0] - U) < 1:
                 continue
-            out.append((U, self.all[int(i)], stand))
+            obj = self.all[int(i)] if int(i) >= 0 else self.player_disps[-1 - int(i)]
+            out.append((U, obj, stand))
         col = (out, ivs, ivd)
         self.cache[k] = col
         return col
@@ -1766,6 +1882,8 @@ def check_walk(c, md, design, W, reach, sim, start):
             lo, hi = q - rad, q + rad
             lo[2], hi[2] = q[2], q[2] + PLAYER_H
             for s in W.grid.query(lo, hi, mask=vmap.MASK_PLAYER, keep=W.active):
+                if isinstance(s, vmap.DispMesh) and not s.has_tris_near(lo, hi):
+                    continue
                 if s.hi[2] - s.lo[2] < 4 and s.hi[2] <= q[2] + W.step:
                     continue
                 r_ = solid_ref(s)
@@ -1810,6 +1928,17 @@ def check_walk(c, md, design, W, reach, sim, start):
 
 def obb_hits(center, R, half, s, eps=0.5):
     """Does an oriented box (center, rows of R = its axes in world, half extents) overlap solid s?"""
+    import vmap
+    if isinstance(s, vmap.DispMesh):
+        corners = np.array([[x, y, z] for x in (-half[0], half[0]) for y in (-half[1], half[1]) for z in (-half[2], half[2])]) @ R + center
+        blo, bhi = corners.min(0), corners.max(0)
+        if (s.lo > bhi).any() or (s.hi < blo).any():
+            return False
+        tris = vmap.near_tris(s.verts, s.tris, blo, bhi)
+        if not len(tris):
+            return False
+        tv = (s.verts[tris] - center) @ R.T
+        return bool(vmap.tris_box_overlap(tv, np.asarray(half, float) - eps).any())
     v = s.vertices()
     if not len(v):
         return False
@@ -1892,6 +2021,18 @@ def clear_width(md, W, ctr, R, z0, step, hneed, zone, leaves, leaf_solids, span)
         cc = base + np.array([0, 0, step + (top - step) / 2])
         out = []
         for s in cands:
+            if isinstance(s, vmap.DispMesh):
+                corners = np.array([[x, y, z] for x in (-span, span) for y in (-depth, depth) for z in (-half[2], half[2])]) @ R + cc
+                blo, bhi = corners.min(0), corners.max(0)
+                tris = vmap.near_tris(s.verts, s.tris, blo, bhi)
+                if not len(tris):
+                    continue
+                tv = (s.verts[tris] - cc) @ R.T
+                hit = vmap.tris_box_overlap(tv, np.array([span, depth - 0.5, half[2] - 0.5]))
+                if hit.any():
+                    ht = tv[hit]
+                    out.append((max(float(ht[:, 0].min()), -span), min(float(ht[:, 0].max()), span), s))
+                continue
             v = s.vertices()
             if not len(v):
                 continue
@@ -2244,6 +2385,7 @@ def needs_use(o):
 
 
 def check_interact(c, md, design, W, reach, sim, graph):
+    import vmap
     rep = c.rep
     if not any(e["classname"].lower().startswith(("prop_door", "func_door")) and int(e["spawnflags"] or 0) & 2048 for e in md.ents):
         rep.inapplicable("I2", "完整 BSP 实体母表没有开局锁定的门")
@@ -2263,6 +2405,8 @@ def check_interact(c, md, design, W, reach, sim, graph):
             lo, hi = ent_box(md, e)
             near = []
             for s in W.grid.query(lo - USE_RADIUS, hi + USE_RADIUS, mask=vmap_mask(), keep=W.active):
+                if isinstance(s, vmap.DispMesh) and not s.has_tris_near(lo - 8, hi + 8):
+                    continue
                 if s.group is not e and (s.lo <= hi + 8).all() and (s.hi >= lo - 8).all():
                     r_ = solid_ref(s)
                     if r_ not in near:

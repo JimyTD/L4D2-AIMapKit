@@ -35,9 +35,13 @@ CONTENT = ("update", "left4dead2_dlc3", "left4dead2_dlc2", "left4dead2_dlc1", "l
 EPS = 0.05
 
 # contents bits (public/bspflags.h)
-C_SOLID, C_WINDOW, C_GRATE, C_PLAYERCLIP, C_MOVEABLE, C_DETAIL, C_MONSTER = 0x1, 0x2, 0x8, 0x10000, 0x4000, 0x8000000, 0x2000000
+C_SOLID, C_WINDOW, C_GRATE, C_PLAYERCLIP, C_MOVEABLE, C_DETAIL, C_MONSTER, C_TRANSLUCENT = 0x1, 0x2, 0x8, 0x10000, 0x4000, 0x8000000, 0x2000000, 0x10000000
 MASK_PLAYER = C_SOLID | C_WINDOW | C_GRATE | C_PLAYERCLIP  # MASK_PLAYERSOLID without monsters
 MASK_SIGHT = C_SOLID | C_WINDOW | C_GRATE | C_MOVEABLE     # what a +use trace is stopped by (no player clip)
+DISP_INFO_FLAG_NO_PHYSICS_COLL = 0x40000000
+DISP_INFO_FLAG_NO_HULL_COLL = 0x20000000
+DISP_INFO_FLAG_NO_RAY_COLL = 0x10000000
+SURF_SKY2D, SURF_SKY, SURF_TRANS, SURF_NODRAW = 0x2, 0x4, 0x10, 0x80
 
 # brush entities that never collide with a player
 NONSOLID_BRUSH = ("trigger_", "func_illusionary", "func_areaportal", "func_occluder", "func_precipitation",
@@ -97,6 +101,26 @@ class Solid:
         return Solid(P, lo, hi, self.contents, self.src, v, self.group)
 
 
+class DispMesh:
+    """One displacement surface in world space: lightweight triangle mesh with player/sight collision flags."""
+    __slots__ = ("verts", "tris", "lo", "hi", "contents", "flags", "player_coll", "sight_coll", "src", "group", "idx")
+
+    def __init__(self, verts, tris, lo, hi, contents, flags, player_coll, sight_coll, src):
+        self.verts = np.asarray(verts, float)
+        self.tris = np.asarray(tris, np.int64)
+        self.lo, self.hi = np.asarray(lo, float), np.asarray(hi, float)
+        self.contents = int(contents)
+        self.flags = int(flags)
+        self.player_coll = bool(player_coll)
+        self.sight_coll = bool(sight_coll)
+        self.src = src
+        self.group = None
+        self.idx = -1
+
+    def has_tris_near(self, lo, hi):
+        return len(near_tris(self.verts, self.tris, lo, hi)) > 0
+
+
 def axial(lo, hi):
     return np.array([[1, 0, 0, hi[0]], [-1, 0, 0, -lo[0]], [0, 1, 0, hi[1]], [0, -1, 0, -lo[1]], [0, 0, 1, hi[2]], [0, 0, -1, -lo[2]]], float)
 
@@ -130,8 +154,43 @@ def point_in(points, s: Solid, eps=EPS):
     return np.all(points @ n.T < d - eps, axis=1)
 
 
-def seg_hits(a, b, s: Solid, eps=0.5):
+def _seg_hits_tris(a, b, V, T, eps=0.5):
+    seg = b - a
+    L = float(np.linalg.norm(seg))
+    if L < 1e-6:
+        return False
+    lo = np.minimum(a, b) - 1.0
+    hi = np.maximum(a, b) + 1.0
+    tris = near_tris(V, T, lo, hi)
+    if not len(tris):
+        return False
+    A, B, C = V[tris[:, 0]], V[tris[:, 1]], V[tris[:, 2]]
+    e1 = B - A
+    e2 = C - A
+    pvec = np.cross(seg, e2)
+    det = np.einsum("ij,ij->i", e1, pvec)
+    ok = np.abs(det) > 1e-9
+    if not ok.any():
+        return False
+    e1, e2, pvec, det, A = e1[ok], e2[ok], pvec[ok], det[ok], A[ok]
+    inv_det = 1.0 / det
+    tvec = a - A
+    u = np.einsum("ij,ij->i", tvec, pvec) * inv_det
+    ok2 = (u >= -1e-5) & (u <= 1.0 + 1e-5)
+    if not ok2.any():
+        return False
+    e1, e2, tvec, inv_det, u = e1[ok2], e2[ok2], tvec[ok2], inv_det[ok2], u[ok2]
+    qvec = np.cross(tvec, e1)
+    v = np.einsum("ij,ij->i", seg, qvec) * inv_det
+    t = np.einsum("ij,ij->i", e2, qvec) * inv_det
+    t_eps = min(0.49, eps / L)
+    return bool(((v >= -1e-5) & (u + v <= 1.0 + 1e-5) & (t >= t_eps) & (t <= 1.0 - t_eps)).any())
+
+
+def seg_hits(a, b, s: Solid | DispMesh, eps=0.5):
     """Does segment a->b pass through solid s (deeper than eps)?"""
+    if isinstance(s, DispMesh):
+        return _seg_hits_tris(a, b, s.verts, s.tris, eps)
     t0, t1 = 0.0, 1.0
     dvec = b - a
     for nx, ny, nz, d in s.planes:
@@ -150,6 +209,36 @@ def seg_hits(a, b, s: Solid, eps=0.5):
         if t0 > t1:
             return False
     return True
+
+
+def tris_box_overlap(tv, half):
+    """Bool per triangle in tv (M, 3, 3): overlaps axis-aligned box [-half, half]."""
+    if not len(tv):
+        return np.zeros(0, dtype=bool)
+    half = np.asarray(half, float)
+    if (half <= 0).any():
+        return np.zeros(len(tv), dtype=bool)
+    keep = (tv.min(1) <= half).all(1) & (tv.max(1) >= -half).all(1)
+    if not keep.any():
+        return keep
+    idx = np.flatnonzero(keep)
+    sub = tv[idx]
+    e0 = sub[:, 1] - sub[:, 0]
+    e1 = sub[:, 2] - sub[:, 1]
+    e2 = sub[:, 0] - sub[:, 2]
+    n = np.cross(e0, sub[:, 2] - sub[:, 0])
+    d = np.einsum("ij,ij->i", n, sub[:, 0])
+    ok = np.abs(d) < (np.abs(n) @ half)
+    edges = np.stack([e0, e1, e2], axis=1)
+    for ax in range(3):
+        u, v = (ax + 1) % 3, (ax + 2) % 3
+        eu, ev = edges[:, :, u], edges[:, :, v]
+        p = -ev[:, :, None] * sub[:, None, :, u] + eu[:, :, None] * sub[:, None, :, v]
+        r = np.abs(ev) * half[u] + np.abs(eu) * half[v]
+        ok &= ((p.min(2) < r) & (p.max(2) > -r)).all(1)
+    out = np.zeros(len(tv), dtype=bool)
+    out[idx[ok]] = True
+    return out
 
 
 def penetration(a: Solid, b: Solid):
@@ -225,7 +314,19 @@ class Grid:
         res = []
         for i in out:
             s = self.solids[i]
-            if (s.lo <= hi).all() and (s.hi >= lo).all() and (mask is None or s.contents & mask) and (keep is None or keep(s)):
+            if not ((s.lo <= hi).all() and (s.hi >= lo).all()):
+                continue
+            if mask is not None:
+                if isinstance(s, DispMesh):
+                    if mask == MASK_PLAYER and not s.player_coll:
+                        continue
+                    if mask == MASK_SIGHT and not s.sight_coll:
+                        continue
+                    if mask not in (MASK_PLAYER, MASK_SIGHT) and not (s.contents & mask):
+                        continue
+                elif not (s.contents & mask):
+                    continue
+            if keep is None or keep(s):
                 res.append(s)
         return res
 
@@ -941,13 +1042,22 @@ class MapData:
         dv = np.frombuffer(self.bsp.lumps[BSP_LUMPS.DISP_VERTS].data, dtype=np.float32).reshape(-1, 5)
         out = []
         for i in range(len(di) // 176):
-            sx, sy, sz, vs, _, pw = struct.unpack_from("<3fiii", di, i * 176)
-            face, = struct.unpack_from("<H", di, i * 176 + 36)
+            sx, sy, sz, vs, _, pw, min_tess, _, disp_contents, face = struct.unpack_from("<3fiiiifiH", di, i * 176)
             if face >= len(self.bsp.faces):
                 continue
-            C = np.array([[e.a.x, e.a.y, e.a.z] for e in self.bsp.faces[face].edges], float)
+            f = self.bsp.faces[face]
+            C = np.array([[e.a.x, e.a.y, e.a.z] for e in f.edges], float)
             if len(C) != 4:
                 continue
+            flags = min_tess & 0xFFFFFFFF
+            disp_contents = disp_contents & 0xFFFFFFFF
+            ti = f.texinfo
+            mat = ti.mat if ti is not None else ""
+            surf_flags = ti.flags.value if ti is not None and hasattr(ti, "flags") else 0
+            player_coll = (not (flags & DISP_INFO_FLAG_NO_HULL_COLL)) and bool(disp_contents & MASK_PLAYER)
+            sight_coll = (not (flags & DISP_INFO_FLAG_NO_RAY_COLL)) and bool(disp_contents & MASK_SIGHT) and not (
+                surf_flags & (SURF_TRANS | SURF_NODRAW | SURF_SKY | SURF_SKY2D)
+            ) and not (disp_contents & (C_GRATE | C_TRANSLUCENT)) and not mat.lower().startswith("tools/")
             C = np.roll(C, -int(np.argmin(np.linalg.norm(C - [sx, sy, sz], axis=1))), axis=0)
             n = 2 ** pw + 1
             t = np.linspace(0, 1, n)
@@ -961,8 +1071,9 @@ class MapData:
             idx = np.arange(n * n).reshape(n, n)
             a, b, c, d = idx[:-1, :-1].ravel(), idx[1:, :-1].ravel(), idx[1:, 1:].ravel(), idx[:-1, 1:].ravel()
             T = np.vstack([np.c_[a, b, c], np.c_[a, c, d]])
-            out.append({"src": {"kind": "displacement", "face": face}, "verts": W, "tris": T, "lo": W.min(0), "hi": W.max(0),
-                        "solid": True, "terrain": True})
+            out.append({"src": {"kind": "displacement", "face": face, "material": mat}, "verts": W, "tris": T,
+                        "lo": W.min(0), "hi": W.max(0), "solid": player_coll, "terrain": True,
+                        "contents": disp_contents, "flags": flags, "player_coll": player_coll, "sight_coll": sight_coll})
         return out
 
     # -- faces with their outward normal and texture axes
