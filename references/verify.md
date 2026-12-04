@@ -83,7 +83,7 @@ kit verify <关号> [--step G3|G4|G5|G6|G7|G9] [--build quick|full] [--only 组,
 
 ### 走路（walk，G3 起）
 
-用玩家碰撞体（站立 32×32×72、蹲伏 32×32×36，引擎事实）在最终地图上走：算入所有有碰撞的东西——世界笔刷、playerclip、会挡人的笔刷实体（func_brush、门、电梯、按钮……）、静态模型和实体模型的碰撞体（.phy；没有 .phy 的模型不挡人）、env_player_blocker、env_physics_blocker。能上 step_max 高的台阶、斜面坡度在 45° 以内、往下最多跳 walk_drop_max_u；在设计路线两侧 walk_corridor_m 以内、建出来的空间（外扩 48u）、起终点和 must_reach 连线里找路。含 I1 互动物件的开放区还纳入明确 walkable=true 的 ground 面，裁到 area 边界并保留孔洞；不扩大到其他开放区或整图。设计 ground 只扩大搜索范围，连通与遮挡仍以真实 BSP 碰撞为准；缺有效地面或单区扩展超过 150000 个 12u XY 网格列的支持上限时，I1 明确记未覆盖。
+用玩家碰撞体（站立 32×32×72、蹲伏 32×32×36，引擎事实）在最终地图上走：算入所有有碰撞的东西——世界笔刷、置换地形（displacement，含可走坡面与陡坡阻挡；排除显式关闭玩家碰撞的标志位）、playerclip、会挡人的笔刷实体（func_brush、门、电梯、按钮……）、静态模型和实体模型的碰撞体（.phy；没有 .phy 的模型不挡人）、env_player_blocker、env_physics_blocker。能上 step_max 高的台阶、斜面坡度在 45° 以内、往下最多跳 walk_drop_max_u；在设计路线两侧 walk_corridor_m 以内、建出来的空间（外扩 48u）、起终点和 must_reach 连线里找路。含 I1 互动物件的开放区还纳入明确 walkable=true 的 ground 面，裁到 area 边界并保留孔洞；不扩大到其他开放区或整图。设计 ground 只扩大搜索范围，连通与遮挡仍以真实 BSP 碰撞为准；缺有效地面或单区扩展超过 150000 个 12u XY 网格列的支持上限时，I1 明确记未覆盖。
 
 走路和互动交替进行：走得到、按得到的按钮就按，走进的触发区就触发，看得见的可破坏物就打（玩家都有枪），按 FGD 的输入推演结果（门开锁、阻挡体被关掉、电梯和车开动）；然后再走一遍，直到不再有新变化。载具和电梯停靠的每一站都能上下。
 
@@ -116,7 +116,7 @@ kit verify <关号> [--step G3|G4|G5|G6|G7|G9] [--build quick|full] [--only 组,
 
 ### 互动（interact，G4 起）
 
-- **I1 必须互动的东西从玩家能站的位置按得到**。设计里 kind 为 button 的物件、电梯，以及带 fires 且没有 breakable:true 的 clutter_block：它的按钮（func_button、func_button_timed、point_prop_use_target）要有一个玩家走得到的站位，眼睛（站立 64、蹲伏 28）到按钮的距离不超过使用距离 96 单位（游戏 player_use_radius 的默认值），中间没有挡视线的东西（playerclip 不挡使用射线，实心的笔刷、模型、阻挡体挡）。breakable:true 的堵路杂物按现有格式表示打坏触发，由 E1 查对应可破实体，不进 I1；不根据 what 的文字猜交互。报出盖住按钮的东西。常见错误：按钮做成贴地薄板，被它所在的物件和实心阻挡体盖住；按钮块放在门口挡路。
+- **I1 必须互动的东西从玩家能站的位置按得到**。设计里 kind 为 button 的物件、电梯，以及带 fires 且没有 breakable:true 的 clutter_block：它的按钮（func_button、func_button_timed、point_prop_use_target）要有一个玩家走得到的站位，眼睛（站立 64、蹲伏 28）到按钮的距离不超过使用距离 96 单位（游戏 player_use_radius 的默认值），中间没有挡视线的东西（playerclip 不挡使用射线，实心的笔刷、置换地形（排除显式关闭射线碰撞或透明表面）、模型、阻挡体挡）。breakable:true 的堵路杂物按现有格式表示打坏触发，由 E1 查对应可破实体，不进 I1；不根据 what 的文字猜交互。报出盖住按钮的东西。常见错误：按钮做成贴地薄板，被它所在的物件和实心阻挡体盖住；按钮块放在门口挡路。
 - **I2 锁着的门有开锁路径**，而且玩家走得到、按得到的东西能把它打开。
 
 ### 玩法实体（entities，G4 起）
