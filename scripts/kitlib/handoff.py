@@ -84,6 +84,15 @@ def elements(spec: dict) -> list:
                     f = fsrc.get(str(x.get("edge"))) or fsrc.get(x.get("edge"))
                     g = f.get("grade") if isinstance(f, dict) else None
                 out.append(_row(s["id"], "structure", coll, x, fields, grade=g))
+        for t in d.get("shell", {}).get("tiers", []):
+            tfsrc = t.get("facade_src", {}) or {}
+            for coll, key, fields in (("opening", "openings", ("type",)), ("entrance", "entrances", ("to",)), ("roof_box", "roof_boxes", ("what", "label"))):
+                for x in t.get(key, []):
+                    g = None
+                    if coll == "opening":
+                        f = tfsrc.get(str(x.get("edge"))) or tfsrc.get(x.get("edge"))
+                        g = f.get("grade") if isinstance(f, dict) else None
+                    out.append(_row(s["id"], "structure", coll, x, fields, grade=g))
         for c in _get(d, ("cores",)):
             for x in c.get("doors", []):
                 out.append(_row(s["id"], "structure", "core_door", x, ("to",), grade=_grade(c)))

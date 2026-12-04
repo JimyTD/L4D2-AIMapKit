@@ -195,6 +195,8 @@ def run() -> int:
     bad += verify_v6_tests.run()
     import v10_shift_tests
     bad += v10_shift_tests.run()
+    import v13_stepped_tests
+    bad += v13_stepped_tests.run()
     bad += ground_slope_checks()
     print("selftest: " + ("全部通过" if not bad else f"{bad} 项没通过"))
     return 1 if bad else 0
