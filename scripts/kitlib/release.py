@@ -71,6 +71,8 @@ def check_verified(ck, n, bsp):
         why.append(f"只跑了部分组（--only {v['only']}）")
     if not v.get("passed"):
         why.append(f"没通过（错 {v.get('fail')} 条）")
+    if not v.get("coverage_complete", not v.get("static_uncovered")):
+        why.append("静态覆盖未完成（未覆盖 " + "、".join(v.get("static_uncovered") or []) + "）")
     step = v.get("step")
     if step not in STEPS or STEPS.index(step) < STEPS.index(MIN_STEP):
         why.append(f"只跑到 {step}，发布至少要到 {MIN_STEP}")

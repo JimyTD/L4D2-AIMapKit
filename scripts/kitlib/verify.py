@@ -3832,7 +3832,8 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
                            "rule_version": checkcontract.rule_version(cid), "inputs": inputs,
                            "input_sha256": checkcontract.fingerprint(inputs)})
     uncovered = [r["id"] for r in checks if r["state"] == "unsupported" and r["id"] not in pending]
-    passed = not fails and not uncovered
+    passed = not fails
+    coverage_complete = not uncovered
     build = {"mode": c.build, "from": c.build_from, "log_says": "quick" if c.build_why else "full", "why": c.build_why,
              "vmf_sha": vmf_sha(vmf)}
     out = plain({
@@ -3840,7 +3841,8 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
         "map": {"bsp": rel(bsp), "vmf": rel(vmf), "log": rel(log), "bsp_mtime": int(bsp.stat().st_mtime), "bsp_size": bsp.stat().st_size,
                 "bsp_sha256": checkcontract.file_hash(bsp)},
         "kit": kit_version(), "seconds": round(secs, 1), "build": build, "only": a.only or None,
-        "passed": passed, "technical_passed": passed and c.build == "full" and not pending and not a.only,
+        "passed": passed, "coverage_complete": coverage_complete,
+        "technical_passed": passed and coverage_complete and c.build == "full" and not pending and not a.only,
         "runtime": "pending_runtime", "static_uncovered": uncovered, "fail": len(fails), "warn": len(warns),
         "pending_full": sorted(pending),
         "provisional": rep.provisional, "decisions_used": sorted(c.used), "notes": rep.notes,
@@ -3858,7 +3860,8 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
     if c.build == "quick":
         wr(od / "verify-quick.json", out)
     (od / "VERIFY.md").write_text(markdown(out), encoding="utf-8")
-    print(f"kit verify L{level:02d}（到 {step}，{'快速档' if c.build == 'quick' else '完整编译'}）：{'静态核验通过，运行待验' if passed else f'{len(fails)} 条错误，{len(uncovered)} 项静态未覆盖'}"
+    print(f"kit verify L{level:02d}（到 {step}，{'快速档' if c.build == 'quick' else '完整编译'}）：{'静态核验通过，运行待验' if passed else f'{len(fails)} 条错误'}"
+          + (f"，{len(uncovered)} 项静态未覆盖（覆盖未完成）" if uncovered else "")
           + (f"，{len(warns)} 条提醒" if warns else "") + (f"，待完整编译 {'、'.join(sorted(pending))}" if pending else "")
           + f"；{rel(od / 'verify.json')}、{rel(od / 'VERIFY.md')}（{secs:.0f} 秒）")
     for ch in checks:
@@ -3875,7 +3878,9 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
 
 def markdown(o):
     L = [f"# kit verify L{o['level']:02d}（到 {o['step']}）", "",
-         f"地图 {o['map']['bsp']}；结果：{'通过' if o['passed'] else '没通过'}，错误 {o['fail']} 条，提醒 {o['warn']} 条。Kit {o['kit']}。", "",
+         f"地图 {o['map']['bsp']}；结果：{'通过' if o['passed'] else '没通过'}，错误 {o['fail']} 条，提醒 {o['warn']} 条。"
+         + ("" if o.get("coverage_complete") else f"静态覆盖未完成：{len(o.get('static_uncovered') or [])} 项未覆盖（{'、'.join(o['static_uncovered'])}），交付前逐个给结论。")
+         + f"Kit {o['kit']}。", "",
          "静态核验与技术发布门槛、运行验收分开；运行待验：" + o.get("runtime", "pending_runtime") + "。", "",
          f"编译：{'快速档' if o['build']['mode'] == 'quick' else '完整编译'}（按{o['build']['from']}）"
          + (f"；日志里：{'；'.join(o['build']['why'])}" if o["build"]["why"] else "")
