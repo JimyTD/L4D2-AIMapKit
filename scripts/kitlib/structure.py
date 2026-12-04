@@ -108,6 +108,8 @@ def load_spec(path) -> dict:
     base = merge_parts(json.loads(bpath.read_text(encoding="utf-8")), bpath)
     drop = set(spec.get("remove", []))
     out = {k: v for k, v in base.items() if k not in EXT_OWN}
+    if "shell" in out:
+        out["shell"] = json.loads(json.dumps(out["shell"]))
     out.update({k: spec[k] for k in EXT_OWN if k in spec})
     out["level"] = spec["level"]
     out["id"] = spec.get("id", base["id"])
@@ -115,12 +117,27 @@ def load_spec(path) -> dict:
     out["extends"] = spec["extends"]
     out["src_defs"] = {**base.get("src_defs", {}), **spec.get("src_defs", {})}
     out["own_src_defs"] = list(spec.get("src_defs", {}))
+    if drop:
+        for sh_part in [out.get("shell", {}), *out.get("shell", {}).get("tiers", [])]:
+            for e in sh_part.get("entrances", []):
+                if e.get("door") in drop:
+                    e.pop("door", None)
+                    e.pop("to", None)
+                    e["state"] = "blocked"
     for k in ("cores", "fixtures", "atmosphere", "interiors"):
         out[k] = _merge_by_id(base.get(k, []), spec.get(k, []), drop)
+    if drop:
+        for c in out.get("cores", []):
+            c["doors"] = [d for d in c.get("doors", []) if d.get("id") not in drop and d.get("to") not in drop]
     floors = {f["level"]: json.loads(json.dumps(f)) for f in base.get("floors", [])}
     for f in floors.values():
         for k in ("spaces", "doors", "closed_doors"):
             f[k] = [x for x in f.get(k, []) if x.get("id") not in drop]
+    spec_levels = {f["level"] for f in spec.get("floors", [])}
+    if drop:
+        for lv in list(floors):
+            if lv not in spec_levels and not any(floors[lv].get(k) for k in ("spaces", "doors", "closed_doors")):
+                del floors[lv]
     for f in spec.get("floors", []):
         if f["level"] not in floors:
             floors[f["level"]] = f
@@ -197,12 +214,14 @@ def edges_of(poly):
     return [(pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
 
 
-def facade_openings(spec, fp):
+def facade_openings(spec, fp, facades=None, tier_id=None):
     """Expand facade runs into individual openings (edge, level, bay)."""
     edges = edges_of(fp)
     units = spec["shell"]["units"]
     out = []
-    for f in spec["shell"]["facades"]:
+    for f in (spec["shell"]["facades"] if facades is None else facades):
+        if f["edge"] >= len(edges):
+            continue
         (x0, y0), (x1, y1) = edges[f["edge"]]
         L = math.hypot(x1 - x0, y1 - y0)
         d = ((x1 - x0) / L, (y1 - y0) / L)
@@ -216,11 +235,15 @@ def facade_openings(spec, fp):
                 for i in range(r["count"]):
                     s = s0 + (i + 0.5) * step
                     u = units[r["unit"]]
-                    out.append({"id": f"e{f['edge']}r{ri}L{lv}b{i + 1}", "edge": f["edge"], "level": lv, "unit": r["unit"],
-                                "s_m": round(s, 3), "bay_m": round(step, 3),
-                                "center_m": [round(x0 + d[0] * s, 3), round(y0 + d[1] * s, 3)],
-                                "dir": [round(d[0], 5), round(d[1], 5)], "normal": [round(n[0], 5), round(n[1], 5)],
-                                **{k: v for k, v in u.items() if k != "note"}})
+                    oid = f"{tier_id}_e{f['edge']}r{ri}L{lv}b{i + 1}" if tier_id else f"e{f['edge']}r{ri}L{lv}b{i + 1}"
+                    rec = {"id": oid, "edge": f["edge"], "level": lv, "unit": r["unit"],
+                           "s_m": round(s, 3), "bay_m": round(step, 3),
+                           "center_m": [round(x0 + d[0] * s, 3), round(y0 + d[1] * s, 3)],
+                           "dir": [round(d[0], 5), round(d[1], 5)], "normal": [round(n[0], 5), round(n[1], 5)],
+                           **{k: v for k, v in u.items() if k != "note"}}
+                    if tier_id:
+                        rec["tier"] = tier_id
+                    out.append(rec)
     return out
 
 
@@ -243,34 +266,37 @@ def opening_access(m):
     walk: a balcony recess that is a walkable interior space (cut, open);
     view: a window or recess with an interior space behind it (cut, glazed);
     none: nothing behind it (painted on the facade skin, no brush cut)."""
-    for o in m["openings"]:
-        fl = m["floors"].get(o["level"])
-        acc = "none"
-        if fl:
-            if o["type"] == "balcony":
-                rec = recess_poly(o, m["fp"])
-                hits = [s for s in fl["spaces"] if not s.get("core") and s["geom"].intersection(rec).area > 0.05]
-                if any(s["kind"] == "balcony" and not s.get("visible_only") for s in hits):
-                    acc = "walk"
-                elif hits:
-                    acc = "view"
-            else:
-                c, n = o["center_m"], o["normal"]
-                probe = [Point(c[0] - n[0] * 0.6, c[1] - n[1] * 0.6), Point(c[0] + n[0] * 0.6, c[1] + n[1] * 0.6)]
-                if any(s["geom"].buffer(0.3).contains(q) for s in fl["spaces"] for q in probe):
-                    acc = "view"
-        o["access"] = acc
+    groups = [(m["openings"], m["fp"])] + [(t["openings"], t["fp"]) for t in m.get("tiers", []) if t["fp"] is not None]
+    for openings, fp_used in groups:
+        for o in openings:
+            fl = m["floors"].get(o["level"])
+            acc = "none"
+            if fl:
+                if o["type"] == "balcony":
+                    rec = recess_poly(o, fp_used)
+                    hits = [s for s in fl["spaces"] if not s.get("core") and s["geom"].intersection(rec).area > 0.05]
+                    if any(s["kind"] == "balcony" and not s.get("visible_only") for s in hits):
+                        acc = "walk"
+                    elif hits:
+                        acc = "view"
+                else:
+                    c, n = o["center_m"], o["normal"]
+                    probe = [Point(c[0] - n[0] * 0.6, c[1] - n[1] * 0.6), Point(c[0] + n[0] * 0.6, c[1] + n[1] * 0.6)]
+                    if any(s["geom"].buffer(0.3).contains(q) for s in fl["spaces"] for q in probe):
+                        acc = "view"
+            o["access"] = acc
 
 
 def brushside_estimate(spec, m, dec):
     """Design-time face estimate (FORMAT 10.7), coefficients in standards/decisions.json brushside_estimate."""
     k = dec["brushside_estimate"]
-    edges = len(edges_of(m["fp"]))
+    edges = len(edges_of(m["fp"])) + sum(len(edges_of(t["fp"])) for t in m.get("tiers", []) if t["fp"] is not None)
     spaces = sum(1 for fl in m["floors"].values() for s in fl["spaces"] if not s.get("core"))
     doors = sum(1 for fl in m["floors"].values() for d in fl["doors"] if not d.get("core_door"))
     cores = sum(1 for c in spec.get("cores", []))
-    cut_b = sum(1 for o in m["openings"] if o["type"] == "balcony" and o["access"] != "none")
-    cut_w = sum(1 for o in m["openings"] if o["type"] != "balcony" and o["access"] != "none")
+    all_openings = m["openings"] + [o for t in m.get("tiers", []) for o in t["openings"]]
+    cut_b = sum(1 for o in all_openings if o["type"] == "balcony" and o["access"] != "none")
+    cut_w = sum(1 for o in all_openings if o["type"] != "balcony" and o["access"] != "none")
     faces = (k["base"] + k["per_edge"] * edges + k["per_space"] * spaces + k["per_door"] * doors + k["per_core"] * cores
              + k["per_cut_balcony"] * cut_b + k["per_cut_window"] * cut_w)
     a = spec["frame"]["u_angle_deg"] % 90
@@ -278,7 +304,7 @@ def brushside_estimate(spec, m, dec):
     bevel = round(faces * k["bevel_ratio"]) if skew else 0
     return {"faces": faces, "bevel": bevel, "total": faces + bevel, "skewed": skew,
             "counts": {"edges": edges, "spaces": spaces, "doors": doors, "cores": cores, "cut_balconies": cut_b, "cut_windows": cut_w,
-                       "painted": sum(1 for o in m["openings"] if o["access"] == "none")}}
+                       "painted": sum(1 for o in all_openings if o["access"] == "none")}}
 
 
 def to_main(spec, fr, frame_id, pts):
@@ -371,7 +397,26 @@ def build(spec):
                 sp["geom"] = Polygon(sp["poly"])
             else:
                 sp["geom"] = unary_union([rbox(r) for r in sp["rects"]])
-    return {"world": world, "bld": bld, "fr": fr, "fp": fp, "floors": floors, "openings": facade_openings(spec, fp)}
+    bmap = world.by_id()
+    tiers = []
+    tier_by_lv = {}
+    for t in spec.get("shell", {}).get("tiers", []):
+        tid = t.get("id", "")
+        tout = t.get("outline")
+        if tout in bmap:
+            tbld = world.outline(tout)
+            tfp = Polygon([fr.local(*p) for p in tbld.geom.exterior.coords])
+            topenings = facade_openings(spec, tfp, t.get("facades", []), tier_id=tid)
+        else:
+            tbld, tfp, topenings = None, None, []
+        entry = {"raw": t, "id": tid, "outline": tout, "levels": list(t.get("levels", [])),
+                 "bld": tbld, "fp": tfp, "openings": topenings}
+        tiers.append(entry)
+        for lv in entry["levels"]:
+            tier_by_lv.setdefault(lv, entry)
+    return {"world": world, "bld": bld, "fr": fr, "fp": fp, "floors": floors,
+            "openings": facade_openings(spec, fp), "tiers": tiers, "tier_by_lv": tier_by_lv,
+            "fp_for": lambda lv: tier_by_lv[lv]["fp"] if lv in tier_by_lv and tier_by_lv[lv]["fp"] is not None else fp}
 
 
 def check(spec, m, dec, srcs, plan_level):
@@ -434,61 +479,101 @@ def check(spec, m, dec, srcs, plan_level):
 
     # ---- shell ----
     sh = spec["shell"]
+    bmap = m["world"].by_id()
     if not facade_only:
         check_src("层高", {"src": spec.get("storeys_src")})
-    ok("外壳", f"立面覆盖每一段外墙（{len(edges)} 段）", sorted(f["edge"] for f in sh["facades"]) == list(range(len(edges))),
-       ",".join(str(f["edge"]) for f in sh["facades"]))
-    for f in sh["facades"]:
-        (x0, y0), (x1, y1) = edges[f["edge"]]
-        L = math.hypot(x1 - x0, y1 - y0)
-        ok("外壳", f"立面 {f['edge']}（{f['side']}）长度对得上", abs(L - f["len_m"]) < 0.3, f"{L:.2f} / {f['len_m']} m")
-        check_src(f"立面 {f['edge']}", f)
-        per_level = {}
-        for r in f["runs"]:
-            ok("外壳", f"立面 {f['edge']} 单元 {r['unit']} 已定义", r["unit"] == "blank" or r["unit"] in sh["units"])
-            ok("外壳", f"立面 {f['edge']} 段 {r['s']} 在墙长内", -0.05 <= r["s"][0] < r["s"][1] <= L + 0.05)
-            if r["unit"] in sh["units"]:
-                bay = (r["s"][1] - r["s"][0]) / r["count"]
-                w = sh["units"][r["unit"]].get("w_m", 0)
-                ok("外壳", f"立面 {f['edge']} 段 {r['s']} 开间 {bay:.2f} m 放得下 {r['unit']}（{w} m）", w <= bay - 0.2)
-            for lv in r["levels"]:
-                ok("外壳", f"立面 {f['edge']} 段 {r['s']} 的楼层 {lv} 存在", lv in stoi)
-                per_level.setdefault(lv, []).append(tuple(r["s"]))
-        for lv, segs in per_level.items():
-            segs.sort()
-            ok("外壳", f"立面 {f['edge']} {lv}F 各段不重叠", all(a[1] <= b[0] + 0.01 for a, b in zip(segs, segs[1:])))
+    has_tiers = bool(sh.get("tiers"))
+    tier_levels_all = set()
+    seen_tids = set()
+    for t in sh.get("tiers", []):
+        tid = t.get("id")
+        ok("外壳", f"tier {tid} id 唯一且非空", isinstance(tid, str) and bool(tid) and tid not in seen_tids)
+        seen_tids.add(tid)
+        ok("外壳", f"tier {tid} 轮廓 {t.get('outline')} 在地理数据里", t.get("outline") in bmap)
+        tlvs = t.get("levels", [])
+        ok("外壳", f"tier {tid} levels 非空且在 storeys 中",
+           isinstance(tlvs, list) and len(tlvs) > 0 and all(isinstance(lv, int) and lv in stoi for lv in tlvs))
+        overlap_lv = [lv for lv in tlvs if lv in tier_levels_all]
+        ok("外壳", f"tier {tid} levels 与其他 tier 不重叠", not overlap_lv, str(overlap_lv) if overlap_lv else "")
+        tier_levels_all.update(lv for lv in tlvs if isinstance(lv, int))
+    main_levels = set(stoi) - tier_levels_all
+
+    def check_shell_part(part_sh, part_fp, part_openings, allowed_levels, pfx=""):
+        part_edges = edges_of(part_fp)
+        facades = part_sh.get("facades", [])
+        ok("外壳", f"{pfx}立面覆盖每一段外墙（{len(part_edges)} 段）", sorted(f["edge"] for f in facades) == list(range(len(part_edges))),
+           ",".join(str(f["edge"]) for f in facades))
+        for f in facades:
+            if f["edge"] >= len(part_edges):
+                continue
+            (x0, y0), (x1, y1) = part_edges[f["edge"]]
+            L = math.hypot(x1 - x0, y1 - y0)
+            ok("外壳", f"{pfx}立面 {f['edge']}（{f['side']}）长度对得上", abs(L - f["len_m"]) < 0.3, f"{L:.2f} / {f['len_m']} m")
+            check_src(f"{pfx}立面 {f['edge']}", f)
+            per_level = {}
+            for r in f["runs"]:
+                ok("外壳", f"{pfx}立面 {f['edge']} 单元 {r['unit']} 已定义", r["unit"] == "blank" or r["unit"] in sh["units"])
+                ok("外壳", f"{pfx}立面 {f['edge']} 段 {r['s']} 在墙长内", -0.05 <= r["s"][0] < r["s"][1] <= L + 0.05)
+                if r["unit"] in sh["units"]:
+                    bay = (r["s"][1] - r["s"][0]) / r["count"]
+                    w = sh["units"][r["unit"]].get("w_m", 0)
+                    ok("外壳", f"{pfx}立面 {f['edge']} 段 {r['s']} 开间 {bay:.2f} m 放得下 {r['unit']}（{w} m）", w <= bay - 0.2)
+                for lv in r["levels"]:
+                    ok("外壳", f"{pfx}立面 {f['edge']} 段 {r['s']} 的楼层 {lv} 存在", lv in stoi)
+                    if has_tiers:
+                        ok("外壳", f"{pfx}立面 {f['edge']} 段 {r['s']} 的楼层 {lv} 属于该轮廓", lv in allowed_levels)
+                    per_level.setdefault(lv, []).append(tuple(r["s"]))
+            for lv, segs in per_level.items():
+                segs.sort()
+                ok("外壳", f"{pfx}立面 {f['edge']} {lv}F 各段不重叠", all(a[1] <= b[0] + 0.01 for a, b in zip(segs, segs[1:])))
+        for rb in part_sh.get("roof_boxes", []):
+            ok("外壳", f"{pfx}出屋面 {rb['id']} 在外墙线内", rbox(rb["rect"]).difference(part_fp).area < 0.1)
+            check_src(f"{pfx}出屋面 {rb['id']}", rb)
+        for e in part_sh.get("entrances", []):
+            if has_tiers:
+                ok("外壳", f"{pfx}出入口 {e['id']} 所在楼层 {e.get('level')} 属于该轮廓", e.get("level") in allowed_levels)
+            if e["edge"] >= len(part_edges):
+                ok("外壳", f"{pfx}出入口 {e['id']} 外墙边存在", False, str(e["edge"]))
+                continue
+            (x0, y0), (x1, y1) = part_edges[e["edge"]]
+            L = math.hypot(x1 - x0, y1 - y0)
+            p = (x0 + (x1 - x0) / L * e["s"], y0 + (y1 - y0) / L * e["s"])
+            fl = m["floors"].get(e["level"], {})
+            if e.get("door"):
+                d = next((d for d in fl.get("doors", []) if d["id"] == e["door"]), None)
+                dp = at_of({"at": d["at"], "at_main": d.get("at_main")}) if d else None
+                ok("外壳", f"{pfx}出入口 {e['id']} 对应内部门 {e['door']}", d is not None and Point(p).distance(Point(dp)) <= tol,
+                   f"距离 {Point(p).distance(Point(dp)):.2f} m" if d else "找不到")
+            else:
+                ok("外壳", f"{pfx}出入口 {e['id']} 没有内部时写明关着", e.get("state") in ("locked", "blocked"), str(e.get("state")))
+            check_src(f"{pfx}出入口 {e['id']}", e)
+            clash = [o for o in part_openings if o["edge"] == e["edge"] and o["level"] == e["level"]
+                     and abs(o["s_m"] - e["s"]) < (o.get("w_m", o["bay_m"]) + e["w_m"]) / 2]
+            ok("外壳", f"{pfx}出入口 {e['id']} 不和立面窗重叠", not clash, ",".join(o["id"] for o in clash))
+
+    check_shell_part(sh, fp, m["openings"], main_levels)
+    for t in m.get("tiers", []):
+        if t["fp"] is not None:
+            check_shell_part(t["raw"], t["fp"], t["openings"], set(t["levels"]), pfx=f"tier {t['id']} ")
+    if has_tiers:
+        ent_ids = [e["id"] for e in sh.get("entrances", [])] + [e["id"] for t in sh.get("tiers", []) for e in t.get("entrances", [])]
+        ok("外壳", "各轮廓出入口 id 不重名", len(ent_ids) == len(set(ent_ids)))
+        rb_ids = [rb["id"] for rb in sh.get("roof_boxes", [])] + [rb["id"] for t in sh.get("tiers", []) for rb in t.get("roof_boxes", [])]
+        ok("外壳", "各轮廓出屋面 id 不重名", len(rb_ids) == len(set(rb_ids)))
     slab_m = spec.get("slab_m", 0.15)
+    all_facades = list(sh["facades"]) + [f for t in sh.get("tiers", []) for f in t.get("facades", [])]
     for uid, u in sh["units"].items():
         top = u.get("sill_m", 0) + u.get("h_m", u.get("window_h_m", 0))
-        used = sorted({lv for f in sh["facades"] for r in f["runs"] if r["unit"] == uid for lv in r["levels"]})
+        used = sorted({lv for f in all_facades for r in f["runs"] if r["unit"] == uid for lv in r["levels"]})
         for lv in used[:1]:
             pass
         lows = [stoi[lv]["height_m"] - slab_m for lv in used if lv in stoi]
         if lows and u.get("type") == "window":
             ok("外壳", f"窗 {uid} 窗台高加窗高不超过净高", top <= min(lows) + 0.01, f"{top:.2f} / {min(lows):.2f} m")
-    for rb in sh.get("roof_boxes", []):
-        ok("外壳", f"出屋面 {rb['id']} 在外墙线内", rbox(rb["rect"]).difference(fp).area < 0.1)
-        check_src(f"出屋面 {rb['id']}", rb)
     floor_ids = {}
     for lv, fl in m["floors"].items():
         for s in fl["spaces"]:
             floor_ids[(lv, s["id"])] = s
-    for e in sh.get("entrances", []):
-        (x0, y0), (x1, y1) = edges[e["edge"]]
-        L = math.hypot(x1 - x0, y1 - y0)
-        p = (x0 + (x1 - x0) / L * e["s"], y0 + (y1 - y0) / L * e["s"])
-        fl = m["floors"].get(e["level"], {})
-        if e.get("door"):
-            d = next((d for d in fl.get("doors", []) if d["id"] == e["door"]), None)
-            dp = at_of({"at": d["at"], "at_main": d.get("at_main")}) if d else None
-            ok("外壳", f"出入口 {e['id']} 对应内部门 {e['door']}", d is not None and Point(p).distance(Point(dp)) <= tol,
-               f"距离 {Point(p).distance(Point(dp)):.2f} m" if d else "找不到")
-        else:
-            ok("外壳", f"出入口 {e['id']} 没有内部时写明关着", e.get("state") in ("locked", "blocked"), str(e.get("state")))
-        check_src(f"出入口 {e['id']}", e)
-        clash = [o for o in m["openings"] if o["edge"] == e["edge"] and o["level"] == e["level"]
-                 and abs(o["s_m"] - e["s"]) < (o.get("w_m", o["bay_m"]) + e["w_m"]) / 2]
-        ok("外壳", f"出入口 {e['id']} 不和立面窗重叠", not clash, ",".join(o["id"] for o in clash))
 
     if facade_only:
         raw = json.dumps({k: v for k, v in spec.items() if k != "src_defs"}, ensure_ascii=False)
@@ -498,8 +583,10 @@ def check(spec, m, dec, srcs, plan_level):
         return res
 
     # ---- interior ----
+    all_openings = m["openings"] + [o for t in m.get("tiers", []) for o in t["openings"]]
     ids_all = set()
     for lv, fl in sorted(m["floors"].items()):
+        fp_lv = m["fp_for"](lv)
         sp = {s["id"]: s for s in fl["spaces"]}
         ids_all |= set(sp) | {d["id"] for d in fl["doors"]} | {c["id"] for c in fl["closed_doors"]}
         for s in fl["spaces"]:
@@ -507,22 +594,22 @@ def check(spec, m, dec, srcs, plan_level):
                 continue
             ok("格式", f"{lv}F 空间 {s['id']} 类型合法", s["kind"] in SPACE_KINDS, s["kind"])
             check_src(f"{lv}F 空间 {s['id']}", s)
-            out = s["geom"].difference(fp.buffer(-sh["wall_m"] + 0.05)).area
+            out = s["geom"].difference(fp_lv.buffer(-sh["wall_m"] + 0.05)).area
             ok("轮廓", f"{lv}F {s['id']} 在外墙内皮以内", out < 0.05, f"超出 {out:.2f} m²" if out >= 0.05 else "")
             if s["kind"] == "balcony":
-                ok("轮廓", f"{lv}F 阳台 {s['id']} 贴着外墙", s["geom"].distance(fp.exterior) <= sh["wall_m"] + 0.4)
+                ok("轮廓", f"{lv}F 阳台 {s['id']} 贴着外墙", s["geom"].distance(fp_lv.exterior) <= sh["wall_m"] + 0.4)
                 if s.get("opening"):
-                    oo = next((o for o in m["openings"] if o["id"] == s["opening"]), None)
+                    oo = next((o for o in all_openings if o["id"] == s["opening"]), None)
                     ok("阳台", f"{lv}F 阳台 {s['id']} 对应的外壳开口 {s['opening']} 存在且同层", oo is not None and oo["level"] == lv, s["opening"])
                     if oo is not None:
-                        rec = recess_poly(oo, fp)
+                        rec = recess_poly(oo, fp_lv)
                         diff = s["geom"].symmetric_difference(rec).area
                         ok("阳台", f"{lv}F 阳台 {s['id']} 和外壳阳台凹进重合", diff <= 0.25 * rec.area, f"差 {diff:.2f} m²")
         # facade balcony recesses must not eat into non-balcony interior spaces on this floor
-        for o in m["openings"]:
+        for o in all_openings:
             if o["level"] != lv or o.get("type") != "balcony":
                 continue
-            rec = recess_poly(o, fp)
+            rec = recess_poly(o, fp_lv)
             for s in fl["spaces"]:
                 if s.get("core") or s["kind"] in ("balcony", "void") or s.get("visible_only"):
                     continue
@@ -550,7 +637,7 @@ def check(spec, m, dec, srcs, plan_level):
             segs.append((d["id"], seg))
             on_a = seg.difference(sp[a]["geom"].boundary.buffer(tol)).length < 0.05
             if b == "outside":
-                on_b = seg.difference(fp.exterior.buffer(sh["wall_m"] + tol)).length < 0.05
+                on_b = seg.difference(fp_lv.exterior.buffer(sh["wall_m"] + tol)).length < 0.05
             elif b == "closed":
                 on_b = True
             else:
@@ -644,7 +731,7 @@ def check(spec, m, dec, srcs, plan_level):
 
     # ---- voids (multi-storey openings) ----
     route_spaces = {(p[0], p[1]) for p in rt["path"] if p != "outside" and p[0] != "core"}
-    roof_ids = {rb["id"]: rb for rb in sh.get("roof_boxes", [])}
+    roof_ids = {rb["id"]: rb for rb in sh.get("roof_boxes", []) + [r for t in sh.get("tiers", []) for r in t.get("roof_boxes", [])]}
     # void columns: (base level, top level, geometry, on route)
     columns = [(lv, s["void"].get("to_level", lv), s["geom"], (lv, s["id"]) in route_spaces)
                for lv, fl in m["floors"].items() for s in fl["spaces"] if s.get("void") and not s.get("core")]
@@ -788,7 +875,8 @@ def check(spec, m, dec, srcs, plan_level):
             fmt.check_cross(ok, f"堵路杂物 {o['id']}", o)
         if o["kind"] == "elevator":
             sh_poly = rbox(o["shaft"])
-            ok("物件", f"电梯 {o['id']} 井道贴着外墙或在楼内", sh_poly.distance(fp.exterior) <= 0.3 or fp.contains(sh_poly))
+            fps = [fp] + [t["fp"] for t in m.get("tiers", []) if t["fp"] is not None]
+            ok("物件", f"电梯 {o['id']} 井道贴着外墙或在楼内", any(p.distance(sh_poly) <= 0.3 or p.contains(sh_poly) for p in fps))
             for lv in o.get("stops", []):
                 ok("物件", f"电梯 {o['id']} 停靠的 {lv}F 存在", lv in stoi)
                 land = o.get("landings", {}).get(str(lv))
@@ -1081,6 +1169,24 @@ def export(spec, m, dec):
         "entrances": [{**e, "src": resolve_src(spec, e.get("src"))} for e in sh.get("entrances", [])],
         "facade_src": {f["edge"]: resolve_src(spec, f.get("src")) for f in sh["facades"]},
     }
+    if sh.get("tiers"):
+        shell["tiers"] = []
+        for t in m.get("tiers", []):
+            tr = t["raw"]
+            tedges = edges_of(t["fp"]) if t["fp"] is not None else []
+            shell["tiers"].append({
+                "id": t["id"],
+                "outline": t["outline"],
+                "levels": t["levels"],
+                "parapet_m": tr.get("parapet_m", sh["parapet_m"]),
+                "edges": [{"index": i, "from_m": [R(a[0]), R(a[1])], "to_m": [R(b[0]), R(b[1])], "len_m": R(math.dist(a, b)),
+                           "side": next((f["side"] for f in tr.get("facades", []) if f["edge"] == i), "")}
+                          for i, (a, b) in enumerate(tedges)],
+                "openings": t["openings"],
+                "roof_boxes": [{**rb, "src": resolve_src(spec, rb.get("src"))} for rb in tr.get("roof_boxes", [])],
+                "entrances": [{**e, "src": resolve_src(spec, e.get("src"))} for e in tr.get("entrances", [])],
+                "facade_src": {f["edge"]: resolve_src(spec, f.get("src")) for f in tr.get("facades", [])},
+            })
     floors = []
     void_cols = [(lv, s["void"]["to_level"], s["id"], s["geom"]) for lv, fl in m["floors"].items()
                  for s in fl["spaces"] if s.get("void") and s["void"].get("to_level")]
@@ -1093,7 +1199,8 @@ def export(spec, m, dec):
         through = [(sid, g) for b, t, sid, g in void_cols if b < lv <= t]
         built = [s["geom"] for s in fl["spaces"]]
         net = unary_union(built)
-        ring = unary_union([g.buffer(wall, join_style=2) for g in built] or [Polygon()]).difference(net).intersection(m["fp"].buffer(-sh["wall_m"] + 0.01))
+        fp_lv = m["fp_for"](lv)
+        ring = unary_union([g.buffer(wall, join_style=2) for g in built] or [Polygon()]).difference(net).intersection(fp_lv.buffer(-sh["wall_m"] + 0.01))
         # Above the base floor a void has no slab; the strip between it and a neighbouring space is a rail, not a wall.
         edges_out = []
         for sid, g in through:
@@ -1109,7 +1216,7 @@ def export(spec, m, dec):
                                       "line_m": [[R(x), R(y)] for x, y in ln.coords]})
         solids = [[[R(x), R(y)] for x, y in g.exterior.coords] for g in getattr(ring, "geoms", [ring]) if not g.is_empty and g.area > 0.01]
         el = stoi[lv]["elevation_m"]
-        floors.append({
+        fl_out = {
             "level": lv, "elevation_m": el, "elevation_u": U(el), "height_m": stoi[lv]["height_m"], "core_only": bool(fl.get("core_only")),
             "interior_wall_m": wall,
             "spaces": [{"id": s["id"], "kind": s["kind"], "use": s.get("use", ""), "core": bool(s.get("core")),
@@ -1135,7 +1242,10 @@ def export(spec, m, dec):
                                 "note": "这一层在此范围内没有楼板（下面的挑空贯通上来）"} for sid, g in through],
             "void_edges_m": edges_out,
             "route_m": [[R(x), R(y)] for x, y in fl.get("route_pts", [])],
-        })
+        }
+        if lv in m.get("tier_by_lv", {}):
+            fl_out["outline"] = m["tier_by_lv"][lv]["outline"]
+        floors.append(fl_out)
     cores = []
     for c in spec.get("cores", []):
         st = c.get("stair")
@@ -1149,8 +1259,9 @@ def export(spec, m, dec):
                              "convention": "双跑。楼层平台在 start_end 端，第一跑从楼层平台出发、靠 first_flight_side 一侧沿 run_axis 向另一端上到中间平台，"
                                            "第二跑靠另一侧折返回到上一层平台。flight_w、gap、tread、landing 为 Hammer 单位"}
         cores.append(item)
+    all_openings = m["openings"] + [o for t in m.get("tiers", []) for o in t["openings"]]
     stats = {
-        "facade_openings": len(m["openings"]),
+        "facade_openings": len(all_openings),
         "interior_spaces": sum(1 for fl in m["floors"].values() for s in fl["spaces"] if not s.get("core")),
         "closed_doors": sum(len(fl["closed_doors"]) for fl in m["floors"].values()),
         "doors": sum(len(fl["doors"]) for fl in m["floors"].values()),
@@ -1160,7 +1271,7 @@ def export(spec, m, dec):
         "fixtures": len(spec.get("fixtures", [])),
         "floors_with_interior": sorted(lv for lv, fl in m["floors"].items() if not fl.get("core_only")),
         "floors_stair_only": sorted(lv for lv, fl in m["floors"].items() if fl.get("core_only")),
-        "openings_access": {k: sum(1 for o in m["openings"] if o.get("access") == k) for k in ("walk", "view", "none")},
+        "openings_access": {k: sum(1 for o in all_openings if o.get("access") == k) for k in ("walk", "view", "none")},
         "brushside_estimate": m.get("estimate"),
     }
     return {

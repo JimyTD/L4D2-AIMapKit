@@ -35,7 +35,7 @@
 ```
 
 - 继承写入关的外壳、坐标、层高和全部内部；不能写 `shell`、`frame`、`frames`、`outline`、`storeys`、`storeys_src`、`slab_m`、`module`、`grade`、`parts`。外壳要改，找写入关。
-- `floors` 按楼层合并：空间、门、关着的门按 `id` 新增或替换；新楼层直接加。`cores`、`fixtures`、`atmosphere`、`interiors` 按 `id` 合并。`remove` 去掉写入关的元素（比如本关要打开的那扇关着的门）。
+- `floors` 按楼层合并：空间、门、关着的门按 `id` 新增或替换；新楼层直接加。`cores`、`fixtures`、`atmosphere`、`interiors` 按 `id` 合并。`remove` 去掉写入关的元素（比如本关要打开的那扇关着的门）；若去掉了外门，对应 `shell.entrances` 自动移除 `door`/`to` 并置 `state: "blocked"`；继承 `cores[].doors` 中 `id` 或 `to` 被去掉的门同步过滤；被抽空的继承楼层自动移除。
 - `objects`、`route`、`plan_refs`、`plan_deviations`、`questions` 只写本关的，不继承。
 - 核验和生成都读合并后的结果；扩展文件是本关的拍板单元，不影响写入关的拍板和写入关的 `spec.json`。
 - 写入关的文件以后改了，扩展文件的核验会过期，`kit status` 会提示重跑。
@@ -49,6 +49,7 @@
 | `facades` | 每段外墙一条：`edge`（轮廓的第几条边，从 0 起）、`side`、`len_m`、`runs`（`{"s": [起, 止], "unit", "count", "levels"}`；`unit: "blank"` 表示实墙）、`src` |
 | `roof_boxes` | 出屋面小屋：`{"id", "rect": [u0, v0, u1, v1], "h_m", "src"}` |
 | `entrances` | 出入口：`{"id", "edge", "level", "s", "w_m", "h_m", "steps": {"count", "riser_m"}, "door": 内部门 id, "to", "src"}`。没有内部的出入口写 `"state": "locked"` |
+| `tiers` | 可选：退台/分段外轮廓列表 `[{"id", "outline", "levels": [...], "parapet_m", "facades", "entrances", "roof_boxes"}]`。`levels` 互不重叠；主 `outline` 与主 `shell` 负责其余楼层，内部空间/外墙门按各自楼层轮廓核验 |
 
 外壳开口怎么做由脚本推出，写进搭建数据的 `access` 字段：`walk` 表示挖开，后面是能走的阳台；`view` 表示挖开装玻璃，后面有内部空间；`none` 表示画在立面贴图上、不挖。这个字段不手写，要改就改内部空间。
 

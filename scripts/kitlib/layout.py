@@ -31,19 +31,27 @@ def entrance_points(b, shift=(0, 0)):
     """Level-world position of each shell entrance (after the layout shift), and a point 1.2 m outside it."""
     fr = level_frame(b, shift=shift)
     out = []
-    for e in b["shell"]["entrances"]:
-        ed = b["shell"]["edges"][e["edge"]]
-        (x0, y0), (x1, y1) = ed["from_m"], ed["to_m"]
-        L = ed["len_m"]
-        d = ((x1 - x0) / L, (y1 - y0) / L)
-        p = (x0 + d[0] * e["s"], y0 + d[1] * e["s"])
-        # ring is clockwise in local frame: outward normal is to the left of travel
-        n = (-d[1], d[0])
-        poly = Polygon([(s["from_m"][0], s["from_m"][1]) for s in b["shell"]["edges"]])
-        q = (p[0] + n[0] * 1.2, p[1] + n[1] * 1.2)
-        if poly.contains(Point(q)):
-            q = (p[0] - n[0] * 1.2, p[1] - n[1] * 1.2)
-        out.append((e, fr.xy(*p), fr.xy(*q)))
+    parts = [(b["shell"]["entrances"], b["shell"]["edges"])]
+    for t in b["shell"].get("tiers", []):
+        parts.append((t.get("entrances", []), t.get("edges", [])))
+    for entrances, edges in parts:
+        if not edges:
+            continue
+        poly = Polygon([(s["from_m"][0], s["from_m"][1]) for s in edges])
+        for e in entrances:
+            if not e.get("door") and e.get("state") in ("locked", "blocked"):
+                continue
+            ed = edges[e["edge"]]
+            (x0, y0), (x1, y1) = ed["from_m"], ed["to_m"]
+            L = ed["len_m"]
+            d = ((x1 - x0) / L, (y1 - y0) / L)
+            p = (x0 + d[0] * e["s"], y0 + d[1] * e["s"])
+            # ring is clockwise in local frame: outward normal is to the left of travel
+            n = (-d[1], d[0])
+            q = (p[0] + n[0] * 1.2, p[1] + n[1] * 1.2)
+            if poly.contains(Point(q)):
+                q = (p[0] - n[0] * 1.2, p[1] - n[1] * 1.2)
+            out.append((e, fr.xy(*p), fr.xy(*q)))
     return out
 
 
@@ -84,13 +92,7 @@ def check(spec, dec, srcs):
         for g in sd["ground"]:
             ground.append((sid, g, unary_union([gpoly(p) for p in g["polys"]])))
 
-    def ground_at(pt):
-        hits = [(z(zone, *pt), f"{sid}/{zone['id']}") for sid, zone, g in ground if g.buffer(0.05).contains(Point(pt))]
-        if hits:
-            return max(hits)
-        return (spec["default_ground_m"], "未设计区域（default_ground_m）")
-
-    placed, shapes, ents = [], [], []
+    placed, slices, all_geoms, ents = [], [], [], []
     for b in spec["structures"]:
         p = root() / b["file"]
         bj = p.with_suffix("").with_suffix(".build.json")
@@ -104,24 +106,74 @@ def check(spec, dec, srcs):
         geom = bmap[data["outline"]].geom
         if sxy != (0, 0):
             geom = translate(geom, *sxy)
-        shapes.append((b["id"], geom))
         z0 = b["z0_m"]
+        stoi = {s["level"]: s for s in data.get("storeys", [])}
+
+        def z_range(levels):
+            sts = [stoi[lv] for lv in levels if lv in stoi]
+            if not sts:
+                return (z0, z0)
+            return (z0 + min(s["elevation_m"] for s in sts), z0 + max(s["elevation_m"] + s["height_m"] for s in sts))
+
+        tiers = data.get("shell", {}).get("tiers", [])
+        if tiers:
+            tier_lvs = {lv for t in tiers for lv in t.get("levels", [])}
+            main_lvs = [lv for lv in stoi if lv not in tier_lvs]
+            if main_lvs:
+                zlo, zhi = z_range(main_lvs)
+                slices.append((b["id"], b["id"], geom, zlo, zhi))
+                all_geoms.append(geom)
+            for t in tiers:
+                tgeom = bmap[t["outline"]].geom
+                if sxy != (0, 0):
+                    tgeom = translate(tgeom, *sxy)
+                tzlo, tzhi = z_range(t.get("levels", []))
+                slices.append((b["id"], f"{b['id']}({t['id']})", tgeom, tzlo, tzhi))
+                all_geoms.append(tgeom)
+        else:
+            zlo, zhi = z_range(list(stoi))
+            slices.append((b["id"], b["id"], geom, zlo, zhi))
+            all_geoms.append(geom)
+        placed.append((b, data))
+
+    def ground_at(pt, floor_z, self_bid):
+        pt_obj = Point(pt)
+        all_hits = [(z(zone, *pt), f"{sid}/{zone['id']}") for sid, zone, g in ground if g.buffer(0.05).contains(pt_obj)]
+        low_hits = [h for h in all_hits if h[0] <= floor_z + 0.05]
+        if low_hits:
+            return max(low_hits)
+        roof_hits = [(zhi, f"{lbl} 顶面") for bid, lbl, sg, _, zhi in slices
+                     if bid != self_bid and zhi <= floor_z + 0.05 and sg.buffer(0.05).contains(pt_obj)]
+        if roof_hits:
+            return max(roof_hits)
+        if all_hits:
+            return max(all_hits)
+        return (spec["default_ground_m"], "未设计区域（default_ground_m）")
+
+    for b, data in placed:
+        sxy = layout_shift(b)
+        z0 = b["z0_m"]
+        stoi = {s["level"]: s for s in data.get("storeys", [])}
         for e, door, outside in entrance_points(data, sxy):
-            ge, gname = ground_at(outside)
+            lv = e.get("level", 1)
+            floor_z = z0 + stoi.get(lv, {}).get("elevation_m", 0.0)
+            ge, gname = ground_at(outside, floor_z, b["id"])
             steps = e.get("steps", {"count": 0, "riser_m": 0})
             top = ge + steps["count"] * steps["riser_m"]
-            ok("标高", f"{b['id']} 出入口 {e['id']}：门外地面 {ge:.2f} m（{gname}）+ {steps['count']} 级 × {steps['riser_m']} m = 1F {z0:.2f} m",
-               abs(top - z0) <= 0.01, f"差 {top - z0:+.2f} m")
+            ok("标高", f"{b['id']} 出入口 {e['id']}：门外地面 {ge:.2f} m（{gname}）+ {steps['count']} 级 × {steps['riser_m']} m = {lv}F {floor_z:.2f} m",
+               abs(top - floor_z) <= 0.01, f"差 {top - floor_z:+.2f} m")
             ents.append({"building": b["id"], "entrance": e["id"], "at_m": [round(door[0], 2), round(door[1], 2)],
-                         "ground_m": ge, "ground_from": gname, "steps": steps, "floor_m": z0, "ok": abs(top - z0) <= 0.01})
+                         "ground_m": ge, "ground_from": gname, "steps": steps, "floor_m": round(floor_z, 3), "ok": abs(top - floor_z) <= 0.01})
             if steps["count"]:
                 ok("标高", f"{b['id']} 出入口 {e['id']} 台阶高 ≤ {dec['step_max']} 单位", m2u(steps["riser_m"]) <= dec["step_max"], f"{m2u(steps['riser_m']):.1f} 单位")
-        placed.append((b, data))
-    for i, (a, ga) in enumerate(shapes):
-        for c, gc in shapes[i + 1:]:
-            ok("总图", f"{a} 与 {c} 不重叠", ga.intersection(gc).area < 0.5)
+    for i, (bid_a, lbl_a, ga, zlo_a, zhi_a) in enumerate(slices):
+        for bid_c, lbl_c, gc, zlo_c, zhi_c in slices[i + 1:]:
+            if bid_a == bid_c:
+                continue
+            if not (zhi_a <= zlo_c + 0.02 or zhi_c <= zlo_a + 0.02):
+                ok("总图", f"{lbl_a} 与 {lbl_c} 不重叠", ga.intersection(gc).area < 0.5)
 
-    allg = unary_union([g for _, g in shapes] + [Polygon(sd["area"]) for sd in sites.values()])
+    allg = unary_union(all_geoms + [Polygon(sd["area"]) for sd in sites.values()])
     ox, oy = spec["origin_m"]
     x0, y0, x1, y1 = allg.bounds
     lim = COORD_MAX_U - dec["map_margin_u"]

@@ -6,7 +6,7 @@
 |---|---|
 | `id`、`level`、`title` | id；关号；标题 |
 | `area` | 可玩范围多边形，顶点顺序就是边界顺序 |
-| `structures` | 范围内和看得到的每个结构体：`{"outline", "name", "grade", "file" 或 "pending", "note", "src"}`；`远景` 级要写 `height_m` 和 `look` |
+| `structures` | 范围内和看得到的每个结构体：`{"outline", "name", "grade", "file" 或 "pending", "note", "src"}`；`远景` 级要写 `height_m` 和 `look`。可选 `"under_area": true`（位于本开放区标高之下的基座/底座）或 `"over_area": true`（悬挑在本开放区上方的挑台/连廊），排除地面扣除与连通阻挡；`file` 含 `shell.tiers` 时匹配主轮廓或任一 tier 轮廓 |
 | `ground` | 地面分区：`{"id", "surface": 项目 ground_types 里的 id, "polys": [环 或 {"shell", "holes"}], "src", ...}`，铺满范围内结构体以外的地面。标高见下文。 |
 | `fixtures` | 同结构体的第 2 档构件，不写 `level`、`in` |
 | `atmosphere` | 同结构体；`scope` 写 `["area"]` 表示整段 |

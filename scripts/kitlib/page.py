@@ -74,6 +74,18 @@ def main(level_dir: Path):
                               "poly": [[round(x, 2), round(y, 2)] for x, y in geo.exterior.coords],
                               "c": [round(geo.representative_point().x, 2), round(geo.representative_point().y, 2)], "page": True, "check": c})
             graded[spec["outline"]] = True
+            for t in spec.get("shell", {}).get("tiers", []):
+                tout = t.get("outline")
+                if tout in bmap and tout not in graded:
+                    tgeo = bmap[tout].geom
+                    if shifts[pid] != (0, 0):
+                        tgeo = translate(tgeo, *shifts[pid])
+                    graded[tout] = True
+                    buildings.append({"id": f"{pid}:{t.get('id', tout)}", "name": f"{spec['name']}（{t.get('id', '基座')}）",
+                                      "short": short(spec["name"], pre), "grade": spec.get("grade", "可进入"),
+                                      "poly": [[round(x, 2), round(y, 2)] for x, y in tgeo.exterior.coords],
+                                      "c": [round(tgeo.representative_point().x, 2), round(tgeo.representative_point().y, 2)],
+                                      "page": True, "check": c})
             for e in spec.get("interiors", []):
                 sp = e.get("space") or ["?", "?"]
                 where = f"{spec['name']} " + (f"楼梯间 {sp[1]}" if sp[0] == "core" else f"{sp[0]}F {sp[1]}")

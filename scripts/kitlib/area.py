@@ -326,7 +326,12 @@ def check(spec, world, dec, srcs, plan_level):
             )
             ok("地面", f"地面类型 {gdef['id']} hazard 写法合法（trigger、damage > 0、damagetype）", hz_ok,
                json.dumps(hz, ensure_ascii=False))
-    footprints = unary_union([b.geom for b in world.buildings if b.geom.geom_type == "Polygon" and b.geom.intersects(area)])
+    def _exclude_building(bid):
+        g = graded.get(bid, {})
+        return g.get("grade") == "省略" or g.get("under_area") is True or g.get("over_area") is True
+
+    footprints = unary_union([b.geom for b in world.buildings
+                              if b.geom.geom_type == "Polygon" and b.geom.intersects(area) and not _exclude_building(b.id)])
     open_ground = area.difference(footprints)
     gpolys = []
     for gz in spec.get("ground", []):
@@ -343,7 +348,7 @@ def check(spec, world, dec, srcs, plan_level):
     check_slopes(ok, gpolys, dec)
     worst = max((a[1].intersection(b[1]).area for i, a in enumerate(gpolys) for b in gpolys[i + 1:]), default=0)
     ok("地面", "地面分区互不重叠", worst < 1.0, f"{worst:.1f} m²")
-    cover = unary_union([g for _, g in gpolys]).intersection(open_ground).area / open_ground.area if gpolys else 0
+    cover = 1.0 if open_ground.area < 1e-3 else (unary_union([g for _, g in gpolys]).intersection(open_ground).area / open_ground.area if gpolys else 0)
     ok("地面", "地面分区铺满楼以外的地面（≥ 95%）", cover >= 0.95, f"{cover:.1%}")
 
     # ---- fixtures (tier 2) ----
@@ -376,7 +381,8 @@ def check(spec, world, dec, srcs, plan_level):
     xs = x0 + (np.arange(int((x1 - x0) / RASTER) + 1) + 0.5) * RASTER
     ys = y0 + (np.arange(int((y1 - y0) / RASTER) + 1) + 0.5) * RASTER
     gx, gy = np.meshgrid(xs, ys)
-    walls = [b.geom for b in world.buildings if b.geom.geom_type == "Polygon" and b.geom.intersects(big)]
+    walls = [b.geom for b in world.buildings
+             if b.geom.geom_type == "Polygon" and b.geom.intersects(big) and not _exclude_building(b.id)]
     # thin solids must be at least ~1.2 cells thick or the raster steps through them
     walls += [LineString(bl["line"]).buffer(max(bl.get("width_m", 0.6) / 2, 0.6), cap_style=2) for bl in spec["blockers"]]
     walls += [LineString([s["from"], s["to"]]).buffer(0.6) for s in segs if s["kind"] == "barrier"]
