@@ -13,12 +13,13 @@ import sys
 from pathlib import Path
 
 from shapely.geometry import LineString, Point, Polygon
+from shapely.affinity import translate
 from shapely.ops import unary_union
 
 import imagery
 from geo import load
 from project import KIT, decision_items, plan_level, root
-from structure import Frame, load_spec
+from structure import layout_shift, level_frame, load_spec
 
 BUILD_PATH_KEYS = ("route_m",)
 
@@ -48,6 +49,7 @@ def main(level_dir: Path):
     pages, checks, buildings, sites, objects, items, devs, questions, routes, spawns = {}, [], [], [], [], [], [], [], [], []
     interiors = []
     files = [(b["id"], root() / b["file"], "structure") for b in lay["structures"]] + [(s["id"], root() / s["file"], "area") for s in lay["areas"]]
+    shifts = {b["id"]: layout_shift(b) for b in lay["structures"]}
     graded = {}
     for pid, src, kind in files:
         stem = src.with_suffix("")
@@ -64,8 +66,10 @@ def main(level_dir: Path):
             questions.append({**q, "owner": pid})
         if kind == "structure":
             bj = rd(Path(str(stem) + ".build.json"))
-            fr = Frame(tuple(spec["frame"]["origin"]), spec["frame"]["u_angle_deg"])
+            fr = level_frame(spec, shift=shifts[pid])
             geo = bmap[spec["outline"]].geom
+            if shifts[pid] != (0, 0):
+                geo = translate(geo, *shifts[pid])
             buildings.append({"id": pid, "name": spec["name"], "short": short(spec["name"], pre), "grade": spec.get("grade", "可进入"),
                               "poly": [[round(x, 2), round(y, 2)] for x, y in geo.exterior.coords],
                               "c": [round(geo.representative_point().x, 2), round(geo.representative_point().y, 2)], "page": True, "check": c})
@@ -79,11 +83,7 @@ def main(level_dir: Path):
                     routes.append({"pts": [[round(v, 2) for v in fr.xy(*p)] for p in fl["route_m"]], "indoor": True})
             for o in spec.get("objects", []):
                 at = o.get("at")
-                if o.get("frame"):
-                    f = spec["frames"][o["frame"]]
-                    w = Frame(tuple(f["origin"]), f["u_angle_deg"]).xy(*at)
-                else:
-                    w = fr.xy(*at)
+                w = level_frame(spec, o.get("frame"), shifts[pid]).xy(*at)
                 add_object(objects, items, pid, o, w, f"{spec['name']} {o['level']}F {o['in']}")
         else:
             area = spec["area"]

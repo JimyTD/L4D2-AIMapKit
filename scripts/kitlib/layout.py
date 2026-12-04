@@ -18,17 +18,18 @@ import sys
 from pathlib import Path
 
 from shapely.geometry import Point, Polygon
+from shapely.affinity import translate
 from shapely.ops import unary_union
 
 from area import gpoly
 from geo import load
 from project import COORD_MAX_U, decisions, decisions_stamp, root, sources
-from structure import Frame, m2u
+from structure import layout_shift, level_frame, m2u
 
 
-def entrance_points(b):
-    """World position of each shell entrance, and a point 1.2 m outside it."""
-    fr = Frame(tuple(b["frame"]["origin"]), b["frame"]["u_angle_deg"])
+def entrance_points(b, shift=(0, 0)):
+    """Level-world position of each shell entrance (after the layout shift), and a point 1.2 m outside it."""
+    fr = level_frame(b, shift=shift)
     out = []
     for e in b["shell"]["entrances"]:
         ed = b["shell"]["edges"][e["edge"]]
@@ -99,10 +100,13 @@ def check(spec, dec, srcs):
         data = json.loads(bj.read_text(encoding="utf-8"))
         shift = b.get("shift_m", [0, 0])
         ok("结构体", f"{b['id']} 不压缩时位置就是真实位置", comp.get("used") or shift == [0, 0], str(shift))
+        sxy = layout_shift(b)
         geom = bmap[data["outline"]].geom
+        if sxy != (0, 0):
+            geom = translate(geom, *sxy)
         shapes.append((b["id"], geom))
         z0 = b["z0_m"]
-        for e, door, outside in entrance_points(data):
+        for e, door, outside in entrance_points(data, sxy):
             ge, gname = ground_at(outside)
             steps = e.get("steps", {"count": 0, "riser_m": 0})
             top = ge + steps["count"] * steps["riser_m"]

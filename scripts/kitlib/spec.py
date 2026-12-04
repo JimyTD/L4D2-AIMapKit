@@ -36,7 +36,7 @@ from shapely.geometry import Point, Polygon
 from project import COORD_MAX_U, KitError, decision_items, decisions, decisions_stamp, plan, plan_level, root
 from project import level_dir as ldir
 from fmt import BIG_EVENT_TYPES, supply_counts_design, supply_req_label, vehicle_events
-from structure import Frame, base_file, load_spec, plan_refs_valid
+from structure import base_file, layout_shift, level_frame, load_spec, plan_refs_valid
 
 
 def rd(p):
@@ -51,10 +51,9 @@ def check_path(src):
     return Path(str(Path(src).with_suffix("")) + ".check.json")
 
 
-def door_world(spec, door):
-    """World point of a door in a building spec (main frame or sub-frame)."""
-    fr = spec["frames"][door["frame"]] if door.get("frame") else spec["frame"]
-    return Frame(tuple(fr["origin"]), fr["u_angle_deg"]).xy(*door["at"])
+def door_world(spec, door, shift=(0, 0)):
+    """Level-world point of a door in a building spec (main frame or sub-frame), after the layout shift."""
+    return level_frame(spec, door.get("frame"), shift).xy(*door["at"])
 
 
 def run(level_dir: Path):
@@ -67,6 +66,7 @@ def run(level_dir: Path):
 
     lay = rd(level_dir / "layout.json")
     level = lay["level"]
+    shifts = {b["id"]: layout_shift(b) for b in lay["structures"]}
     dec = decisions()
     _, lvl = plan_level(level)
     events = rd(level_dir / "events.json")["events"] if (level_dir / "events.json").exists() else []
@@ -117,7 +117,7 @@ def run(level_dir: Path):
         for fl in b.get("floors", []):
             for d in fl.get("doors", []):
                 if "outside" in d["between"]:
-                    doors[(bid, d["id"])] = {"at": door_world(b, d), "state": d["state"], "level": fl["level"]}
+                    doors[(bid, d["id"])] = {"at": door_world(b, d, shifts[bid]), "state": d["state"], "level": fl["level"]}
     # ---- links resolve; every outside door is covered by a site or is the end room
     link_of = {}
     for sid, s in sites.items():
@@ -252,7 +252,7 @@ def run(level_dir: Path):
         # structure spaces as project-coordinate polygons (to locate objects in a room or open-area safe room)
         sp_polys = {}
         for bid, b in blds.items():
-            fr = Frame(tuple(b["frame"]["origin"]), b["frame"]["u_angle_deg"])
+            fr = level_frame(b, shift=shifts[bid])
             for fl in built[bid].get("floors", []):
                 for sp in fl.get("spaces", []):
                     pts = sp.get("poly_m") or ([(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])] for r in (sp.get("rects_m") or [])[:1])
@@ -264,12 +264,10 @@ def run(level_dir: Path):
         for pid, s in src.items():
             if pid in blds:
                 b = blds[pid]
-                main_fr = Frame(tuple(b["frame"]["origin"]), b["frame"]["u_angle_deg"])
                 for o in s.get("objects", []):
                     if o.get("kind") != "item_spawn":
                         continue
-                    fr = Frame(tuple(b["frames"][o["frame"]]["origin"]), b["frames"][o["frame"]]["u_angle_deg"]) if o.get("frame") else main_fr
-                    wx, wy = fr.xy(*o["at"])
+                    wx, wy = level_frame(b, o.get("frame"), shifts[pid]).xy(*o["at"])
                     supply_objs.append({"pid": pid, "obj": o, "pt": Point(wx, wy), "space": (pid, o.get("level"), o.get("in"))})
             else:
                 for o in s.get("objects", []):
@@ -297,6 +295,7 @@ def run(level_dir: Path):
                 bid = next((b_id for b_id, b in blds.items() if b["outline"] == room["outline"]), None)
                 sp_key = None
                 if bid:
+                    pt = Point(room["room"][0] + shifts[bid][0], room["room"][1] + shifts[bid][1])
                     # 1. explicit room:<rid> tag on a saferoom_door in that structure
                     ref_tag = f"room:{rid}"
                     ref_ids = {r["at"] for r in src[bid].get("plan_refs", []) if r.get("ref") == ref_tag}
@@ -329,11 +328,9 @@ def run(level_dir: Path):
             ev_pts = {}
             for pid, s in src.items():
                 is_b = pid in blds
-                main_fr = Frame(tuple(blds[pid]["frame"]["origin"]), blds[pid]["frame"]["u_angle_deg"]) if is_b else None
                 for o in s.get("objects", []):
                     if is_b:
-                        fr = Frame(tuple(blds[pid]["frames"][o["frame"]]["origin"]), blds[pid]["frames"][o["frame"]]["u_angle_deg"]) if o.get("frame") else main_fr
-                        pt = Point(fr.xy(*o["at"]))
+                        pt = Point(level_frame(blds[pid], o.get("frame"), shifts[pid]).xy(*o["at"]))
                     else:
                         pt = Point(o["at"])
                     for ev in o.get("fires", []):
