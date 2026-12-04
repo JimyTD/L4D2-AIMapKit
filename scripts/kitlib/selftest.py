@@ -736,6 +736,16 @@ def verify_samples(only=None) -> int:
                 ok = not miss and not hit and res["passed"]
                 print(("OK   " if ok else "FAIL ") + f"kit verify 样本 {name}（{what}）：{'、'.join(run['pending'])} 标为待完整编译"
                       + ("" if ok else f"：状态 {[(c, st.get(c)) for c in run['pending']]}，报出 {hit}，passed {res['passed']}"))
+            elif run.get("coverage_incomplete"):
+                want = run["coverage_incomplete"]
+                hit = sorted({f["check"] for f in res["findings"]} & set(run.get("absent", [])))
+                miss = [cid for cid in want if cid not in res.get("static_uncovered", [])]
+                ok = (res["passed"] is True and res.get("coverage_complete") is False and not miss
+                      and not hit and res["fail"] == 0)
+                print(("OK   " if ok else "FAIL ") + f"kit verify 样本 {name}（{what}）passed 为 true、覆盖未完成 "
+                      + "、".join(want) + "、不报 " + "、".join(run.get("absent", []))
+                      + ("" if ok else f"：passed {res['passed']}，coverage_complete {res.get('coverage_complete')}，"
+                         f"static_uncovered {res.get('static_uncovered')}，报出 {hit}，fail {res['fail']}"))
             elif run.get("absent"):
                 hit = sorted({f["check"] for f in res["findings"]} & set(run["absent"]))
                 ok = not hit
@@ -794,14 +804,19 @@ def release_samples(only=None) -> int:
     bad = 0
     import time as _t
 
-    def pack(proj, muts, step1="G4", full1=True):
+    def pack(proj, muts, step1="G4", full1=True, uncover=False):
         """Build every level first (the changelevel checks look at the next map), then for each: quick compile, kit
-        verify --build quick, full compile of the same VMF, kit verify --build full. Returns an error text or None."""
+        verify --build quick, full compile of the same VMF, kit verify --build full. Returns an error text or None.
+        uncover: leave one design object statically uncovered (P7) without any content error."""
         bsps = {}
         for n, mut in muts.items():
             ld = proj / "design" / "detail" / f"L{n:02d}"
             ld.mkdir(parents=True, exist_ok=True)
             vsamples.design(ld, n)
+        if uncover:
+            # one design object with face_deg, no prop in the map, no front axis in work/models.json: P7 stays
+            # statically uncovered without any content error
+            edit(proj, f"{L}/spec.json", lambda spec: vsamples.sample_design("full_after_quick_uncovered", spec))
         _t.sleep(1.1)
         for n, mut in muts.items():
             bsps[n] = vsamples.build(proj, f"L{n}", mut, vbsp, G, level=n)
@@ -852,6 +867,9 @@ def release_samples(only=None) -> int:
                 args = ["--dry-run"]
             elif name == "verify_quick_only":
                 err = pack(proj, two, full1=False)
+                args = ["--dry-run"]
+            elif name == "verify_uncovered":
+                err = pack(proj, two, step1="G6", uncover=True)
                 args = ["--dry-run"]
             if err:
                 print(f"FAIL kit release 样本 {name}：准备地图时出错：{err}")

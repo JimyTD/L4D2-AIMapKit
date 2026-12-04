@@ -410,6 +410,12 @@ def full_after_quick(m):
     the same VMF."""
 
 
+def full_after_quick_uncovered(m):
+    """Marker only: like full_after_quick, but the design declares a face_deg object whose model front axis is not in
+    work/models.json, so P7 stays statically uncovered. The quick compile has no content error, so `passed` is true
+    while `coverage_complete` is false; C7 must not report and the full compile must still pass."""
+
+
 def fast_called_full(m):
     """Marker only: the runner compiles with vvis -fast and vrad -fast and runs kit verify --build full."""
 
@@ -586,6 +592,8 @@ SAMPLES = [
     ("no_dressing", "快速编译不带摆件：地图里一个模型都没有", no_dressing, ["Q2"]),
     ("full_without_quick", "没在快速档上过 kit verify 就完整编译", full_without_quick, ["C7"]),
     ("full_after_quick", "（应通过）同一份 VMF 先快速档过了，再完整编译", full_after_quick, []),
+    ("full_after_quick_uncovered", "（应通过）快速档内容 0 错但静态未覆盖，完整编译 C7 不报、passed 为 true、覆盖未完成",
+     None, []),
     ("fast_called_full", "快速编译的图当完整编译交", fast_called_full, ["C6"]),
     ("quick_pending", "（不报 G1、X1）快速档上补丁数、可见比例待完整编译", quick_pending, []),
     ("missing_supply", "设计写了起点安全屋主武器，地图里没放对应的武器刷点", missing_supply, ["S1"]),
@@ -650,6 +658,8 @@ RUN = {
     "no_dressing": {"args": ["--step", "G6", "--build", "quick"], "compile": "quick"},
     "full_without_quick": {"args": ["--step", "G6", "--build", "full"], "compile": "full"},
     "full_after_quick": {"args": ["--step", "G6", "--build", "full"], "compile": "full", "quick_first": True},
+    "full_after_quick_uncovered": {"args": ["--step", "G6", "--build", "full"], "compile": "full", "quick_first": True,
+                                   "coverage_incomplete": ["P7"], "absent": ["C7"]},
     "fast_called_full": {"args": ["--step", "G6", "--build", "full"], "compile": "quick"},
     "quick_pending": {"args": ["--step", "G7", "--only", "light,vis", "--set", "vrad_patch_max=1", "--set", "vis_ratio_max=0.01"],
                       "compile": "quick", "absent": ["G1", "X1"], "pending": ["G1", "X1"]},
@@ -684,6 +694,11 @@ def sample_design(name, spec):
         if name != "facing_only_wrong":
             obj["yaw_deg"] = 0
         st["data"]["objects"].append(obj)
+    if name == "full_after_quick_uncovered":
+        # a design object with face_deg but no prop in the map and no front axis in work/models.json: P7 stays
+        # statically uncovered without changing any wall
+        spec["structures"][0]["data"]["objects"].append(
+            {"id": "o_face", "level": 1, "kind": "prop", "at": [16.47, 5.16], "face_deg": 60})
 
 
 def sample_work(name, proj):
@@ -755,6 +770,7 @@ RELEASE = [
     ("map_after_verify", "kit verify 之后地图又编译过", "A1"),
     ("verify_too_early", "只跑到 G3 的检查就发布", "A1"),
     ("verify_quick_only", "只在快速档上跑过 kit verify", "A1"),
+    ("verify_uncovered", "完整编译通过了，但静态覆盖没做完（有对象没覆盖）：不能按技术通过发布", "A1"),
 ]
 
 
