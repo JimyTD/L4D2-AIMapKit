@@ -1688,9 +1688,9 @@ def build_region(design, c):
                 if not boundary.is_valid or boundary.is_empty or not ground:
                     raise ValueError("缺有效开放区边界或明确可走的 ground")
                 walkable = unary_union(ground).intersection(boundary)
-                # Bound this extension to 150k XY columns (12u grid); no whole-map fallback.
-                if walkable.is_empty or walkable.area / Walker.GRID ** 2 > 150000:
-                    raise ValueError("可走 ground 为空或超过物件范围扩展的 150000 网格列支持上限")
+                # Bound this extension to 250k XY columns (12u grid); no whole-map fallback.
+                if walkable.is_empty or walkable.area / Walker.GRID ** 2 > 250000:
+                    raise ValueError("可走 ground 为空或超过物件范围扩展的 250000 网格列支持上限")
                 parts.append(walkable)
             except (ValueError, KeyError, TypeError, shapely.errors.GEOSException) as exc:
                 for key in keys:
@@ -2389,10 +2389,11 @@ def check_interact(c, md, design, W, reach, sim, graph):
     rep = c.rep
     if not any(e["classname"].lower().startswith(("prop_door", "func_door")) and int(e["spawnflags"] or 0) & 2048 for e in md.ents):
         rep.inapplicable("I2", "完整 BSP 实体母表没有开局锁定的门")
+    uncovered_i1 = {r.get("object") for r in rep.coverage.get("I1", []) if r.get("state") == "unsupported"}
     for key, owner, o, p, lv in design.objects():
         if not needs_use(o):
             continue
-        rep.ran("I1")
+        rep.object_checked("I1", key)
         use = [e for e in element_ents(md, owner, o["id"]) if e["classname"].lower() in USABLE]
         if not use:
             near = [e for e in md.ents if e["classname"].lower() in USABLE and p is not None and np.linalg.norm(vmap_vec(e["origin"]) - p) < 256]
@@ -2401,6 +2402,10 @@ def check_interact(c, md, design, W, reach, sim, graph):
                     "kit verify 靠名字把地图和设计对上；对不上就查不了它按不按得到、触发的对不对。", "做出按钮并按 references/verify.md 的命名约定命名。", key=key, where=p)
             continue
         if all(use_from(W, md, e, reach) is None for e in use):
+            # If the area's walkable search domain was not covered, inability to reach/use from the partial
+            # search domain cannot prove an in-map failure; keep the object conservatively uncovered only.
+            if key in uncovered_i1:
+                continue
             e = use[0]
             lo, hi = ent_box(md, e)
             near = []
