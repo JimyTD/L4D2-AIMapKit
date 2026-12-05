@@ -104,10 +104,13 @@ function show(kind,o){
  if(kind==='closed'){rows.push(['类型','关着的门（门后不建）'],['所在走廊',o.on],['门牌',o.label||'—'],['中心',`u ${o.center_m[0]}，v ${o.center_m[1]} m`],['尺寸',`${o.width_m} × ${o.height_m} m = ${U(o.width_m)} × ${U(o.height_m)} 单位`],['依据',srcHtml(o.src)]);}
  if(kind==='obj'){rows.push(['类型',o.kind+(o.easter_egg?'（彩蛋）':'')],['所在空间',o.level+'F '+o.in],['位置',`u ${o.at[0]}，v ${o.at[1]} m，朝向 ${o.yaw_deg}°`],['尺寸',o.size_m.join(' × ')+' m'],['玩家怎么用',o.what],['刷什么',(o.items||[]).map(i=>i.entity+' × '+i.count+(i.options?'（'+i.options+'）':'')).join('<br>')+(o.pick?'<br>只刷其中 '+o.pick+' 种':'')||'—'],['触发事件',(o.fires||[]).join('、')||(o.opened_by?'由 '+o.opened_by+' 打开':'')||(o.when?'出现时机 '+o.when:'')||'—'],['规划条目',(o.plan||[]).join('、')||'—'],['依据',srcHtml(o.src)]);}
  if(kind==='fix'){rows.push(['类型','构件·'+o.kind],['所在空间',o.level+'F '+o.in],['位置',`u ${o.at_m[0]}，v ${o.at_m[1]} m，朝向 ${o.yaw_deg}°`],['尺寸',o.size_m.join(' × ')+' m = '+o.size_u.join(' × ')+' 单位'],['挡路',o.blocks?'是':'否'],['看穿',o.see_through?'能':'不能'],['能翻',o.vault?'能':'不能'],['说明',o.what],['依据',srcHtml(o.src)]);}
- if(kind==='core'){const s=o.stair;rows.push(['类型','楼梯'],['范围',`u ${o.rect_m[0]}–${o.rect_m[2]}，v ${o.rect_m[1]}–${o.rect_m[3]} m`],['楼层',o.levels.join('、')+'F']);
-  rows.push(['建模深度',o.depth==='full'?'完整（会走）':'只建可见段（'+o.levels.join('、')+'F）']);
-  if(s)rows.push(['约定',`梯段沿 ${s.run_axis}；楼层平台在 ${s.start_end} 端；第一跑靠 ${s.first_flight_side} 侧`]);
-  if(s)rows.push(['形式',`双跑，每层 ${s.risers_per_storey} 级 × ${s.riser_u} 单位 = ${s.storey_rise_u} 单位`],['梯段',`宽 ${s.flight_w_u}，踏步深 ${s.tread_u}，平台深 ${s.landing_u}，梯井 ${s.gap_u}（单位）`]);
+ if(kind==='core'){const s=o.stair;rows.push(['类型','楼梯']);
+  const rect=o.rect_m||o.rect;if(rect)rows.push(['范围',`u ${rect[0]}–${rect[2]}，v ${rect[1]}–${rect[3]} m`]);
+  rows.push(['楼层',o.levels.join('、')+'F'],['建模深度',o.depth==='full'?'完整（会走）':'只建可见段（'+o.levels.join('、')+'F）']);
+  if(s&&s.style==='open_single'){rows.push(['形式',`敞开单跑斜梯（${(s.flights||[]).length} 跑）`]);
+   (s.flights||[]).forEach(f=>rows.push(['梯段 '+f.id,`${f.from.level}F ${f.from.space} → ${f.to.level}F ${f.to.space}，${f.risers} 级 × ${(+f.riser_u).toFixed(2)} = ${f.rise_u} 单位，宽 ${f.flight_w_u}，踏步深 ${(+f.tread_u).toFixed(2)}（单位）`]));}
+  else if(s){rows.push(['约定',`梯段沿 ${s.run_axis}；楼层平台在 ${s.start_end} 端；第一跑靠 ${s.first_flight_side} 侧`]);
+   rows.push(['形式',`双跑，每层 ${s.risers_per_storey} 级 × ${s.riser_u} 单位 = ${s.storey_rise_u} 单位`],['梯段',`宽 ${s.flight_w_u}，踏步深 ${s.tread_u}，平台深 ${s.landing_u}，梯井 ${s.gap_u}（单位）`]);}
   if(o.build_note)rows.push(['建多少',o.build_note]);
   if(o.above){rows.push(['往上',o.above.label||''],['往上建多少',o.above.build||'']);for(const k in (o.above.five||{}))rows.push([k,o.above.five[k]]);}
   rows.push(['依据',srcHtml(o.src)]);}
@@ -124,6 +127,9 @@ function draw(){
    if(s.visible_only)e.setAttribute('fill-opacity',.45);
    e.onclick=()=>coreIds.has(s.id)?show('core',D.cores.find(c=>c.id===s.id)):show('space',s);
    el('title',{},e).textContent=s.id+' '+(s.use||'');}
+  for(const c of D.cores)if(c.stair&&c.stair.style==='open_single')for(const f of c.stair.flights||[])if(f.from.level===level||f.to.level===level){
+    const e=el('polygon',{points:poly(f.footprint_m.map(q=>W(...q))),fill:'#b197fc','fill-opacity':.7,stroke:'#5f3dc4','stroke-width':.2,class:'sp'+(sel===c.id?' sel':'')});
+    e.onclick=()=>show('core',c);el('title',{},e).textContent=c.id+'/'+f.id+' '+f.from.level+'F→'+f.to.level+'F';}
  for(const vf of D.floors)for(const vs of vf.spaces){if(!vs.void||vf.level>=level||vs.void.to_level<level)continue;
    const shp=vs.poly_m?vs.poly_m.map(q=>W(...q)):rectPts(vs.rects_m[0]);
    const e=el('polygon',{points:poly(shp),fill:'#c5f6fa','fill-opacity':.35,stroke:'#0c8599','stroke-width':.25,'stroke-dasharray':'.8 .5'});
@@ -168,6 +174,7 @@ function draw(){
  el('text',{x:7,y:maxy-miny-2.6,'font-size':1,'text-anchor':'middle'}).textContent='10 m';
  let h='<table class="list"><tr><th>编号</th><th>类型</th><th>用途 / 连接</th><th>尺寸</th><th>来源</th></tr>';
  for(const s of fl.spaces){const r=s.rects_m?s.rects_m[0]:null;h+=`<tr data-k="s" data-id="${s.id}"><td>${s.id}</td><td>${KN[s.kind]}</td><td>${s.use||''}</td><td>${r?Math.abs(r[2]-r[0]).toFixed(2)+'×'+Math.abs(r[3]-r[1]).toFixed(2)+' m':s.area_m2+' m²'}</td><td>${g(s.src)}</td></tr>`;}
+  for(const c of D.cores)if(c.stair&&c.stair.style==='open_single'&&(c.levels||[]).includes(level))h+=`<tr data-k="core" data-id="${c.id}"><td>${c.id}</td><td>敞开斜梯</td><td>${(c.stair.flights||[]).filter(f=>f.from.level===level||f.to.level===level).map(f=>f.from.level+'F→'+f.to.level+'F').join('、')}</td><td>${(c.stair.flights||[]).length} 跑</td><td>${g(c.src)}</td></tr>`;
  for(const d of fl.doors)h+=`<tr data-k="d" data-id="${d.id}"><td>${d.id}</td><td>门·${DN[d.state]}</td><td>${d.between.join(' ↔ ')}</td><td>${d.width_m}×${d.height_m} m</td><td>${g(d.src)}</td></tr>`;
  for(const c of fl.closed_doors||[])h+=`<tr data-k="c" data-id="${c.id}"><td>${c.id}</td><td>关着的门</td><td>${c.on}（门后不建）</td><td>${c.width_m}×${c.height_m} m</td><td>${g(c.src)}</td></tr>`;
  for(const f of D.fixtures.filter(f=>f.level===level))h+=`<tr data-k="f" data-id="${f.id}"><td>${f.id}</td><td>构件·${f.kind}</td><td>${f.what}</td><td>${f.size_m.join('×')} m</td><td>${g(f.src)}</td></tr>`;
@@ -175,6 +182,7 @@ function draw(){
  document.getElementById('list').innerHTML=h+'</table>';
  document.querySelectorAll('#list tr[data-id]').forEach(tr=>tr.onclick=()=>{const id=tr.dataset.id;
    const k=tr.dataset.k;if(k==='s')coreIds.has(id)?show('core',D.cores.find(c=>c.id===id)):show('space',fl.spaces.find(x=>x.id===id));
+    else if(k==='core')show('core',D.cores.find(c=>c.id===id));
    else if(k==='c')show('closed',fl.closed_doors.find(x=>x.id===id));else if(k==='o')show('obj',D.objects.find(x=>x.id===id));else if(k==='f')show('fix',D.fixtures.find(x=>x.id===id));else show('door',fl.doors.find(x=>x.id===id));});
  document.querySelectorAll('#levels button').forEach(b=>b.classList.toggle('on',+b.dataset.l===level));}
 const lv=document.getElementById('levels');
@@ -198,7 +206,7 @@ document.getElementById('checks').innerHTML=`<p class="${fails.length?'fail':'ok
  (fails.length?'<details open><summary>失败项</summary>'+fails.map(r=>'<div class="fail">'+r.check+' '+r.detail+'</div>').join('')+'</details>':'')+
  '<details><summary>全部检查</summary>'+CHK.results.map(r=>'<div class="'+(r.pass?'':'fail')+'">'+(r.pass?'✓':'✗')+' ['+r.group+'] '+r.check+' '+(r.detail||'')+'</div>').join('')+'</details>';
 document.getElementById('sub').textContent=D.name+' · 轮廓 '+D.outline+' · 搭建数据：'+D.id+'.build.json（生成读这个文件，不读本页） · 北向朝上，滚轮缩放、拖动平移';
-(function(){const c=D.cores.find(x=>x.section);if(!c)return;const s=c.stair,lv=c.section_levels||c.levels,st=Object.fromEntries(D.storeys.map(x=>[x.level,x]));
+(function(){const c=D.cores.find(x=>x.section&&x.stair&&x.stair.style!=='open_single');if(!c)return;const s=c.stair,lv=c.section_levels||c.levels,st=Object.fromEntries(D.storeys.map(x=>[x.level,x]));
  const sv=document.getElementById('section'),Wd=sv.clientWidth||700,H=260,top=st[lv[lv.length-1]].elevation_m;
  const run=(s.risers_per_storey/2-1)*s.tread_u*0.0254,land=s.landing_u*0.0254,L=run+2*land;
  const kz=(H-40)/(top+1),kx=Math.min(kz,(Wd-300)/L),x0=150,y0=H-20,Q=(x,z)=>[x0+x*kx,y0-z*kz];

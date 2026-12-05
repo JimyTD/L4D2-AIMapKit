@@ -1647,6 +1647,13 @@ def build_region(design, c):
         parts.append(LineString(pts).buffer(w) if len(pts) >= 2 else P(pts[0]).buffer(w))
     for key, poly, *_ in design.spaces():
         parts.append(poly.buffer(48))
+    for st in design.structs.values():
+        for co in st["data"].get("cores", []):
+            if (co.get("stair") or {}).get("style") == "open_single":
+                for flt in (co.get("stair") or {}).get("flights", []):
+                    fp_m = flt.get("footprint_m")
+                    if fp_m and len(fp_m) >= 3:
+                        parts.append(Polygon([design.s_xy(st, u, v) for u, v in fp_m]).buffer(48))
     route_pts = [p[:2] for _, _, p, k in wps if k == "route"]
     for _, _, p, k in wps:
         if k == "must_reach" and route_pts:

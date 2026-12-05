@@ -137,6 +137,15 @@ class Design:
             for fl in d.get("floors", []):
                 for i, (u, v) in enumerate(fl.get("route_m") or []):
                     out.append((f"{sid}/space/{fl['level']}/route", f"{sid} {fl['level']}F 路线第 {i + 1} 点", self.s_pt(st, u, v, fl["level"]), "route"))
+            for c in d.get("cores", []):
+                cs = c.get("stair") or {}
+                if cs.get("style") != "open_single":
+                    continue
+                for flt in cs.get("flights", []):
+                    for i, (u, v, z_m) in enumerate(flt.get("route_pts_m") or []):
+                        x, y = self.s_xy(st, u, v)
+                        z_u = st["origin_hammer"][2] + float(z_m) * U
+                        out.append((f"{sid}/core/{c['id']}/{flt['id']}", f"{sid} 楼梯 {c['id']}/{flt['id']} 第 {i + 1} 点", np.array([x, y, z_u]), "route"))
             rt = d.get("route") or {}
             for kind in ("must_reach", "must_not_reach"):
                 for item in rt.get(kind, []) or []:
@@ -171,6 +180,25 @@ class Design:
                     continue
                 c = Polygon(pts).representative_point()
                 return f"{sid}/space/{fl['level']}/{spid}", self.s_pt(st, c.x, c.y, fl["level"])
+        if lv == "core":
+            for co in st["data"].get("cores", []):
+                if co.get("id") != spid or (co.get("stair") or {}).get("style") != "open_single":
+                    continue
+                flights = (co.get("stair") or {}).get("flights") or []
+                if not flights:
+                    continue
+                flt = flights[0]
+                rpts = flt.get("route_pts_m") or []
+                if rpts:
+                    u, v, z_m = rpts[len(rpts) // 2]
+                    x, y = self.s_xy(st, u, v)
+                    return f"{sid}/core/-/{spid}", np.array([x, y, st["origin_hammer"][2] + float(z_m) * U])
+                fp_m = flt.get("footprint_m") or []
+                if fp_m:
+                    c = Polygon(fp_m).representative_point()
+                    z_m = (flt.get("from") or {}).get("elevation_m", 0.0)
+                    x, y = self.s_xy(st, c.x, c.y)
+                    return f"{sid}/core/-/{spid}", np.array([x, y, st["origin_hammer"][2] + float(z_m) * U])
         return None
 
     def room_point(self, which):

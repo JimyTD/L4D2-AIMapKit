@@ -184,11 +184,82 @@ def rbox(r):
     return box(min(u0, u1), min(v0, v1), max(u0, u1), max(v0, v1))
 
 
+def is_open_single(c):
+    return isinstance(c, dict) and (c.get("stair") or {}).get("style") == "open_single"
+
+
+def _unit_vec(vec):
+    if not isinstance(vec, (list, tuple)) or len(vec) != 2:
+        return None
+    dx, dy = float(vec[0]), float(vec[1])
+    L = math.hypot(dx, dy)
+    return (dx / L, dy / L) if L > 1e-9 else None
+
+
+def door_dir(d):
+    if d.get("dir") is not None:
+        return _unit_vec(d["dir"])
+    if d.get("angle_deg") is not None:
+        a = math.radians(float(d["angle_deg"]))
+        return (math.cos(a), math.sin(a))
+    ax = d.get("axis")
+    if ax == "u":
+        return (1.0, 0.0)
+    if ax == "v":
+        return (0.0, 1.0)
+    return None
+
+
+def door_axis_label(d, dx, dy):
+    if d.get("axis") in ("u", "v") and d.get("dir") is None and d.get("angle_deg") is None:
+        return d["axis"]
+    return "u" if abs(dx) >= abs(dy) else "v"
+
+
 def door_seg(d):
     (u, v), w = d["at"], d["width"]
-    if d["axis"] == "u":
-        return LineString([(u - w / 2, v), (u + w / 2, v)])
-    return LineString([(u, v - w / 2), (u, v + w / 2)])
+    vec = door_dir(d)
+    if vec is None:
+        return LineString([(u, v), (u, v)])
+    dx, dy = vec
+    return LineString([(u - dx * w / 2, v - dy * w / 2), (u + dx * w / 2, v + dy * w / 2)])
+
+
+def flight_end_at(flt, which):
+    ep = flt[which]
+    return ep.get("at_main") or ep["at"]
+
+
+def flight_end_normal(flt, which):
+    ep = flt[which]
+    return _unit_vec(ep.get("normal_main") or ep.get("normal"))
+
+
+def _match_open_door(c, flt, which, tol=DOOR_ON_EDGE_TOL):
+    ep = flt.get(which) or {}
+    lv, sp_id = ep.get("level"), ep.get("space")
+    if lv is None or not sp_id or ep.get("at") is None:
+        return None
+    p_ep = Point(flight_end_at(flt, which))
+    best = None
+    for d in c.get("doors", []):
+        if d.get("level") != lv or d.get("to") != sp_id or d.get("at") is None:
+            continue
+        dist = Point(at_of(d)).distance(p_ep)
+        if dist <= tol and (best is None or dist < best[0]):
+            best = (dist, d)
+    return best[1] if best else None
+
+
+def _find_open_flight(core_obj, node_a, node_b):
+    for flt in (core_obj.get("stair") or {}).get("flights", []):
+        ef, et = flt.get("from") or {}, flt.get("to") or {}
+        nf, nt = (ef.get("level"), ef.get("space")), (et.get("level"), et.get("space"))
+        if nf == node_a and nt == node_b:
+            return flt, "from", "to"
+        if nt == node_a and nf == node_b:
+            return flt, "to", "from"
+    return None, None, None
 
 
 def expand_closed(fl):
@@ -331,6 +402,26 @@ def normalise_frames(spec, fr):
                     d["seg_main"] = [to_main(spec, fr, d["frame"], [p])[0] for p in door_seg(d).coords]
                     d["at_main"] = to_main(spec, fr, d["frame"], [d["at"]])[0]
                     d["angle_rel"] = a
+    for c in spec.get("cores", []):
+        for d in c.get("doors", []):
+            if d.get("frame"):
+                f = spec["frames"][d["frame"]]
+                a = math.radians(f["u_angle_deg"] - spec["frame"]["u_angle_deg"])
+                d["seg_main"] = [to_main(spec, fr, d["frame"], [p])[0] for p in door_seg(d).coords]
+                d["at_main"] = to_main(spec, fr, d["frame"], [d["at"]])[0]
+                d["angle_rel"] = a
+        if is_open_single(c):
+            for flt in (c.get("stair") or {}).get("flights", []):
+                for which in ("from", "to"):
+                    ep = flt.get(which)
+                    if not isinstance(ep, dict):
+                        continue
+                    fname = ep.get("frame") or flt.get("frame")
+                    if fname and ep.get("at") is not None:
+                        ep["at_main"] = to_main(spec, fr, fname, [ep["at"]])[0]
+                    if fname and ep.get("normal") is not None:
+                        p0, p1 = to_main(spec, fr, fname, [(0.0, 0.0), tuple(ep["normal"])])
+                        ep["normal_main"] = _unit_vec((p1[0] - p0[0], p1[1] - p0[1]))
     for coll in ("objects", "fixtures"):
         for o in spec.get(coll, []):
             if o.get("frame"):
@@ -379,7 +470,15 @@ def build(spec):
                 c["seg_main"] = [to_main(spec, fr, c["frame"], [p])[0] for p in door_seg(c).coords]
                 c["at_main"] = to_main(spec, fr, c["frame"], [c["at"]])[0]
         floors[fl["level"]] = fl
+    open_single_cores = []
     for c in spec["cores"]:
+        if is_open_single(c):
+            open_single_cores.append(c)
+            for d in c.get("doors", []):
+                lv = d.get("level")
+                if lv in floors:
+                    floors[lv]["doors"].append({**d, "between": [c["id"], d["to"]], "core_door": True, "core_style": "open_single"})
+            continue
         lvls = c["levels"] if c["depth"] == "full" else c["visible_levels"]
         for lv in lvls:
             fl = floors.setdefault(lv, {"level": lv, "walls": default_walls, "spaces": [], "doors": [], "closed_doors": [],
@@ -416,6 +515,7 @@ def build(spec):
             tier_by_lv.setdefault(lv, entry)
     return {"world": world, "bld": bld, "fr": fr, "fp": fp, "floors": floors,
             "openings": facade_openings(spec, fp), "tiers": tiers, "tier_by_lv": tier_by_lv,
+            "open_single_cores": open_single_cores,
             "fp_for": lambda lv: tier_by_lv[lv]["fp"] if lv in tier_by_lv and tier_by_lv[lv]["fp"] is not None else fp}
 
 
@@ -585,6 +685,8 @@ def check(spec, m, dec, srcs, plan_level):
     # ---- interior ----
     all_openings = m["openings"] + [o for t in m.get("tiers", []) for o in t["openings"]]
     ids_all = set()
+    ids_all |= {c["id"] for c in spec.get("cores", []) if "id" in c}
+    ids_all |= {d["id"] for c in spec.get("cores", []) for d in c.get("doors", []) if "id" in d}
     for lv, fl in sorted(m["floors"].items()):
         fp_lv = m["fp_for"](lv)
         sp = {s["id"]: s for s in fl["spaces"]}
@@ -626,10 +728,41 @@ def check(spec, m, dec, srcs, plan_level):
         segs = []
         for d in fl["doors"]:
             a, b = d["between"]
+            is_open_door = d.get("core_style") == "open_single"
             if not d.get("core_door"):
                 check_src(f"{lv}F 门 {d['id']}", d)
                 ok("格式", f"{lv}F 门 {d['id']} 类型合法", d.get("kind") in DOOR_KINDS, str(d.get("kind")))
+            elif is_open_door:
+                if d.get("src") is not None:
+                    check_src(f"{lv}F 门 {d['id']}", d)
+                ok("格式", f"{lv}F 门 {d['id']} 类型合法", d.get("kind") in DOOR_KINDS, str(d.get("kind")))
+                ok("格式", f"{lv}F 门 {d['id']} 方向合法", door_dir(d) is not None)
             ok("格式", f"{lv}F 门 {d['id']} 状态合法", d["state"] in DOOR_STATES, d["state"])
+            if is_open_door:
+                if b not in sp:
+                    ok("门在交界上", f"{lv}F 门 {d['id']} 连接的空间存在", False, f"{a} / {b}")
+                    continue
+                if door_dir(d) is None:
+                    continue
+                seg = seg_of(d)
+                segs.append((d["id"], seg))
+                on_b = seg.difference(sp[b]["geom"].boundary.buffer(tol)).length < 0.05
+                core_obj = next((x for x in m.get("open_single_cores", []) if x["id"] == a), None)
+                matches = []
+                if core_obj:
+                    for flt in (core_obj.get("stair") or {}).get("flights", []):
+                        for which in ("from", "to"):
+                            ep = flt.get(which) or {}
+                            if ep.get("level") == lv and ep.get("space") == b and ep.get("at") is not None:
+                                matches.append(Point(at_of(d)).distance(Point(flight_end_at(flt, which))))
+                near_end = bool(matches) and min(matches) <= tol
+                ok("门在交界上", f"{lv}F 门 {d['id']}（{a} ↔ {b}）", on_b and near_end,
+                   "" if (on_b and near_end) else ("未对准梯段端点" if not near_end else "不在空间边界上"))
+                if d["state"] == "blocked":
+                    miss = [k for k in FIVE if not d.get("five", {}).get(k)]
+                    ok("封路", f"{lv}F 封堵 {d['id']} 五件事齐全", not miss, "缺 " + "、".join(miss) if miss else "")
+                    fmt.check_cross(ok, f"{lv}F 封堵 {d['id']}", d)
+                continue
             if a not in sp or (b not in ("outside", "closed") and b not in sp):
                 ok("门在交界上", f"{lv}F 门 {d['id']} 连接的空间存在", False, f"{a} / {b}")
                 continue
@@ -661,16 +794,19 @@ def check(spec, m, dec, srcs, plan_level):
         ok("门在交界上", f"{lv}F 门互不重叠", not clash, ", ".join(f"{a}/{b}" for a, b in clash[:5]))
 
     # ---- graph ----
-    core_ids = {c["id"] for c in spec["cores"]}
+    open_core_map = {c["id"]: c for c in m.get("open_single_cores", [])}
+    enclosed_core_ids = {c["id"] for c in spec["cores"] if c["id"] not in open_core_map}
 
     def node(lv, sid):
-        return ("core", sid) if sid in core_ids else (lv, sid)
+        return ("core", sid) if sid in enclosed_core_ids else (lv, sid)
 
     graph, door_of = {"outside": set()}, {}
     for lv, fl in m["floors"].items():
         for s in fl["spaces"]:
             graph.setdefault(node(lv, s["id"]), set())
         for d in fl["doors"]:
+            if d.get("core_style") == "open_single":
+                continue
             a, b = d["between"]
             if b == "closed":
                 continue
@@ -679,6 +815,21 @@ def check(spec, m, dec, srcs, plan_level):
             if d["state"] in PASSABLE:
                 graph[na].add(nb)
                 graph.setdefault(nb, set()).add(na)
+    open_flight_edges = {}
+    for cid, c in open_core_map.items():
+        for flt in (c.get("stair") or {}).get("flights", []):
+            ef, et = flt.get("from") or {}, flt.get("to") or {}
+            na = (ef.get("level"), ef.get("space"))
+            nb = (et.get("level"), et.get("space"))
+            if None in na or None in nb or na not in graph or nb not in graph:
+                continue
+            df = _match_open_door(c, flt, "from", tol)
+            dt = _match_open_door(c, flt, "to", tol)
+            passable = (df is None or df["state"] in PASSABLE) and (dt is None or dt["state"] in PASSABLE)
+            open_flight_edges.setdefault(cid, []).append((flt, na, nb, df, dt, passable))
+            if passable:
+                graph[na].add(nb)
+                graph[nb].add(na)
 
     # an elevator links its landings like a door that spans floors
     for o in spec.get("objects", []):
@@ -697,19 +848,59 @@ def check(spec, m, dec, srcs, plan_level):
         return ("core", p[1]) if p[0] == "core" else node(p[0], p[1])
 
     rt = spec["route"]
-    path = [as_node(p) for p in rt["path"]]
-    for x, y in zip(path, path[1:]):
+    raw_path = rt["path"]
+    path = [as_node(p) for p in raw_path]
+    used_open_doors = []
+    for i, p in enumerate(raw_path):
+        if isinstance(p, list) and p[0] == "core" and p[1] in open_core_map:
+            cid = p[1]
+            if i == 0 or i + 1 >= len(raw_path):
+                ok("连通", f"路线不能以敞开楼梯 {cid} 开头或结尾", False)
+                continue
+            prev_s, next_s = raw_path[i - 1], raw_path[i + 1]
+            if prev_s == "outside" or next_s == "outside" or prev_s[0] == "core" or next_s[0] == "core":
+                ok("连通", f"路线 {prev_s} → ('core', '{cid}') → {next_s} 两侧必须为楼层空间", False)
+                continue
+            na, nb = (prev_s[0], prev_s[1]), (next_s[0], next_s[1])
+            flt, w_in, w_out = _find_open_flight(open_core_map[cid], na, nb)
+            df = _match_open_door(open_core_map[cid], flt, w_in, tol) if flt else None
+            dt = _match_open_door(open_core_map[cid], flt, w_out, tol) if flt else None
+            passable = flt is not None and (df is None or df["state"] in PASSABLE) and (dt is None or dt["state"] in PASSABLE)
+            ok("连通", f"路线 {na} → ('core', '{cid}') → {nb} 之间梯段畅通", passable)
+            for dd in (df, dt):
+                if dd is not None:
+                    used_open_doors.append(dd)
+    for i, (x, y) in enumerate(zip(path, path[1:])):
+        px, py = raw_path[i], raw_path[i + 1]
+        if (isinstance(px, list) and px[0] == "core" and px[1] in open_core_map) or (isinstance(py, list) and py[0] == "core" and py[1] in open_core_map):
+            continue
         ok("连通", f"路线 {x} → {y} 之间有开着的门", y in graph.get(x, set()))
-    seen, q = {path[0]}, deque([path[0]])
+    start_node = path[0] if path and not (isinstance(raw_path[0], list) and raw_path[0][0] == "core" and raw_path[0][1] in open_core_map) else None
+    seen = {start_node} if start_node is not None else set()
+    q = deque([start_node]) if start_node is not None else deque()
     while q:
         for nb in graph.get(q.popleft(), ()):
             if nb not in seen:
                 seen.add(nb)
                 q.append(nb)
+
+    def _is_reachable(p):
+        if isinstance(p, list) and p[0] == "core" and p[1] in open_core_map:
+            cobj = open_core_map[p[1]]
+            for flt in (cobj.get("stair") or {}).get("flights", []):
+                for which in ("from", "to"):
+                    ep = flt.get(which) or {}
+                    enode = (ep.get("level"), ep.get("space"))
+                    ed = _match_open_door(cobj, flt, which, tol)
+                    if enode in seen and (ed is None or ed["state"] in PASSABLE):
+                        return True
+            return False
+        return as_node(p) in seen
+
     for p in rt.get("must_reach", []):
-        ok("连通", f"能走到 {p}", as_node(p) in seen)
+        ok("连通", f"能走到 {p}", _is_reachable(p))
     for p in rt.get("must_not_reach", []):
-        ok("走不到", f"走不到 {p}", as_node(p) not in seen)
+        ok("走不到", f"走不到 {p}", not _is_reachable(p))
 
     # ---- only what is needed ----
     needed = set(path) | {as_node(p) for p in rt.get("must_reach", [])}
@@ -785,8 +976,9 @@ def check(spec, m, dec, srcs, plan_level):
         if c.get("above"):
             ok("只建需要的", f"楼梯 {c['id']} 往上封堵写明了要建多少", bool(c["above"].get("build")))
             br = c["above"].get("build_risers")
+            max_r = max((flt.get("risers", 0) for flt in (c.get("stair") or {}).get("flights", [])), default=0) if is_open_single(c) else (c.get("stair") or {}).get("risers_per_storey", 99)
             ok("只建需要的", f"楼梯 {c['id']} 往上封堵写了要建的级数（build_risers）",
-               isinstance(br, int) and 0 <= br <= (c.get("stair") or {}).get("risers_per_storey", 99), str(br))
+               isinstance(br, int) and 0 <= br <= max_r, str(br))
         if c["depth"] == "visible":
             ok("只建需要的", f"楼梯 {c['id']} 只看得到：写了 visible_levels", bool(c.get("visible_levels")))
 
@@ -799,10 +991,8 @@ def check(spec, m, dec, srcs, plan_level):
         w = m2u(narrow_width(s))
         need = smin if s.get("squeeze") else cmin
         ok("游戏尺度", f"路线空间 {p[0]}F {p[1]} 宽 ≥ {need} 单位" + ("（窄通道）" if s.get("squeeze") else ""), w >= need - 0.5, f"{w:.0f} 单位")
-    for x, y in zip(path, path[1:]):
-        d = door_of.get(frozenset((x, y)))
-        if not d:
-            continue
+    route_doors = [door_of.get(frozenset((x, y))) for x, y in zip(path, path[1:])]
+    for d in [x for x in route_doors if x is not None] + used_open_doors:
         wmin = smin if d.get("squeeze") else dec["route_door_w_min"]
         ok("游戏尺度", f"路线门 {d['id']} 宽 ≥ {wmin} 单位", m2u(d["width"]) >= wmin - 0.5, f"{m2u(d['width']):.0f} 单位")
         ok("游戏尺度", f"路线门 {d['id']} 高 ≥ {dec['route_door_h_min']} 单位", m2u(d.get("height", 2.1)) >= dec["route_door_h_min"] - 0.5,
@@ -817,6 +1007,80 @@ def check(spec, m, dec, srcs, plan_level):
         check_src(f"楼梯 {c['id']}", c)
         st = c.get("stair")
         if not st:
+            continue
+        if is_open_single(c):
+            lvls = c.get("levels") if c.get("depth") == "full" else c.get("visible_levels")
+            ok("楼梯", f"{c['id']} 写了有效楼层列表",
+               isinstance(lvls, list) and len(lvls) >= 2 and all(isinstance(lv, int) and lv in stoi for lv in lvls), str(lvls))
+            flights = st.get("flights")
+            ok("楼梯", f"{c['id']} 写了梯段列表 flights", isinstance(flights, list) and len(flights) >= 1)
+            for d in c.get("doors", []):
+                ok("楼梯约定", f"{c['id']} 门 {d.get('id')} 所在楼层 {d.get('level')} 存在", d.get("level") in m["floors"], str(d.get("level")))
+            seen_fids = set()
+            for flt in flights if isinstance(flights, list) else []:
+                fid = flt.get("id")
+                ok("楼梯", f"{c['id']} 梯段 id 唯一且非空", isinstance(fid, str) and bool(fid) and fid not in seen_fids, str(fid))
+                if isinstance(fid, str) and fid:
+                    seen_fids.add(fid)
+                ep_f, ep_t = flt.get("from"), flt.get("to")
+                ep_ok = isinstance(ep_f, dict) and isinstance(ep_t, dict)
+                ok("楼梯", f"{c['id']}/{fid} 写了 from 和 to 端点", ep_ok)
+                if not ep_ok:
+                    continue
+                lv_f, sp_f_id = ep_f.get("level"), ep_f.get("space")
+                lv_t, sp_t_id = ep_t.get("level"), ep_t.get("space")
+                lvs_ok = lv_f in stoi and lv_t in stoi and lv_f < lv_t
+                ok("楼梯", f"{c['id']}/{fid} 起终楼层合法（from < to）", lvs_ok, f"{lv_f}F → {lv_t}F")
+                sps_ok = (lv_f, sp_f_id) in floor_ids and (lv_t, sp_t_id) in floor_ids
+                ok("楼梯", f"{c['id']}/{fid} 起终空间存在", sps_ok, f"{lv_f}F {sp_f_id} → {lv_t}F {sp_t_id}")
+                risers = flt.get("risers")
+                riser_u = flt.get("riser_u")
+                tread_u = flt.get("tread_u")
+                fw = flt.get("flight_w_u")
+                lf = flt.get("landing_from_u", 0) or 0
+                lt = flt.get("landing_to_u", 0) or 0
+                ok("楼梯", f"{c['id']}/{fid} 梯段宽 ≥ {dec['stair_flight_w_min']} 单位", isinstance(fw, (int, float)) and fw >= dec["stair_flight_w_min"], f"{fw} 单位")
+                ok("楼梯", f"{c['id']}/{fid} 踏步高 ≤ {dec['step_max']} 单位", isinstance(riser_u, (int, float)) and 0 < riser_u <= dec["step_max"], f"{riser_u} 单位")
+                num_ok = isinstance(risers, int) and risers >= 1 and isinstance(tread_u, (int, float)) and tread_u > 0
+                ok("楼梯", f"{c['id']}/{fid} 踏步数 ≥ 1 且踏步深 > 0", num_ok, f"{risers} 级 × {tread_u}")
+                ok("楼梯", f"{c['id']}/{fid} 平台进深 ≥ 0", isinstance(lf, (int, float)) and lf >= 0 and isinstance(lt, (int, float)) and lt >= 0)
+                if lvs_ok and isinstance(risers, int) and risers >= 1 and isinstance(riser_u, (int, float)):
+                    need_u = m2u(stoi[lv_t]["elevation_m"] - stoi[lv_f]["elevation_m"])
+                    tot_u = risers * riser_u
+                    ok("楼梯", f"{c['id']}/{fid} {lv_f}F→{lv_t}F 踏步数 × 踏步高 = 高差", abs(tot_u - need_u) <= 1.0, f"{tot_u:.1f} / {need_u:.1f} 单位")
+                if ep_f.get("at") is None or ep_t.get("at") is None:
+                    ok("楼梯", f"{c['id']}/{fid} 起终点写了 at", False)
+                    continue
+                p_f, p_t = flight_end_at(flt, "from"), flight_end_at(flt, "to")
+                horiz_m = math.hypot(p_t[0] - p_f[0], p_t[1] - p_f[1])
+                ok("楼梯", f"{c['id']}/{fid} 起终点水平距离 > 0.1 m", horiz_m > 0.1, f"{horiz_m:.3f} m")
+                if horiz_m > 0.1 and num_ok and isinstance(lf, (int, float)) and isinstance(lt, (int, float)):
+                    expect_m = (lf + max(risers - 1, 0) * tread_u + lt) * UNIT_M
+                    ok("楼梯", f"{c['id']}/{fid} 踏步深与平台和起点到终点水平距离一致", abs(horiz_m - expect_m) <= 0.30, f"{horiz_m:.3f} / {expect_m:.3f} m")
+                if sps_ok and horiz_m > 0.1:
+                    dir_u = ((p_t[0] - p_f[0]) / horiz_m, (p_t[1] - p_f[1]) / horiz_m)
+                    sp_f, sp_t = floor_ids[(lv_f, sp_f_id)], floor_ids[(lv_t, sp_t_id)]
+                    df_edge = sp_f["geom"].boundary.distance(Point(p_f))
+                    dt_edge = sp_t["geom"].boundary.distance(Point(p_t))
+                    ok("楼梯约定", f"{c['id']}/{fid} 起点在 {lv_f}F {sp_f_id} 边界上", df_edge <= tol, f"距离 {df_edge:.2f} m")
+                    ok("楼梯约定", f"{c['id']}/{fid} 终点在 {lv_t}F {sp_t_id} 边界上", dt_edge <= tol, f"距离 {dt_edge:.2f} m")
+                    n_f = flight_end_normal(flt, "from")
+                    n_t = flight_end_normal(flt, "to")
+                    if n_f is None or n_t is None:
+                        ok("楼梯约定", f"{c['id']}/{fid} 起终点写了合法法线 normal", False)
+                    else:
+                        from_out = not sp_f["geom"].buffer(-0.02).contains(Point(p_f[0] + n_f[0] * 0.2, p_f[1] + n_f[1] * 0.2))
+                        to_out = not sp_t["geom"].buffer(-0.02).contains(Point(p_t[0] + n_t[0] * 0.2, p_t[1] + n_t[1] * 0.2))
+                        dot_f = n_f[0] * dir_u[0] + n_f[1] * dir_u[1]
+                        dot_t = n_t[0] * dir_u[0] + n_t[1] * dir_u[1]
+                        ok("楼梯约定", f"{c['id']}/{fid} 起点法线朝向梯段并指向空间外", from_out and dot_f >= 0.85,
+                           f"out={from_out}, dot={dot_f:.3f}")
+                        ok("楼梯约定", f"{c['id']}/{fid} 终点法线背向梯段并指向空间外", to_out and dot_t <= -0.85,
+                           f"out={to_out}, dot={dot_t:.3f}")
+            if c.get("above"):
+                miss = [k for k in FIVE if not c["above"].get("five", {}).get(k)]
+                ok("封路", f"{c['id']} 往上封堵五件事齐全", not miss, "缺 " + "、".join(miss) if miss else "")
+                fmt.check_cross(ok, f"{c['id']} 往上封堵", c["above"])
             continue
         for k in ("run_axis", "start_end", "first_flight_side"):
             ok("楼梯约定", f"{c['id']} 写明 {k}", st.get(k) in (("u", "v") if k == "run_axis" else ("min", "max")), str(st.get(k)))
@@ -965,6 +1229,8 @@ def interior_targets(m):
                 out.setdefault(("core", sp["id"]), ("seen" if sp.get("depth") == "visible" else "full", sp))
             else:
                 out[(lv, sp["id"])] = ("seen" if sp["kind"] == "void" or sp.get("visible_only") else "full", sp)
+    for c in m.get("open_single_cores", []):
+        out.setdefault(("core", c["id"]), ("seen" if c.get("depth") == "visible" else "full", c))
     return out
 
 
@@ -1009,6 +1275,22 @@ def route_points(spec, m):
 
     def door(fl, a, b):
         return next((d for d in fl["doors"] if set(d["between"]) == {a, b}), None)
+
+    open_core_map = {c["id"]: c for c in m.get("open_single_cores", [])}
+
+    def core_endpoint_door(step_idx, cur_node, other_idx):
+        if other_idx < 0 or other_idx >= len(path):
+            return None
+        other = path[other_idx]
+        if isinstance(other, list) and other[0] == "core" and other[1] in open_core_map:
+            far_idx = other_idx + (other_idx - step_idx)
+            if 0 <= far_idx < len(path) and isinstance(path[far_idx], list) and path[far_idx][0] != "core":
+                far_node = (path[far_idx][0], path[far_idx][1])
+                flt, w_cur, _ = _find_open_flight(open_core_map[other[1]], cur_node, far_node)
+                if flt:
+                    md = _match_open_door(open_core_map[other[1]], flt, w_cur)
+                    return md if md is not None else {"at": flight_end_at(flt, w_cur)}
+        return None
 
     def centre_line(s, p):
         """Project p onto the long axis of the space (works for rects, sub-frame rects and polygons)."""
@@ -1114,8 +1396,12 @@ def route_points(spec, m):
         s = next(s for s in fl["spaces"] if s["id"] == p[1])
         pts = per.setdefault(p[0], [])
         nb = lambda j: "outside" if path[j] == "outside" else path[j][1]  # noqa: E731
-        din = door(fl, p[1], nb(i - 1)) if i > 0 else None
-        dout = door(fl, p[1], nb(i + 1)) if i + 1 < len(path) else None
+        din = core_endpoint_door(i, (p[0], p[1]), i - 1) if i > 0 else None
+        if din is None and i > 0:
+            din = door(fl, p[1], nb(i - 1))
+        dout = core_endpoint_door(i, (p[0], p[1]), i + 1) if i + 1 < len(path) else None
+        if dout is None and i + 1 < len(path):
+            dout = door(fl, p[1], nb(i + 1))
         c = s["geom"].centroid
         seg = []
         if din:
@@ -1152,11 +1438,72 @@ def resolve_src(spec, s):
     return s
 
 
+def _trim_void_polyline(ln, void_geom, wall, eps):
+    """Trim segments of a void/space boundary polyline where open_single stair flights attach."""
+    if not eps:
+        return [list(ln.coords)]
+    coords = list(ln.coords)
+    pieces = []
+    for a, b in zip(coords, coords[1:]):
+        seg_len = math.hypot(b[0] - a[0], b[1] - a[1])
+        if seg_len < 1e-6:
+            continue
+        tx, ty = (b[0] - a[0]) / seg_len, (b[1] - a[1]) / seg_len
+        mx, my = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+        n_plus, n_minus = (-ty, tx), (ty, -tx)
+        out_n = (n_plus if void_geom.distance(Point(mx + n_plus[0] * 0.05, my + n_plus[1] * 0.05))
+                 <= void_geom.distance(Point(mx + n_minus[0] * 0.05, my + n_minus[1] * 0.05)) else n_minus)
+        cuts = []
+        for ep_at, ep_n, width_m in eps:
+            if ep_n is None or out_n[0] * ep_n[0] + out_n[1] * ep_n[1] < 0.85:
+                continue
+            perp_dist = abs((ep_at[0] - a[0]) * out_n[0] + (ep_at[1] - a[1]) * out_n[1])
+            if perp_dist > wall + DOOR_ON_EDGE_TOL + 0.15:
+                continue
+            tc = (ep_at[0] - a[0]) * tx + (ep_at[1] - a[1]) * ty
+            lo, hi = max(0.0, tc - width_m / 2), min(seg_len, tc + width_m / 2)
+            if hi > lo + 1e-6:
+                cuts.append((lo, hi))
+        cuts.sort()
+        cur = 0.0
+        for lo, hi in cuts:
+            if lo > cur + 1e-6:
+                pieces.append([(a[0] + tx * cur, a[1] + ty * cur), (a[0] + tx * lo, a[1] + ty * lo)])
+            cur = max(cur, hi)
+        if cur < seg_len - 1e-6:
+            pieces.append([(a[0] + tx * cur, a[1] + ty * cur), (b[0], b[1])])
+    merged = []
+    for seg in pieces:
+        if merged and math.dist(merged[-1][-1], seg[0]) < 1e-5:
+            merged[-1].append(seg[1])
+        else:
+            merged.append(list(seg))
+    return [pts for pts in merged if LineString(pts).length >= 0.3]
+
+
 def export(spec, m, dec):
     """Build-facing data: nothing implied. Link 2's generator reads this file only."""
     U = lambda v: round(m2u(v), 1)  # noqa: E731
     R = lambda v: round(v, 3)  # noqa: E731
     stoi = {s["level"]: s for s in spec["storeys"]}
+    open_door_normals = {}
+    open_endpoints = {}
+    for c in m.get("open_single_cores", []):
+        for flt in (c.get("stair") or {}).get("flights", []):
+            fw_u = flt.get("flight_w_u")
+            if not isinstance(fw_u, (int, float)):
+                continue
+            for which in ("from", "to"):
+                ep = flt.get(which) or {}
+                lv_ep, sp_ep = ep.get("level"), ep.get("space")
+                if lv_ep is None or not sp_ep or ep.get("at") is None:
+                    continue
+                ep_at = flight_end_at(flt, which)
+                ep_n = flight_end_normal(flt, which)
+                open_endpoints.setdefault((lv_ep, sp_ep), []).append((ep_at, ep_n, fw_u * UNIT_M))
+                md = _match_open_door(c, flt, which)
+                if md is not None and ep_n is not None:
+                    open_door_normals[(lv_ep, md["id"])] = ep_n
     sh = spec["shell"]
     edges = edges_of(m["fp"])
     shell = {
@@ -1212,8 +1559,9 @@ def export(spec, m, dec):
                 for ln in getattr(touch, "geoms", [touch]):
                     if ln.is_empty or ln.length < 0.3 or ln.geom_type != "LineString":
                         continue
-                    edges_out.append({"void": sid, "beside": s["id"], "kind": vd["edge"], "rail_h_m": vd.get("rail_h_m"),
-                                      "line_m": [[R(x), R(y)] for x, y in ln.coords]})
+                    for pts in _trim_void_polyline(ln, g, wall, open_endpoints.get((lv, s["id"]), [])):
+                        edges_out.append({"void": sid, "beside": s["id"], "kind": vd["edge"], "rail_h_m": vd.get("rail_h_m"),
+                                          "line_m": [[R(x), R(y)] for x, y in pts]})
         solids = [[[R(x), R(y)] for x, y in g.exterior.coords] for g in getattr(ring, "geoms", [ring]) if not g.is_empty and g.area > 0.01]
         el = stoi[lv]["elevation_m"]
         fl_out = {
@@ -1228,11 +1576,14 @@ def export(spec, m, dec):
                         "rail": s.get("rail"),
                         "visible_only": bool(s.get("visible_only")),
                         "src": resolve_src(spec, s.get("src"))} for s in fl["spaces"]],
-            "doors": [{"id": d["id"], "between": d["between"], "state": d["state"], "kind": d.get("kind", "door"), "axis": d["axis"],
+            "doors": [{"id": d["id"], "between": d["between"], "state": d["state"], "kind": d.get("kind", "door"),
+                       "axis": door_axis_label(d, *(door_dir(d) or (1.0, 0.0))),
                        "center_m": [R(x) for x in (d.get("at_main") or d["at"])], "segment_m": [[R(x) for x in p] for p in seg_of(d).coords],
                        "width_m": d["width"], "height_m": d.get("height", 2.1), "sill_m": 0.0,
                        "width_u": U(d["width"]), "height_u": U(d.get("height", 2.1)), "squeeze": bool(d.get("squeeze")),
                        "five": d.get("five"), "cross": d.get("cross"),
+                       **({"core_door": True, "normal_m": [round(x, 6) for x in open_door_normals.get((lv, d["id"]), (0.0, 0.0))]}
+                          if d.get("core_style") == "open_single" else {}),
                        "src": resolve_src(spec, d.get("src")) if d.get("src") else None} for d in fl["doors"]],
             "closed_doors": [{"id": c["id"], "on": c["on"], "axis": c["axis"], "center_m": [R(x) for x in (c.get("at_main") or c["at"])],
                               "segment_m": [[R(x) for x in p] for p in seg_of(c).coords], "width_m": c["width"], "height_m": c["height"],
@@ -1250,10 +1601,88 @@ def export(spec, m, dec):
     for c in spec.get("cores", []):
         st = c.get("stair")
         item = {k: c[k] for k in ("id", "kind", "depth", "rect") if k in c}
-        item.update({"levels": c["levels"] if c["depth"] == "full" else c["visible_levels"], "rect_u": [U(x) for x in c["rect"]],
+        if "rect" in c:
+            item["rect_u"] = [U(x) for x in c["rect"]]
+        item.update({"levels": c.get("levels", []) if c.get("depth") == "full" else c.get("visible_levels", []),
                      "doors": c.get("doors", []), "above": c.get("above"), "src": resolve_src(spec, c["src"]),
                      "section": bool(c.get("section"))})
-        if st:
+        if is_open_single(c):
+            flights_out = []
+            for flt in st.get("flights", []):
+                ep_f, ep_t = flt.get("from") or {}, flt.get("to") or {}
+                if ep_f.get("at") is None or ep_t.get("at") is None:
+                    continue
+                p_f, p_t = flight_end_at(flt, "from"), flight_end_at(flt, "to")
+                n_f = flight_end_normal(flt, "from") or (0.0, 0.0)
+                n_t = flight_end_normal(flt, "to") or (0.0, 0.0)
+                dx, dy = p_t[0] - p_f[0], p_t[1] - p_f[1]
+                L = math.hypot(dx, dy)
+                dir_u = (dx / L, dy / L) if L > 1e-9 else (1.0, 0.0)
+                side_n = (-dir_u[1], dir_u[0])
+                fw_u = flt["flight_w_u"]
+                fw_m = fw_u * UNIT_M
+                lf_u = flt.get("landing_from_u", 0) or 0
+                lt_u = flt.get("landing_to_u", 0) or 0
+                lf_m, lt_m = lf_u * UNIT_M, lt_u * UNIT_M
+                risers, riser_u, tread_u = flt["risers"], flt["riser_u"], flt["tread_u"]
+                el_f = stoi[ep_f["level"]]["elevation_m"] if ep_f.get("level") in stoi else 0.0
+                el_t = stoi[ep_t["level"]]["elevation_m"] if ep_t.get("level") in stoi else 0.0
+                hw = fw_m / 2
+                footprint_m = [
+                    [R(p_f[0] - side_n[0] * hw), R(p_f[1] - side_n[1] * hw)],
+                    [R(p_t[0] - side_n[0] * hw), R(p_t[1] - side_n[1] * hw)],
+                    [R(p_t[0] + side_n[0] * hw), R(p_t[1] + side_n[1] * hw)],
+                    [R(p_f[0] + side_n[0] * hw), R(p_f[1] + side_n[1] * hw)],
+                ]
+                start_step = (p_f[0] + dir_u[0] * lf_m, p_f[1] + dir_u[1] * lf_m)
+                end_step = (p_t[0] - dir_u[0] * lt_m, p_t[1] - dir_u[1] * lt_m)
+                route_pts_m = [[R(p_f[0]), R(p_f[1]), R(el_f)]]
+                if lf_m > 1e-4:
+                    route_pts_m.append([R(start_step[0]), R(start_step[1]), R(el_f)])
+                if lt_m > 1e-4:
+                    route_pts_m.append([R(end_step[0]), R(end_step[1]), R(el_t)])
+                route_pts_m.append([R(p_t[0]), R(p_t[1]), R(el_t)])
+                flights_out.append({
+                    "id": flt["id"],
+                    "risers": risers,
+                    "riser_u": riser_u,
+                    "tread_u": tread_u,
+                    "flight_w_u": fw_u,
+                    "flight_w_m": R(fw_m),
+                    "landing_from_u": lf_u,
+                    "landing_to_u": lt_u,
+                    "landing_from_m": R(lf_m),
+                    "landing_to_m": R(lt_m),
+                    "rise_u": round(risers * riser_u, 2),
+                    "run_u": round(max(risers - 1, 0) * tread_u + lf_u + lt_u, 2),
+                    "dir": [round(dir_u[0], 6), round(dir_u[1], 6)],
+                    "yaw_deg": round(math.degrees(math.atan2(dir_u[1], dir_u[0])), 3),
+                    "rail_h_m": flt.get("rail_h_m", 1.1),
+                    "footprint_m": footprint_m,
+                    "route_pts_m": route_pts_m,
+                    "from": {
+                        "level": ep_f.get("level"),
+                        "space": ep_f.get("space"),
+                        "at_m": [R(p_f[0]), R(p_f[1])],
+                        "elevation_m": el_f,
+                        "elevation_u": U(el_f),
+                        "normal": [round(n_f[0], 6), round(n_f[1], 6)],
+                    },
+                    "to": {
+                        "level": ep_t.get("level"),
+                        "space": ep_t.get("space"),
+                        "at_m": [R(p_t[0]), R(p_t[1])],
+                        "elevation_m": el_t,
+                        "elevation_u": U(el_t),
+                        "normal": [round(n_t[0], 6), round(n_t[1], 6)],
+                    },
+                })
+            item["stair"] = {
+                "style": "open_single",
+                "flights": flights_out,
+                "convention": "敞开单跑斜梯。每跑从 from.at_m（标高 from.elevation_m）沿 dir 上到 to.at_m（标高 to.elevation_m），两端可带起终小平台 landing_from / landing_to，两侧设栏杆 rail_h_m。flight_w、tread、landing 为 Hammer 单位",
+            }
+        elif st:
             n = st["risers_per_storey"]
             item["stair"] = {**st, "flights_per_storey": 2, "risers_per_flight": n // 2, "storey_rise_u": round(n * st["riser_u"], 2),
                              "convention": "双跑。楼层平台在 start_end 端，第一跑从楼层平台出发、靠 first_flight_side 一侧沿 run_axis 向另一端上到中间平台，"

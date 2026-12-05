@@ -58,13 +58,13 @@
 | 字段 | 含义 |
 |---|---|
 | `id`、`kind` | `stair` 或 `shaft` |
-| `rect` | 局部矩形 |
+| `rect` | 局部矩形（封闭双跑楼梯间必填；`open_single` 敞开单跑斜梯不写 `rect`） |
 | `depth` | `full`（会走，写 `levels`）或 `visible`（只看得到，写 `visible_levels`） |
-| `stair` | `run_axis`（`u`/`v`）、`start_end`（第一跑从 `min` 还是 `max` 端起）、`first_flight_side`、`flight_w_u`、`gap_u`、`riser_u`、`risers_per_storey`、`tread_u`、`landing_u`、`floor_landing_u`、`mid_landing_u` |
-| `doors` | 每层的楼梯间门：`{"id", "level", "to", "at", "axis", "width", "height", "state", "kind"}`；被封住的门要写 `five` 和 `cross` |
+| `stair` | 封闭双跑：`run_axis`（`u`/`v`）、`start_end`（第一跑从 `min` 还是 `max` 端起）、`first_flight_side`、`flight_w_u`、`gap_u`、`riser_u`、`risers_per_storey`、`tread_u`、`landing_u`、`floor_landing_u`、`mid_landing_u`。敞开单跑斜梯：`{"style": "open_single", "flights": [...]}`（每跑含 `id`, `risers`, `riser_u`, `tread_u`, `flight_w_u`, 可选 `landing_from_u`/`landing_to_u`/`rail_h_m`, `from`/`to`: `{"level", "space", "at", "normal"}`） |
+| `doors` | 每层的楼梯门：`{"id", "level", "to", "at", "axis" 或 "dir" 或 "angle_deg", "width", "height", "state", "kind"}`；被封住的门要写 `five` 和 `cross` |
 | `above` | 往上的封堵：`five`、`cross`、`build`（说明）、`build_risers`（实际建几级） |
 
-楼梯门必须开在平台一端。核验还会检查：两个平台加一跑梯段正好等于楼梯间长；踏步数 × 踏步高 = 层高。
+封闭双跑楼梯门必须开在平台一端，核验两个平台加一跑梯段正好等于楼梯间长、踏步数 × 踏步高 = 层高。`open_single` 敞开单跑斜梯的起终点 `from`/`to` 必须落在对应空间边界上、`normal` 指向空间外侧（`from.normal` 顺梯段、`to.normal` 逆梯段）、起终点水平距离与 `(landing_from_u + (risers - 1) * tread_u + landing_to_u) * UNIT_M` 一致、接入点若设 `doors[]` 须对准端点且落在空间边界上，导出时在 `void_edges_m` 自动扣出梯段口并带出 `normal_m`。
 
 ## 内部 `floors[]`
 
