@@ -158,6 +158,17 @@ def mission(name, title, version, desc, author, maps, names):
     return "\n".join(L)
 
 
+def development_roots(conf):
+    """Where the add-on's own resources come from: the configured roots, or the project's own folders.
+
+    Without either, the pack silently leaves out every model, material and script the map uses and the
+    client shows ERROR models online."""
+    roots = [Path(p) for p in conf.get("development_roots", [])]
+    if roots:
+        return roots, "release.development_roots"
+    return [root() / d for d in ("models", "materials", "scripts", "sound") if (root() / d).is_dir()], "项目目录"
+
+
 def run(a) -> int:
     levels = built_levels()
     if not levels:
@@ -223,8 +234,14 @@ def run(a) -> int:
     import closure
     conf = local().get("release", {})
     vanilla = closure.locked_vanilla(conf)
+    roots, origin = development_roots(conf)
+    if not roots:
+        print("  警告：项目里没有 models/materials/scripts/sound，也没配 release.development_roots；"
+              "自制模型、贴图、脚本不会进包")
+    elif origin == "项目目录":
+        print("  release.development_roots 没配，按项目目录收资源：" + "、".join(p.name for p in roots))
     development = []
-    for folder in conf.get("development_roots", []):
+    for folder in roots:
         folder = Path(folder).resolve()
         development.append(closure.Layer("development:" + str(folder),
                            {closure.path_key(p.relative_to(folder)): p.read_bytes for p in folder.rglob("*") if p.is_file()}))

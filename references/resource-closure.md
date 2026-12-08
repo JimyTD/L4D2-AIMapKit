@@ -16,6 +16,8 @@
 }
 ```
 
+`development_roots` 不写时默认取项目根下存在的 `models/`、`materials/`、`scripts/`、`sound/`，见 [发布](release.md)。
+
 锁定指纹用 Kit 的 Python 读取 `scripts/kitlib/closure.py` 的 `archive_layer(path, name).identity`：其 `sha256` 覆盖目录 VPK 及所有分片内容，`parts` 可定位变化文件。先核实来源，再登记，不能只因开发机存在就写“原版”。多层以配置顺序优先，必须记录覆盖证据；模型伴随文件不得自由跨来源拼接；MDL/PHY/VVD/VTX 的格式内 checksum 另行复验，同一已确认有效视图的官方覆盖可继承匹配的伴随版本。无法验证的跨层组合阻断。无法确认原版来源时，可将有使用许可的实际文件作为插件资源明确打包，不能默认为原版依赖。
 
 支持 BSP 实体/static props/材质/overlay、MDL 默认文件格式的渲染伴随和各皮肤材质及 include model、VMT 常用纹理键与 include、VScript 字面量 IncludeScript/Precache 调用。缺 PHY 仅在已知物理/静态 vphysics 要求时失败，可选伴随不存在不误报。命名声音/音景、拼接路径、运行生成及脚本动态调用列未覆盖，不实现脚本解释器。

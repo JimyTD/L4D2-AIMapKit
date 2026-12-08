@@ -157,6 +157,7 @@ def run() -> int:
         bad += kb_checks(proj)
         bad += route_geom_checks()
         bad += budget_checks()
+        bad += release_root_checks()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     for what, rel, fn, must in CASES:
@@ -205,6 +206,47 @@ def run() -> int:
     bad += ground_slope_checks()
     print("selftest: " + ("全部通过" if not bad else f"{bad} 项没通过"))
     return 1 if bad else 0
+
+
+def release_root_checks() -> int:
+    """kit release: without release.development_roots the pack still takes the project's own resource folders,
+    so hand-made models and materials are not silently left out of the add-on."""
+    import release
+    from project import root
+
+    bad = 0
+
+    def expect(what, passed, detail=""):
+        nonlocal bad
+        print(("OK   " if passed else "FAIL ") + what + ("" if passed else "：" + str(detail)))
+        bad += 0 if passed else 1
+
+    tmp, proj = fresh()
+    old = os.environ.get("KIT_PROJECT")
+    try:
+        os.environ["KIT_PROJECT"] = str(proj)
+        root.cache_clear()
+        (proj / "models").mkdir(exist_ok=True)
+        (proj / "materials").mkdir(exist_ok=True)
+        roots, origin = release.development_roots({})
+        expect("kit release：没配 development_roots 时收项目自己的 models、materials",
+               [p.name for p in roots] == ["models", "materials"] and origin == "项目目录", (roots, origin))
+        roots, origin = release.development_roots({"development_roots": [str(proj / "custom")]})
+        expect("kit release：配了 development_roots 就只按配置收",
+               [str(p) for p in roots] == [str(proj / "custom")] and origin == "release.development_roots",
+               (roots, origin))
+        (proj / "models").rmdir()
+        (proj / "materials").rmdir()
+        roots, origin = release.development_roots({})
+        expect("kit release：项目里没有资源目录时返回空，由调用方给出警告", roots == [], roots)
+    finally:
+        if old is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old
+        root.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad
 
 
 def budget_checks() -> int:

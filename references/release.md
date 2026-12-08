@@ -41,6 +41,15 @@ kit release [--upto <关号>] --notes "<这一版改了什么>" [--dry-run] [--a
 5. 项目里还没有 `RELEASE-GUIDE.md` 时，从 Kit 模板复制一份（通用的人工指南：怎么装、怎么开始、看什么、怎么反馈、导航怎么重做），不写某一关的内容。
 6. 告诉负责人：版本号、包含哪几关、每关做到哪一步、哪几关导航要重做、装在哪里、按 RELEASE-GUIDE.md 试。
 
+## 项目自己的资源
+
+自制或改过的模型、贴图、脚本、声音要进包，否则别的客户端看到 ERROR 模型和紫黑贴图。
+
+- 项目 `kit.local.json` 的 `release.development_roots` 写了目录，就只从这些目录收。
+- 没写时默认收项目根下存在的 `models/`、`materials/`、`scripts/`、`sound/`，运行时打印“按项目目录收资源：……”。
+- 两者都没有时打印警告“自制模型、贴图、脚本不会进包”，照常打包。地图确实只用原版资源时可以忽略。
+- 收进来的资源仍按 [资源闭包](resource-closure.md) 只打地图实际用到的那部分。
+
 ## 产物
 
 `release/release.json`、`release/CHANGELOG.md`（提交）；`build/release/`（不提交）；addons 里的 `<名字>.vpk`；项目根的 `RELEASE-GUIDE.md`（第一次发布时）。
