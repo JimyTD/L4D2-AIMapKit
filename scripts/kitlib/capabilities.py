@@ -371,6 +371,7 @@ def replacement_shapes(row, rows, owner, object_id):
 def check(c, md, design):
     import vlogic
     import vmap
+    from verify import SUPPLY_PLACEMENT_ENTITIES
     rep = c.rep
     rows = md.object_inventory()
     c.object_facts = rows
@@ -405,7 +406,6 @@ def check(c, md, design):
                     rep.add("A5", f"{key} 要求挡玩家但 brush/blocker 配置不挡玩家", "阻挡按对应对象配置核验。", "落实已有阻挡要求。", key=key)
             # BSP spawners do not prove the spawned item's runtime capability.
             # Keep these omissions visible instead of reporting no pickup objects.
-            from verify import SUPPLY_PLACEMENT_ENTITIES
             if row["kind"] == "entity" and row["raw"].get("classname") in SUPPLY_PLACEMENT_ENTITIES:
                 runtime_objects += 1
                 rep.runtime("A7", row["id"], "武器/物品刷点已存在；生成物的碰撞、物理、拾取与 AI 使用待运行，未声称配置已全验")
@@ -423,11 +423,18 @@ def check(c, md, design):
                     else:
                         rep.add("A5", f"{key} 要求破坏但 brush 配置明确不可破", "声明不能代替破坏机制。", "落实可破实体或有证据的替代机制。", key=key)
             continue
-        nmodels += 1
-        static_objects += 1
         conf = row["configuration"]
         key, requirement, owner = requirements.get(row["id"], (None, {}, None))
         row["use_evidence"] = {"key": key, "requirements": requirement}
+        if row["raw"].get("classname", "").lower() in SUPPLY_PLACEMENT_ENTITIES:
+            # The FGD default model of a spawner is display-only: the spawner itself has no geometry
+            # or collision, so A5 must not ask it to block or carry surfaces. S2 checks where it lands.
+            row["use_evidence"]["spawner_display_model"] = row["model"]
+            runtime_objects += 1
+            rep.runtime("A7", row["id"], "武器/物品刷点带 FGD 默认显示模型；刷点本体的碰撞、物理、拾取与生成物 AI 使用待运行，静态不按有形物件要求碰撞")
+            continue
+        nmodels += 1
+        static_objects += 1
         if conf.get("physical_entity") or conf.get("breakable_config") or conf.get("pickup_config"):
             runtime_objects += 1
             rep.runtime("A7", row["id"], "打飞/解冻/破坏/拾取及 AI 使用仍需运行证据")
