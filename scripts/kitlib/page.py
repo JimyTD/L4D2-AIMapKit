@@ -154,10 +154,12 @@ def main(level_dir: Path):
     gcount = {g: sum(1 for b in buildings if b["grade"] == g) for g in ("可进入", "外立面", "远景")}
     passed = sum(c["passed"] for c in checks)
     total = sum(c["total"] for c in checks)
+    prev_name, prev = latest_snapshot(level_dir)
+    changes = diff_snapshots(prev, snapshot(level_dir)) if prev else []
     data = {
         "box": [x0, y0, x1, y1], "sat": sat, "sites": sites, "buildings": buildings, "routes": routes, "spawns": spawns,
         "objects": objects, "items": items, "interiors": interiors, "events": ev_rows, "devs": devs, "questions": questions, "checks": checks,
-        "std": dec, "strip": strip, "pace": pace,
+        "std": dec, "strip": strip, "pace": pace, "changes": changes, "diff_base": prev_name,
         "subtitle": f"第 {level} 关 {lvl['name']}：{lvl['theme']} · 整关评审页（给人看；AI 读各结构体、开放区的源数据）· 北向朝上，滚轮缩放、拖动平移",
         "summary": {
             "grades": f"{gcount['可进入']} / {gcount['外立面']} / {gcount['远景']}", "sites": len(sites),
@@ -176,6 +178,78 @@ def main(level_dir: Path):
     out = level_dir / "level.html"
     out.write_text(page, encoding="utf-8")
     print(f"{out}: {len(page) / 1e6:.1f} MB, {len(buildings)} buildings, {len(sites)} sites, {len(events)} events, checks {passed}/{total}")
+
+
+def snapshot(level_dir: Path) -> dict:
+    """Compact state of one level, written at approval time and diffed later by the review page."""
+    lay = rd(level_dir / "layout.json")
+    out = {"buildings": {}, "doors": {}, "objects": {}, "events": {}}
+    for b in lay.get("structures", []):
+        spec = load_spec(root() / b["file"])
+        out["buildings"][b["id"]] = {"name": spec.get("name", ""), "grade": spec.get("grade", "")}
+        for fl in spec.get("floors", []):
+            for d in fl.get("doors", []):
+                out["doors"][f"{b['id']}/door/{fl.get('level', '-')}/{d['id']}"] = {
+                    "state": d.get("state", ""), "width_m": d.get("width_m")}
+        for o in spec.get("objects", []):
+            out["objects"][f"{b['id']}/object/{o.get('level', '-')}/{o['id']}"] = {
+                "kind": o.get("kind", ""), "what": o.get("what", ""),
+                "at": [round(v, 2) for v in (o.get("at") or [0, 0])]}
+    for a in lay.get("areas", []):
+        spec = rd(root() / a["file"])
+        out["buildings"][a["id"]] = {"name": spec.get("title", ""), "grade": "开放区"}
+        for o in spec.get("objects", []):
+            out["objects"][f"{a['id']}/object/-/{o['id']}"] = {
+                "kind": o.get("kind", ""), "what": o.get("what", ""),
+                "at": [round(v, 2) for v in (o.get("at") or [0, 0])]}
+    ev = level_dir / "events.json"
+    if ev.exists():
+        for e in rd(ev).get("events", []):
+            out["events"][e["id"]] = {"type": e.get("type", ""), "then": e.get("then", "")}
+    return out
+
+
+GROUPS = (("buildings", "空间"), ("doors", "门"), ("objects", "物件"), ("events", "事件"))
+
+
+def diff_snapshots(prev: dict, cur: dict) -> list:
+    """What changed since the approved version: added, removed, or a field that differs."""
+    out = []
+    for group, label in GROUPS:
+        before, after = prev.get(group, {}), cur.get(group, {})
+        for key in sorted(set(after) - set(before)):
+            row = after[key]
+            out.append({"group": label, "key": key, "action": "新增",
+                        "label": row.get("name") or row.get("what") or key.split("/")[-1],
+                        "field": "", "before": "", "after": ""})
+        for key in sorted(set(before) - set(after)):
+            row = before[key]
+            out.append({"group": label, "key": key, "action": "删除",
+                        "label": row.get("name") or row.get("what") or key.split("/")[-1],
+                        "field": "", "before": "", "after": ""})
+        for key in sorted(set(before) & set(after)):
+            for field in sorted(set(before[key]) | set(after[key])):
+                old, new = before[key].get(field), after[key].get(field)
+                if old != new:
+                    out.append({"group": label, "key": key, "action": "改了",
+                                "label": after[key].get("name") or after[key].get("what") or key.split("/")[-1],
+                                "field": field, "before": old, "after": new})
+    return out
+
+
+def latest_snapshot(level_dir: Path):
+    """(file name, snapshot) of the newest approved version, or (None, None)."""
+    folder = level_dir / "snapshots"
+    if not folder.is_dir():
+        return None, None
+    files = sorted((p for p in folder.glob("*.json")), key=lambda p: (p.stat().st_mtime, p.name))
+    if not files:
+        return None, None
+    newest = files[-1]
+    try:
+        return newest.name, rd(newest)
+    except (OSError, ValueError):
+        return None, None
 
 
 def budget_line(level_dir):

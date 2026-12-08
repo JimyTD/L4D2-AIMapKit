@@ -184,6 +184,21 @@ def approve(names, note: str) -> int:
         a[unit] = {"sha": _sha(u[unit]), "date": datetime.date.today().isoformat(), "note": note}
         print(f"已记录拍板：{unit}（{a[unit]['sha']}）")
     wr(root() / "design" / "approvals.json", a)
+    # keep a compact snapshot of each approved level so kit page can show what changed after it
+    import page as page_mod
+    done = set()
+    for unit in names:
+        level = unit.split("/")[0]
+        if level in done or not re.fullmatch(r"L\d+", level):
+            continue
+        done.add(level)
+        ld = root() / "design" / "detail" / level
+        if not (ld / "layout.json").is_file():
+            continue
+        folder = ld / "snapshots"
+        folder.mkdir(parents=True, exist_ok=True)
+        name = f"{a[unit]['date']}-{unit.replace('/', '-')}-{a[unit]['sha'][:8]}.json"
+        folder.joinpath(name).write_text(json.dumps(page_mod.snapshot(ld), ensure_ascii=False), encoding="utf-8")
     print("记得把用户意见写进 REVIEW-LOG.md 并提交")
     return 0
 

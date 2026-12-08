@@ -29,7 +29,7 @@ table.list tr[data-go]:hover{background:#f6f8fa;cursor:pointer}
 <header><div><h1>__TITLE__</h1><div class="sub" id="sub"></div></div>
 <nav id="tabs"><button data-t="map" class="on">总图</button><button data-t="pace">路线展开</button><button data-t="events">事件</button><button data-t="items">物资</button><button data-t="interiors">室内</button><button data-t="review">拍板与问题</button><button data-t="checks">核验</button><button data-t="std">待决定标准</button></nav></header>
 <main>
-<section class="tab on" id="t-map"><div class="grid">
+<section class="tab on" id="t-map"><div class="card" id="changes" style="margin-bottom:12px"></div><div class="grid">
  <div class="card">
   <div class="bar"><label class="t"><input type="checkbox" id="oSat" checked>卫星底图</label><label class="t"><input type="checkbox" id="oRoute" checked>路线</label>
    <label class="t"><input type="checkbox" id="oObj" checked>物件</label><label class="t"><input type="checkbox" id="oSpawn" checked>刷怪口</label>
@@ -93,6 +93,12 @@ function go(key,owner){hl=key;document.querySelector('#tabs button[data-t=map]')
 document.getElementById('legend').innerHTML=Object.entries(BG).map(([k,v])=>`<span><i style="background:${v}"></i>${k}</span>`).join('')+
  '<span><i style="background:#fff3bf;border-color:#e67700"></i>开放区</span><span><i style="background:#e03131;height:3px"></i>封路</span><span><i style="background:#d6336c;height:3px"></i>路线（虚线：楼内）</span><span><i style="background:#ae3ec9;height:3px"></i>分支</span><span><i style="background:#5f3dc4"></i>刷怪口</span><span><i style="background:#2f9e44;transform:rotate(45deg);width:8px;height:8px"></i>物件</span>';
 const S=D.summary;
+const CH=D.changes||[],CB=document.getElementById('changes');
+if(!D.diff_base){CB.innerHTML='<span class="muted">没有可对比的批准版本：跑过 kit approve 之后再改的东西会列在这里</span>';}
+else{const cnt=a=>CH.filter(c=>c.action===a).length;
+ CB.innerHTML=`<h2>上一版之后（${D.diff_base}）：新增 ${cnt('新增')} · 改了 ${cnt('改了')} · 删了 ${cnt('删除')}</h2>`+
+ (CH.length?'<table class="list"><tr><th>类别</th><th>是什么</th><th>改动</th></tr>'+CH.map(c=>`<tr data-go="${c.key}|"><td>${c.group}</td><td>${c.label}<div class="muted">${c.key}</div></td><td>${c.action}${c.field?`：${c.field} ${c.before??'—'} → ${c.after??'—'}`:''}</td></tr>`).join('')+'</table>'
+  :'<div class="muted">和上一版一致</div>');}
 document.getElementById('strip').innerHTML=D.strip||'<span class="muted">没有规划数据</span>';
 document.getElementById('sub').textContent=D.subtitle;
 document.getElementById('kpi').innerHTML=[['结构体（可进入 / 外壳 / 远景）',S.grades],['开放区',S.sites],['路线长度（室外 + 室内）',S.route],['事件',S.events],['物资点（不含彩蛋）',S.items],['核验',S.checks],['待拍板偏差',S.devs_open],['面数预算（设计估算）',S.budget]].map(([k,v])=>`<div>${k}<b>${v}</b></div>`).join('');
