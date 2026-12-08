@@ -893,7 +893,6 @@ class Terrain:
 
 
 def check_ground(c, md, design):
-    from itertools import pairwise
     from shapely import union_all
     from shapely.geometry import LineString
     import groundz
@@ -907,6 +906,8 @@ def check_ground(c, md, design):
         return
     terrain = Terrain(md)
     tolerance, limit = float(c.dec("ground_slope_tol_m")), float(c.dec("max_route_slope_pct"))
+    # read step_max only when this level has stairs, so ramp-only levels keep the same inputs
+    step_max = float(c.dec("step_max")) if any(groundz.is_steps(z) for *_, z in zones) else None
     for aid, data, zone in zones:
         key = f"{aid}/ground/-/{zone['id']}"
         rep.object_checked("B3", key)
@@ -939,18 +940,40 @@ def check_ground(c, md, design):
         points = (data.get("route") or {}).get("main") or []
         if len(points) < 2:
             continue
-        peak = (0, None)
-        for line in groundz.lines(region.intersection(LineString(points))):
-            measured = ((xy, sample(xy)) for xy in groundz.line_samples(line))
-            for (xy0, (_, z0, _)), (xy1, (_, z1, p)) in pairwise(measured):
-                distance = math.dist(xy0, xy1)
-                if distance > 1e-8 and z0 is not None and z1 is not None:
-                    slope = 100 * abs(z1 - z0) / distance
-                    if slope > peak[0]:
-                        peak = slope, p
-        if peak[0] > limit:
-            rep.add("B3", f"{key} 的主路线实测纵坡 {peak[0]:.2f}% 超过 {limit}%", "过陡坡面影响通行。",
-                    "检查此段坡面和路线。", key=key, where=peak[1], extra={"route_slope_pct": peak[0]})
+        measured = [(xy, sample(xy)) for line in groundz.lines(region.intersection(LineString(points)))
+                    for xy in groundz.line_samples(line)]
+        kind, peak, where = route_peak(zone, measured, U, limit, step_max)
+        if kind == "riser_u":
+            if peak > step_max + 0.5:
+                rep.add("B3", f"{key} 的主路线实测踏步高 {peak:.1f} 单位超过 step_max {step_max:g} 单位",
+                        "台阶按踏步高判，不按坡道纵坡判。", "把踏步降到 step_max 以内，或把这一段改成坡道并检查纵坡。",
+                        key=key, where=where, extra={"riser_u": peak})
+        elif peak > limit:
+            rep.add("B3", f"{key} 的主路线实测纵坡 {peak:.2f}% 超过 {limit}%", "过陡坡面影响通行。",
+                    "检查此段坡面和路线。", key=key, where=where, extra={"route_slope_pct": peak})
+
+
+def route_peak(zone, measured, units_per_m, limit, step_max):
+    """Highest step along a route: riser in Hammer units for a stairs zone, slope percent otherwise.
+
+    Stairs are judged by tread height (step_max), ramps by max_route_slope_pct; the two are different
+    surfaces and using one limit for both forces stairs to be built as ramps."""
+    from groundz import is_steps
+    stairs = is_steps(zone)
+    peak, where = 0.0, None
+    for (xy0, (_, z0, _)), (xy1, (_, z1, p)) in zip(measured, measured[1:]):
+        if z0 is None or z1 is None:
+            continue
+        if stairs:
+            value = abs(z1 - z0) * units_per_m
+        else:
+            distance = math.dist(xy0, xy1)
+            if distance <= 1e-8:
+                continue
+            value = 100 * abs(z1 - z0) / distance
+        if value > peak:
+            peak, where = value, p
+    return ("riser_u" if stairs else "slope_pct"), peak, where
 
 
 def check_resources(c, md, design):

@@ -709,6 +709,7 @@ def ground_slope_checks() -> int:
     from copy import deepcopy
     from area import check_slopes
     from groundz import polygon, z
+    from verify import route_peak
     from vsamples import slope_zone
 
     slope = slope_zone()
@@ -718,16 +719,24 @@ def ground_slope_checks() -> int:
     xyz = deepcopy(slope)
     xyz["points"] = {"at": [[x, y, z(slope, x, y)] for x, y in slope["polys"][0]]}
     del xyz["profile"]
+    steps = deepcopy(slope)
+    del steps["profile"]
+    steps["steps"] = {"line": slope["profile"]["line"], "z_m": slope["profile"]["z_m"], "riser_m": 0.15}
     mid = [(a[k] + b[k]) / 2 for k in range(2)]
     tests = [
         ("profile 查询", abs(z(slope, *mid) - 0.3048) < 1e-9),
         ("points 三角网查询", abs(z(xyz, *mid) - 0.3048) < 1e-9),
+        ("steps 按踏步取值", abs(z(steps, *mid) - 0.3048) < 1e-6),
+        ("台阶按踏步高判、不按坡道纵坡判", route_peak(steps, [((0, 0), (0, 0, None)), ((0.5, 0), (0, 0.1524, [0.5, 0])), ((1.0, 0), (0, 0.1524, [1, 0]))], 39.37, 15, 18)[0] == "riser_u"),
+        ("坡面仍按纵坡判", route_peak(slope, [((0, 0), (0, 0, None)), ((0.5, 0), (0, 0.1, [0.5, 0]))], 39.37, 15, 18)[0] == "slope_pct"),
     ]
-    for label, zone, flat_z, limit, expected_fail in (
-        ("坡面和平面 flush", slope, 0, 10, ""),
-        ("flush 高差超限", slope, 0.03, 10, "flush"),
-        ("坡度超限", slope, 0, 5, "max_ground_slope_pct"),
-        ("真实水低于坡面", {**slope, "water": {"bottom_m": -1, "surface_m": .3}}, 0, 10, "真实水面"),
+    for label, zone, flat_z, limit, expected_fail, step_max in (
+        ("坡面和平面 flush", slope, 0, 10, "", 18),
+        ("flush 高差超限", slope, 0.03, 10, "flush", 18),
+        ("坡度超限", slope, 0, 5, "max_ground_slope_pct", 18),
+        ("真实水低于坡面", {**slope, "water": {"bottom_m": -1, "surface_m": .3}}, 0, 10, "真实水面", 18),
+        ("台阶不受坡道纵坡限制", steps, 0, 1, "", 18),
+        ("台阶踏步高超限", steps, 0, 1000, "step_max", 2),
     ):
         failures = []
 
@@ -736,7 +745,8 @@ def ground_slope_checks() -> int:
                 failures.append(name)
 
         flat["elev_m"] = flat_z
-        check_slopes(ok, [(item, polygon(item["polys"][0])) for item in (zone, flat)], {"max_ground_slope_pct": limit})
+        check_slopes(ok, [(item, polygon(item["polys"][0])) for item in (zone, flat)],
+                     {"max_ground_slope_pct": limit, "step_max": step_max})
         tests.append((label, len(failures) == 1 and expected_fail in failures[0] if expected_fail else not failures))
     for label, passed in tests:
         print(("OK   " if passed else "FAIL ") + label)

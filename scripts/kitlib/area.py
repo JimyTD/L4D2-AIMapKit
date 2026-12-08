@@ -79,9 +79,15 @@ def check_slopes(ok, gpolys, dec):
         except ValueError as exc:
             ok("地面", f"{label} 坡面写法合法", False, str(exc))
             continue
-        limit = dec.get("max_ground_slope_pct", starts()["max_ground_slope_pct"]["start"])
-        ok("地面", f"{label} 坡度不超过 max_ground_slope_pct", surface.slope_pct <= limit,
-           f"{surface.slope_pct:.3f}% / {limit}%")
+        if groundz.is_steps(zone):
+            # stairs are judged by their riser, not by the average ramp slope they would imply
+            step_max = dec.get("step_max") or starts().get("step_max", {}).get("start")
+            ok("地面", f"{label} 踏步高不超过 step_max", step_max is not None and m2u(surface.riser_m) <= step_max,
+               f"{m2u(surface.riser_m):.1f} / {step_max} 单位")
+        else:
+            limit = dec.get("max_ground_slope_pct", starts()["max_ground_slope_pct"]["start"])
+            ok("地面", f"{label} 坡度不超过 max_ground_slope_pct", surface.slope_pct <= limit,
+               f"{surface.slope_pct:.3f}% / {limit}%")
         water = zone.get("water")
         if valid_water(water):
             samples = list(groundz.grid(region)) + list(groundz.line_samples(region.boundary))

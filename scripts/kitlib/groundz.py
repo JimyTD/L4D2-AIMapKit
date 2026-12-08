@@ -13,11 +13,15 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import nearest_points
 
 STEP_M = 0.5
-MODES = ("profile", "points")
+MODES = ("profile", "points", "steps")
 
 
 def sloped(zone):
     return any(key in zone for key in MODES)
+
+
+def is_steps(zone):
+    return "steps" in zone
 
 
 def polygon(part):
@@ -54,12 +58,39 @@ class Profile:
         self.slope_pct = float(np.max(100 * np.abs(self.rise) / np.sqrt(self.length2)))
         self.knots = list(map(tuple, line))
 
-    def __call__(self, x, y):
+    def place(self, x, y):
+        """(index of the nearest line segment, fraction along it 0..1)."""
         delta = np.array([x, y]) - self.start
         fraction = np.clip(np.sum(delta * self.delta, axis=1) / self.length2, 0, 1)
         residual = delta - fraction[:, None] * self.delta
         i = int(np.argmin(np.sum(residual ** 2, axis=1)))
-        return float(self.base[i] + fraction[i] * self.rise[i])
+        return i, float(fraction[i])
+
+    def __call__(self, x, y):
+        i, fraction = self.place(x, y)
+        return float(self.base[i] + fraction * self.rise[i])
+
+
+class Steps(Profile):
+    """Stairs: the same line as profile, but the height rises in discrete treads of riser_m.
+
+    Generators build treads to match, so B3 compares tread tops with the map and judges the riser
+    against step_max instead of the ramp slope against max_route_slope_pct."""
+
+    def __init__(self, data):
+        super().__init__(data)
+        riser = data.get("riser_m")
+        if not finite(riser) or riser <= 0:
+            raise ValueError("steps.riser_m 必须是正数（米）")
+        self.counts = np.maximum(1, np.round(np.abs(self.rise) / riser)).astype(int)
+        self.risers = np.abs(self.rise) / self.counts
+        self.riser_m = float(np.max(self.risers))
+
+    def __call__(self, x, y):
+        i, fraction = self.place(x, y)
+        # the first riser is climbed immediately: fraction 0 is the lower landing, above it tread 1
+        tread = math.ceil(fraction * self.counts[i] - 1e-9)
+        return float(self.base[i] + math.copysign(tread * self.risers[i], self.rise[i]))
 
 
 class Points:
@@ -122,6 +153,8 @@ def _surface(signature):
     data = json.loads(signature)
     if "profile" in data:
         return Profile(data["profile"])
+    if "steps" in data:
+        return Steps(data["steps"])
     region = union_all([polygon(part) for part in data["polys"]])
     if not region.is_valid or region.is_empty:
         raise ValueError("points 分区多边形无效")
@@ -130,8 +163,8 @@ def _surface(signature):
 
 def surface(zone):
     if sum(key in zone for key in ("elev_m", *MODES)) != 1:
-        raise ValueError("坡面分区须在 elev_m、profile、points 中选一种")
-    keys = ("profile",) if "profile" in zone else ("points", "polys")
+        raise ValueError("坡面分区须在 elev_m、profile、points、steps 中选一种")
+    keys = ("profile",) if "profile" in zone else ("steps",) if "steps" in zone else ("points", "polys")
     return _surface(json.dumps({key: zone[key] for key in keys}, sort_keys=True))
 
 
