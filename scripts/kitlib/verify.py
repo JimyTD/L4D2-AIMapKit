@@ -103,6 +103,7 @@ for _cid, _g, _t in [
     ("H2", "hazard", "显式声明的整段水柱具有真实 WATER contents"),
     ("H3", "hazard", "游水、移速、伤害与淹死运行验证"),
     ("A5", "entities", "完整 BSP 对象的有效碰撞与明确能力要求一致"),
+    ("K1", "entities", "每个要玩家知道怎么用的互动都有引导表，表里的提示在编译后的地图里核得到"),
     ("A6", "placement", "同一 XY 的可见局部台面与碰撞表面一致"),
     ("A7", "entities", "物理、破坏、拾取与 AI 使用的运行验证"),
     ("V1", "level", "换关不指回本图，两边 landmark 同名都在"), ("V2", "level", "已做出的最后一关是临时终局"),
@@ -3602,6 +3603,98 @@ def check_mount_heights(c, md, design, anchored):
         rep.inapplicable("P6", "最终 BSP 没有匹配挂高声明的模型")
 
 
+def check_guidance(c, md, design):
+    """K1: every interaction the player must know about has a row in work/L<nn>/guidance.json, and the cue the
+    row names is really in the compiled map. A missing row stays uncovered (not silently passed)."""
+    rep = c.rep
+    wanted = [row for row in design.objects()
+              if row[2].get("kind") in ("button", "event_door", "alarm", "elevator")
+              or any(row[2].get(k) for k in ("fires", "opened_by", "enabled_by"))]
+    if not wanted:
+        rep.inapplicable("K1", "设计里没有要玩家知道怎么用的互动")
+        return
+    p = root() / "work" / f"L{c.level:02d}" / "guidance.json"
+    c.rule_input_paths = getattr(c, "rule_input_paths", set()) | {p}
+    table = {}
+    if p.is_file():
+        try:
+            body = rd(p)
+        except (OSError, ValueError) as e:
+            rep.add("K1", f"work/L{c.level:02d}/guidance.json 读不了：{e}", "读不到引导表就无法核提示是否真的存在。",
+                    "按 G4 第 10 条重写这张表。")
+            return
+        rows = body.get("rows") if isinstance(body, dict) else body
+        for row in rows or []:
+            if isinstance(row, dict) and row.get("key"):
+                table[row["key"]] = row
+    named = {}
+    for e in md.ents:
+        if e.get("targetname"):
+            named.setdefault(e["targetname"], []).append(e)
+
+    def cue_exists(kind, ev, ents):
+        if kind == "field":
+            field = ev.get("field")
+            pool = named.get(ev.get("target"), []) if ev.get("target") else ents
+            return bool(field) and any(str(e.get(field) or "").strip() for e in pool)
+        if kind == "hint":
+            t = ev.get("target")
+            return bool(t) and any(e["classname"].lower() == "env_instructor_hint" and e.get("target") == t
+                                   for e in md.ents)
+        if kind == "glow":
+            return any(str(e.get("glowstate") or "").strip() and str(e.get("glowstate")) != "0"
+                       or str(e.get("glow") or "").strip() for e in ents)
+        if kind == "locked":
+            return any(str(e.get("OnUseLocked") or "").strip() or str(e.get("OnLockedUse") or "").strip()
+                       for e in ents)
+        if kind == "arrow":
+            t = ev.get("target")
+            return bool(t) and any(e["classname"].lower() == "info_overlay" and e.get("targetname") == t
+                                   for e in md.ents)
+        return False
+
+    design_keys = {row[0] for row in wanted}
+    for key, owner, obj, point, _ in wanted:
+        row = table.get(key)
+        if row is None:
+            rep.uncovered("K1", key, f"work/L{c.level:02d}/guidance.json 里没有这一条")
+            continue
+        ents = element_ents(md, owner, obj["id"])
+        if not ents:
+            rep.uncovered("K1", key, "编译后的地图里找不到能对上的实体")
+            continue
+        cls = str(row.get("class") or "").lower()
+        actual = sorted({e["classname"].lower() for e in ents})
+        if cls and cls not in actual:
+            rep.add("K1", f"{key} 引导表写的类名 {row.get('class')}，地图里是 {'、'.join(actual)}",
+                    "表里的类名和实际实体不一致，引导核对就没有依据。", "按地图实际实体改这一行的 class。", key=key)
+            continue
+        how = str(row.get("how") or "").strip()
+        if how not in ("hint", "locked", "use_string", "glow", "arrow", "none"):
+            rep.add("K1", f"{key} 的 how 写成 {how or '空'}", "how 只能是 hint、locked、use_string、glow、arrow、none。",
+                    "改成其中之一。", key=key)
+            continue
+        if how == "none":
+            if not str(row.get("why") or "").strip():
+                rep.add("K1", f"{key} 选了不提示，但没写理由", "不提示也是决定，要说清为什么玩家不需要知道。",
+                        "补 why。", key=key)
+            continue
+        ev = row.get("evidence") or {}
+        kind = str(ev.get("kind") or (how if how in ("hint", "arrow") else ""))
+        if how == "use_string":
+            ev = {**ev, "kind": "field", "field": ev.get("field") or "use_string"}
+            kind = "field"
+        if not cue_exists(kind, ev, ents):
+            rep.add("K1", f"{key} 的提示在地图里找不到：how={how}，证据={ev or '空'}",
+                    "表说这里有提示，编译出来的地图里没有，玩家还是不知道要干什么。",
+                    "在生成器里真正做出这个提示，或把 how 改成 none 并写理由。", key=key)
+            continue
+        rep.object_checked("K1", key)
+    for key in sorted(set(table) - design_keys):
+        rep.add("K1", f"引导表里的 {key} 在设计里没有", "表里的条目对不上任何设计物件，说明 key 写错了或设计已改。",
+                "删掉这一行或改成设计里的 key。", key=key)
+
+
 def check_orientation(c, md, design):
     import vmap
     from groundz import finite
@@ -3904,6 +3997,7 @@ def run(level, a) -> int:
         check_interact(c, md, design, W, reach, sim, graph)
     if "entities" in groups:
         check_entities(c, md, design)
+        check_guidance(c, md, design)
     if "entities" in groups or "placement" in groups:
         import capabilities
         capabilities.check(c, md, design)

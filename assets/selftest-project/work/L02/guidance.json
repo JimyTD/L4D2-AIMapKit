@@ -1,0 +1,7 @@
+{
+ "rows": [
+  {"key": "yard/object/-/o_btn", "class": "func_button", "what": "按这个按钮开门",
+   "first_sight": {"kind": "approach", "id": "yard"}, "how": "use_string",
+   "evidence": {"kind": "field", "field": "use_string"}, "text": "按 E 开门"}
+ ]
+}

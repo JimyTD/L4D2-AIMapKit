@@ -719,10 +719,13 @@ def verify_samples(only=None) -> int:
             bsp = vsamples.build(proj, name, fn, vbsp, Path(g))
             if name == "good":
                 import hashlib
-                expected = {"\r\n": "5e1e14c3aca6c3c2dd3acf54509169573cc3948ad6109fb294de4b3b093a7390",
-                            "\n": "53096771059d592248f3afdf91b4c3e318813460a0746ce0fe50547814ae18a4"}
-                ok = hashlib.sha256(bsp.with_suffix(".vmf").read_bytes()).hexdigest() == expected[os.linesep]
-                print(("OK   " if ok else "FAIL ") + "常值 elev_m 样例 VMF 与 v8 基线一致")
+                expected = {"\n": "7e1b3c2d8de4ca23496322b0016cc9c5ce19395199f75dc30ce4c059c059e72b"}
+                # compare the LF-normalised content so a CRLF checkout and a LF checkout agree
+                data = bsp.with_suffix(".vmf").read_bytes().replace(b"\r\n", b"\n")
+                actual = hashlib.sha256(data).hexdigest()
+                ok = actual == expected["\n"]
+                print(("OK   " if ok else "FAIL ") + "常值 elev_m 样例 VMF 与 v8 基线一致"
+                      + ("" if ok else f"：归一后 sha256 {actual}"))
                 bad += not ok
             run = vsamples.RUN.get(name, {})
             if name == "prt_bloat":

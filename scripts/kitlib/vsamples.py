@@ -86,7 +86,8 @@ def _disp_map(mode):
             e["origin"] = f"{L - 96} 384 88"
             e.solids.clear()
             m.box((L - 192, 256, 32), (L - 16, 512, 144), mat="tools/toolstrigger", ent=e)
-    b = m.ent("func_button", targetname="yard-o_btn", spawnflags="1025", wait="-1", origin="1152 624 80")
+    b = m.ent("func_button", targetname="yard-o_btn", spawnflags="1025", wait="-1", origin="1152 624 80",
+              use_string="按 E 开门")
     m.box((1144, 616, 72), (1160, 632, 88), mat="tools/toolsnodraw", ent=b)
     m.out(b, "OnPressed", "@ev_ev_btn", "Trigger")
     db = m.box((752, 0, -16), (1536, 768, 0), mat="concrete/blacktop_ext_01")
@@ -168,7 +169,8 @@ def good():
     m.ent("env_soundscape", soundscape="Hotel.Interior", radius="1024", origin="128 384 64")
     m.ent("light", _light="255 220 180 200", origin="300 384 200")
     # button on the start side of the wall, by the door, at chest height, facing -x
-    b = m.ent("func_button", targetname="yard-o_btn", spawnflags="1025", wait="-1", origin=f"{WALL_X0 - 2} 300 56")
+    b = m.ent("func_button", targetname="yard-o_btn", spawnflags="1025", wait="-1", origin=f"{WALL_X0 - 2} 300 56",
+              use_string="按 E 开门")
     m.box((WALL_X0 - 4, 292, 48), (WALL_X0, 308, 64), mat="tools/toolsnodraw", ent=b)
     m.out(b, "OnPressed", "@ev_ev_btn", "Trigger")
     r = m.ent("logic_relay", targetname="@ev_ev_btn", origin="64 96 64")
@@ -617,6 +619,8 @@ SAMPLES = [
     ("stacked_furniture", "室内摆件互相穿插（桌子叠在桌子上）", stacked_furniture, ["P1"]),
     ("floating", "箱子悬空", floating_and_sunk, ["P3"]),
     ("shelf_removed", "货架删了，不做碰撞的包裹还留在原来的高度", shelf_removed, ["P4"]),
+    ("guidance_missing_row", "按钮没写进引导表，玩家不知道要按它", None, ["K1"]),
+    ("guidance_no_why", "引导表把按钮写成不提示，却没写理由", None, ["K1"]),
     ("parcel_between_boards", "包裹按手写高度放在两层层板之间，层板穿过包裹", parcel_between_boards, ["P4"]),
     ("mesh_sunk", "碰撞底面贴地，看得见的模型陷进地面", mesh_sunk, ["P4"]),
     ("decoration_in_crate", "不做碰撞的装饰插进旁边的箱子", decoration_in_crate, ["P5"]),
@@ -690,6 +694,8 @@ MUST_PASS.update({"ground_profile_ok", "mount_height_ok", "mount_height_legacy",
 # the same VMF before the full compile; "pending": checks that must come out "待完整编译"
 RUN = {
     "ground_profile_ok": {"args": ["--step", "G3", "--only", "geometry"]},
+    "guidance_missing_row": {"args": ["--step", "G4"], "coverage_incomplete": ["K1"], "absent": []},
+    "guidance_no_why": {"args": ["--step", "G4"], "finding": ("K1", "没写理由", "FAIL")},
     "ground_profile_flat": {"args": ["--step", "G3", "--only", "geometry"]},
     "ground_route_steep": {"args": ["--step", "G3", "--only", "geometry", "--set", "max_route_slope_pct=4"]},
     "mount_height_ok": {"args": mount_args((120 - 6.38) * METRES_PER_U)},
@@ -762,6 +768,24 @@ def sample_design(name, spec):
 def sample_work(name, proj):
     models = proj / "work" / "models.json"
     models.unlink(missing_ok=True)
+    # guidance.json: reset to the shipped sample table, then apply this sample's change (K1)
+    from project import KIT
+    for lv in ("L01", "L02"):
+        base = KIT / "assets" / "selftest-project" / "work" / lv / "guidance.json"
+        target = proj / "work" / lv / "guidance.json"
+        if not base.exists():
+            continue
+        table = json.loads(base.read_text(encoding="utf-8"))
+        if name == "guidance_missing_row":
+            table["rows"] = [r for r in table["rows"] if r.get("key") != "yard/object/-/o_btn"]
+        elif name == "guidance_no_why":
+            for row in table["rows"]:
+                if row.get("key") == "yard/object/-/o_btn":
+                    row["how"] = "none"
+                    row.pop("why", None)
+                    row.pop("evidence", None)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(table, ensure_ascii=False), encoding="utf-8")
     if name in ("facing_ok", "facing_yaw_wrong", "facing_only_wrong"):
         models.parent.mkdir(exist_ok=True)
         models.write_text(json.dumps([{"path": CRATE, "front_axis": "+x"}]), encoding="utf-8")

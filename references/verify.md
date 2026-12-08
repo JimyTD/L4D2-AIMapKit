@@ -121,6 +121,7 @@ kit verify <关号> [--step G3|G4|G5|G6|G7|G9] [--build quick|full] [--only 组,
 
 ### 玩法实体（entities，G4 起）
 
+- **K1 每个要玩家知道怎么用的互动都有引导表**：`work/L<nn>/guidance.json` 里，每个按钮、事件门、警报、电梯、带 `fires`/`opened_by`/`enabled_by` 的物件各一行（`key`、`class`、`what`、`first_sight`、`how`、`text`、`evidence`；`how` 为 `none` 时必须有 `why`）。表里的 `class` 要和地图里的实体一致；`how` 为 `hint`、`locked`、`use_string`、`glow`、`arrow` 的，对应的提示实体、输出、`use_string`、发光或箭头必须真的在地图里。缺行记未覆盖（不算通过）；类名对不上、提示查不到、选了不提示却没写理由都报错。
 - **E1 设计里的玩法实体在地图里是对应的类型**：按钮是 func_button 一类，事件门和安全屋门是 prop_door_rotating 一类，电梯是 func_elevator / func_movelinear 且有碰撞，载具是有碰撞的 func_tracktrain，能打坏的杂物是 func_breakable 或物理道具……静态模型、不带碰撞的 prop_dynamic、只有 relay 的都不算（G4 第 8 条）。常见错误：能乘坐的载具换成碰不到的模型加计时 relay。
 - **E2 载具沿设计路线走**：path_track 链离设计路线每个点不超过 vehicle_path_tol_u。
 
