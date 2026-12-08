@@ -47,7 +47,7 @@ Kit 只放流程、格式、规则、脚本和模板，是只读的。项目的�
 | [D1](references/steps/D1-level-prep.md) | 关卡准备：分级、分段、面数初估、压缩与朝向 | 脚本；有压缩候选时拍板 |
 | [D2](references/steps/D2-structures.md) | 内部结构设计：先交整关的结构事实清单，再逐个画（含每个空间的室内意图） | 文字讨论一次；画完和 D3 一起交 |
 | [D3](references/steps/D3-areas.md) | 开放区设计，逐段画 | 和 D2 一起，整关页交一次 |
-| [D4](references/steps/D4-easter-eggs.md) | 彩蛋（先问用户） | 脚本 + 拍板 |
+| [D4](references/steps/D4-easter-eggs.md) | 彩蛋（先给建议，用户参考或自拟） | 脚本 + 拍板 |
 | [D5](references/steps/D5-compose.md) | 整关收口与合成 `spec.json` | 脚本 |
 | [D6](references/steps/D6-review.md) | 整关评审与盲审 | 拍板 |
 | [D7](references/steps/D7-handoff.md) | 交给生成 | 脚本 |
