@@ -74,7 +74,9 @@ def card_topology(mesh):
                 queue.extend(j for j in edges[edge] if j in active)
     return {"open_edges": sum(len(ids) == 1 for ids in edges.values()),
             "closed_components": len(components - nonclosed), "components": len(components),
-            "closed_core_faces": len(active), "weld_decimals": 5, "faces": len(faces)}
+            "closed_core_faces": len(active), "weld_decimals": 5, "faces": len(faces),
+            # a foliage card set is flat: a bench or crate has real thickness and must not pass as cards
+            "thickness_units": float(np.ptp(np.round(V, 5), axis=0).min()) if len(V) else 0.0}
 
 
 def foliage_evidence(content, mi, skin):
@@ -173,6 +175,22 @@ def configuration(raw):
         out.update(collision_mode=6, player=True, world=True, physics_objects=True,
                    breakable_config=False if f & 524288 else None, pickup_config=False,
                    evidence="base.fgd prop_door_rotating；开局转角/门通行另由 D1 核验")
+    elif cls == "func_door_rotating":
+        out.update(collision_mode="brush", player=True, world=True, physics_objects=True,
+                   breakable_config=False, pickup_config=False, physical_entity=False,
+                   evidence="base.fgd func_door_rotating；转门按实心笔刷处理，开局转角与通行另由 D1 核验")
+    elif cls == "func_illusionary":
+        out.update(collision_mode=None, player=False, world=False, physics_objects=False,
+                   breakable_config=False, pickup_config=False, physical_entity=False,
+                   evidence="base.fgd func_illusionary；只画不挡，任何碰撞要求都不该落在它身上")
+    elif cls == "func_nav_blocker":
+        out.update(collision_mode=None, player=False, world=False, physics_objects=False,
+                   breakable_config=False, pickup_config=False, physical_entity=False,
+                   evidence="base.fgd func_nav_blocker；只切 AI 导航，不做碰撞")
+    elif cls == "info_target" or (cls.startswith("weapon_") and cls.endswith("_spawn")):
+        out.update(collision_mode=None, player=False, world=False, physics_objects=False,
+                   breakable_config=False, pickup_config=False, physical_entity=False,
+                   evidence="base.fgd info_target / weapon_spawn；点实体没有几何和碰撞，刷点是否落地另由 S2 核验")
     elif cls in ("worldspawn", "func_detail", "func_brush", "func_breakable", "func_door", "func_movelinear", "func_tracktrain", "func_button"):
         enabled = not (cls == "func_movelinear" and f & 8) and not (cls == "func_door" and f & 4)
         if cls == "func_brush":
@@ -421,10 +439,13 @@ def check(c, md, design):
         # general size/name/furniture exemption, blocks=false/vault do not disable it.
         foliage = row.get("foliage_evidence", {}).get("eligible", False)
         collision_required = not planar and (not foliage or requirement.get("blocks") is True)
-        if foliage:
+        if foliage and row["model"].lower() not in getattr(c, "foliage_warned", set()):
+            warned = getattr(c, "foliage_warned", set())
+            warned.add(row["model"].lower())
+            c.foliage_warned = warned
             rep.add("A5", f"{row['id']} 纯枝叶卡片不默认要求碰撞",
                     "全部渲染三角面使用 alpha test 或半透明材质，焊接网格有开放边且没有闭合实体部分。",
-                    "保持枝叶可进入；明确挡路要求仍核验本体及已关联阻挡。", severity="WARN",
+                    "保持枝叶可进入；明确挡路要求仍核验本体及已关联阻挡。同一个模型只提醒一次。", severity="WARN",
                     key=key, where=row["origin"], entity={"model": row["model"]},
                     extra={"foliage_evidence": row["foliage_evidence"]})
         alternatives, association = replacement_shapes(row, rows, owner, requirement.get("id"))

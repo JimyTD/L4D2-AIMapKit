@@ -3603,6 +3603,49 @@ def check_mount_heights(c, md, design, anchored):
         rep.inapplicable("P6", "最终 BSP 没有匹配挂高声明的模型")
 
 
+def check_conclusions(c):
+    """Every object A5 could not cover needs a stated conclusion. Delivery must not pass on a blanket
+    "supported boundary": each uncovered key is either proven supported, exempt with a reason, or an open gap."""
+    rep = c.rep
+    if str(getattr(c, "step", "")) not in ("G9", "G10"):
+        return
+    uncovered = [row["object"] for row in rep.coverage.get("A5", []) if row.get("state") == "unsupported"]
+    if not uncovered:
+        return
+    p = root() / "work" / f"L{c.level:02d}" / "uncovered-conclusions.json"
+    c.rule_input_paths = getattr(c, "rule_input_paths", set()) | {p}
+    rows = {}
+    if p.is_file():
+        try:
+            body = rd(p)
+        except (OSError, ValueError) as e:
+            rep.add("A5", f"work/L{c.level:02d}/uncovered-conclusions.json 读不了：{e}",
+                    "没有结论清单，未覆盖对象就没法逐个交代。", "按 verify.md 的 A5 条重写。")
+            return
+        for row in (body.get("rows") if isinstance(body, dict) else body) or []:
+            if isinstance(row, dict) and row.get("key"):
+                rows[row["key"]] = row
+    missing = [k for k in uncovered if k not in rows]
+    if missing:
+        shown = "、".join(missing[:8]) + ("…" if len(missing) > 8 else "")
+        rep.add("A5", f"{len(missing)} 个未覆盖对象还没有结论：{shown}",
+                "未覆盖不算通过，也不该用一句“支持边界”代替逐个结论。",
+                "在 work/L<nn>/uncovered-conclusions.json 里每个 key 写 conclusions：supported（有证据）、exempt（写理由）、gap（还缺什么）。")
+    for key in sorted(set(rows) - set(uncovered)):
+        rep.add("A5", f"结论清单里的 {key} 没有对应的未覆盖对象", "多出来的行说明 key 写错或对象已经查掉了。",
+                "删掉这一行或改成实际的 key。", key=key)
+    for key, row in sorted(rows.items()):
+        verdict = str(row.get("conclusion") or "").strip()
+        if verdict not in ("supported", "exempt", "gap"):
+            rep.add("A5", f"{key} 的结论写成 {verdict or '空'}", "只能是 supported、exempt、gap。",
+                    "改成其中之一。", key=key)
+        elif verdict == "gap":
+            rep.add("A5", f"{key} 仍登记为 gap：{row.get('reason') or '没有写原因'}",
+                    "还有没补完的缺口，交付前要补掉或由负责人接受。", "补上实现，或把结论改成有证据的 supported/exempt。", key=key)
+        elif verdict == "exempt" and not str(row.get("reason") or "").strip():
+            rep.add("A5", f"{key} 判为豁免但没写理由", "豁免要有依据。", "补 reason。", key=key)
+
+
 def check_guidance(c, md, design):
     """K1: every interaction the player must know about has a row in work/L<nn>/guidance.json, and the cue the
     row names is really in the compiled map. A missing row stays uncovered (not silently passed)."""
@@ -4001,6 +4044,7 @@ def run(level, a) -> int:
     if "entities" in groups or "placement" in groups:
         import capabilities
         capabilities.check(c, md, design)
+        check_conclusions(c)
     if "supply" in groups:
         check_supply(c, md, design)
     if "hazard" in groups:
