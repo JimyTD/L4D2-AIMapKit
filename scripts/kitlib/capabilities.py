@@ -80,14 +80,18 @@ def card_topology(mesh):
 
 
 def foliage_evidence(content, mi, skin):
-    """Confirm alpha parameters for every rendered triangle's selected skin slot."""
+    """Confirm alpha parameters for every rendered triangle's selected skin slot.
+
+    A model that ships a collision model (PHY) is meant to block players, so it never counts as
+    foliage cards even when all its materials are alpha tested (e.g. props_urban/bench001)."""
     from pathlib import PurePosixPath
     from srctools.vmt import Material
     from srctools.filesys import VirtualFileSystem
     cache = mi.setdefault("foliage_evidence_cache", {})
     if skin in cache:
         return cache[skin]
-    evidence = {"eligible": False, "materials": [], "reason": None}
+    phy_present = mi.get("phy_present", bool(mi.get("pieces")))
+    evidence = {"eligible": False, "materials": [], "reason": None, "phy_present": phy_present}
     cache[skin] = evidence
     mesh, slots, skins = mi.get("mesh"), mi.get("mesh_material_slots"), mi.get("material_skins", [])
     if mesh is None or slots is None or not len(mesh[1]) or len(slots) != len(mesh[1]) or not 0 <= skin < len(skins):
@@ -134,6 +138,7 @@ def foliage_evidence(content, mi, skin):
             evidence["reason"] = rec["reason"]
     evidence["eligible"] = (not evidence["reason"] and bool(evidence["materials"])
                             and all(m["alpha"] for m in evidence["materials"])
+                            and not phy_present
                             and evidence["open_edges"] > 0 and evidence["closed_components"] == 0
                             and evidence["closed_core_faces"] == 0)
     return evidence

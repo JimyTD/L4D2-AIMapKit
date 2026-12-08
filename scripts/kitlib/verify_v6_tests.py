@@ -213,6 +213,12 @@ class FoliageTests(unittest.TestCase):
                     self.assertTrue(row["foliage_evidence"]["eligible"])
                     r = audit([row])
                     self.assertFalse(any(f["check"] == "A5" and f["severity"] == "FAIL" for f in r.findings))
+            # bench001 is alpha tested throughout but ships a PHY: a bench, never foliage cards.
+            mi = content.model("models/props_urban/bench001.mdl")
+            evidence = capabilities.foliage_evidence(content, mi, 0)
+            self.assertTrue(evidence["phy_present"])
+            self.assertTrue(all(m["alpha"] for m in evidence["materials"]))
+            self.assertFalse(evidence["eligible"])
 
 
 def run():
