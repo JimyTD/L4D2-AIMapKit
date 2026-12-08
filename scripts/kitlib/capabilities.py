@@ -376,6 +376,7 @@ def check(c, md, design):
     rows = md.object_inventory()
     c.object_facts = rows
     requirements = {}
+    block_groups = {}
     for key, owner, obj, p, lv in design.objects() if design else []:
         for row in rows:
             name = row["raw"].get("targetname", "")
@@ -402,8 +403,10 @@ def check(c, md, design):
                     rep.uncovered("A5", row["id"], cfg.get("reason", "brush/blocker 配置未覆盖"))
                 elif row["parse_support"] not in ("convex_brush", "blocker_box"):
                     rep.uncovered("A5", row["id"], "brush/blocker 真实几何未覆盖")
-                elif requirement.get("blocks") is True and cfg.get("collision_mode") != "trigger" and not cfg.get("player"):
-                    rep.add("A5", f"{key} 要求挡玩家但 brush/blocker 配置不挡玩家", "阻挡按对应对象配置核验。", "落实已有阻挡要求。", key=key)
+                elif requirement.get("blocks") is True and cfg.get("collision_mode") != "trigger":
+                    group = block_groups.setdefault(key, {"ok": False, "rows": []})
+                    group["rows"].append(row["id"])
+                    group["ok"] = group["ok"] or bool(cfg.get("player"))
             # BSP spawners do not prove the spawned item's runtime capability.
             # Keep these omissions visible instead of reporting no pickup objects.
             if row["kind"] == "entity" and row["raw"].get("classname") in SUPPLY_PLACEMENT_ENTITIES:
@@ -430,6 +433,8 @@ def check(c, md, design):
             # The FGD default model of a spawner is display-only: the spawner itself has no geometry
             # or collision, so A5 must not ask it to block or carry surfaces. S2 checks where it lands.
             row["use_evidence"]["spawner_display_model"] = row["model"]
+            if requirement.get("blocks") is True:
+                block_groups.setdefault(key, {"ok": False, "rows": []})["rows"].append(row["id"])
             runtime_objects += 1
             rep.runtime("A7", row["id"], "武器/物品刷点带 FGD 默认显示模型；刷点本体的碰撞、物理、拾取与生成物 AI 使用待运行，静态不按有形物件要求碰撞")
             continue
@@ -470,8 +475,10 @@ def check(c, md, design):
             rep.add("A5", f"有形物件 {row['id']} 无有效碰撞", "有形且能使用碰撞的物件默认有碰撞。",
                     "选择支持的碰撞实现；已有独立阻挡须建立对象关联并复算覆盖。", key=key, where=row["origin"],
                     entity={"model": row["model"], "class": row["raw"].get("classname")})
-        if requirement.get("blocks") is True and conf.get("player") is False and not alternatives:
-            rep.add("A5", f"{key} 要求挡玩家但有效配置不挡玩家", "有 PHY 不代表挡玩家，碎屑碰撞组另有语义。", "修正对应对象的碰撞配置。", key=key)
+        if requirement.get("blocks") is True:
+            group = block_groups.setdefault(key, {"ok": False, "rows": []})
+            group["rows"].append(row["id"])
+            group["ok"] = group["ok"] or bool(conf.get("player")) or bool(alternatives)
         if conf.get("physics_objects") is None:
             rep.uncovered("A5", row["id"], "碎屑对相关物理对象的碰撞组细分未覆盖")
         if requirement.get("breakable"):
@@ -507,6 +514,11 @@ def check(c, md, design):
                 rep.uncovered("A6", row["id"], "hull/AABB 是已配置回退，不能代替精确 PHY 表面证据")
         elif collision_required:
             rep.uncovered("A6", row["id"], "缺可用碰撞几何，无法比较表面")
+    for key, group in block_groups.items():
+        if key and not group["ok"]:
+            rep.add("A5", f"{key} 要求挡玩家但有效配置不挡玩家",
+                    "有 PHY 不代表挡玩家；刷点、导航阻挡、info_target 这类辅助体不单独承担挡路要求。",
+                    "修正本体或同元素里真正挡玩家的实体。", key=key, extra={"objects": group["rows"]})
     if not static_objects:
         rep.inapplicable("A5", "完整 BSP 实体/static prop/刷体母表无静态碰撞能力对象或明确能力要求")
     if not nmodels:

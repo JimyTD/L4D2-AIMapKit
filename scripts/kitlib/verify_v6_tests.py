@@ -25,6 +25,41 @@ def audit(rows, design=None):
     return c.rep
 
 
+def design_objects(objects):
+    return SimpleNamespace(objects=lambda: objects)
+
+
+class HelperFamilyTests(unittest.TestCase):
+    """A design object named o_x maps to a body plus helpers; only the body carries the blocking requirement."""
+
+    def rows(self, spawner_name=None):
+        body = model_row(cls="prop_dynamic", targetname="o_bar_door", solid="6")
+        body["id"], body["model"] = "entity:1", "models/fixture_door.mdl"
+        helper = model_row(cls="weapon_ammo_spawn", targetname=spawner_name or "o_bar_9",
+                           model="models/props/terror/ammo_stack.mdl")
+        helper["id"], helper["model"] = "entity:2", "models/props/terror/ammo_stack.mdl"
+        helper["configuration"] = capabilities.configuration({"classname": "weapon_ammo_spawn"})
+        return body, helper
+
+    def test_body_and_helper_pass_and_spawner_is_display_only(self):
+        body, helper = self.rows()
+        design = design_objects([("c/object/-/o_bar", "c", {"id": "o_bar", "blocks": True}, None, None)])
+        r = audit([body, helper], design)
+        blocks = [f for f in r.findings if f["check"] == "A5" and "要求挡玩家" in f["what"]]
+        self.assertFalse(blocks)
+        self.assertEqual(helper["use_evidence"]["spawner_display_model"], "models/props/terror/ammo_stack.mdl")
+        self.assertTrue(any(x["object"] == "entity:2" and x["state"] == "pending_runtime"
+                            for x in r.coverage.get("A7", [])))
+
+    def test_helper_alone_still_fails_once(self):
+        _, helper = self.rows()
+        design = design_objects([("c/object/-/o_bar", "c", {"id": "o_bar", "blocks": True}, None, None)])
+        r = audit([helper], design)
+        blocks = [f for f in r.findings if f["check"] == "A5" and "要求挡玩家" in f["what"]]
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0]["key"], "c/object/-/o_bar")
+
+
 class StockSurfaceTests(unittest.TestCase):
     def test_same_mesh_archive_warn_embedded_raw_fail_unknown_uncovered(self):
         for source, severity in (("game_archive_source_unconfirmed", "WARN"), ("BSP", "FAIL"),
