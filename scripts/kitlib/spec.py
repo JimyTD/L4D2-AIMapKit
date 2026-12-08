@@ -33,7 +33,7 @@ from pathlib import Path
 
 from shapely.geometry import Point, Polygon
 
-from project import COORD_MAX_U, KitError, decision_items, decisions, decisions_stamp, plan, plan_level, root
+from project import COORD_MAX_U, KitError, budget_goal, decision_items, decisions, decisions_stamp, plan, plan_level, root
 from project import level_dir as ldir
 from fmt import BIG_EVENT_TYPES, supply_counts_design, supply_req_label, vehicle_events
 from structure import base_file, layout_shift, level_frame, load_spec, plan_refs_valid
@@ -363,10 +363,12 @@ def run(level_dir: Path):
     site_faces = sum(dec["brushside_estimate"]["per_site_m2"] * Polygon(s["area"]).area for s in sites.values())
     total = sum(e["total"] for e in est.values() if e) + round(site_faces)
     cap = dec["brushside_cap"]
-    goal = dec["map_budget_ratio"]["goal"]
-    ok("预算", f"整关 brushside 估算 ≤ 上限的 {goal:.0%}", total <= cap * goal,
+    goal, exception = budget_goal(dec["map_budget_ratio"], level)
+    label = f"整关 brushside 估算 ≤ 上限的 {goal:.0%}" + ("（负责人已批准例外）" if exception else "")
+    ok("预算", label, total <= cap * goal,
        f"约 {total} / {cap}（{total / cap:.0%}）；结构体 {sum(e['total'] for e in est.values() if e)}，开放区 {round(site_faces)}")
-    budget = {"estimate_total": total, "cap": cap, "goal": goal, "by_building": est, "sites_faces": round(site_faces)}
+    budget = {"estimate_total": total, "cap": cap, "goal": goal, "approved": exception,
+              "by_building": est, "sites_faces": round(site_faces)}
 
     # ---- Hammer range
     lim = COORD_MAX_U - dec["map_margin_u"]

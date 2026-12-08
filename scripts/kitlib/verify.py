@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from project import COORD_MAX_U, KIT, KitError, decision_items, level_dir, local, rd, root, wr
+from project import COORD_MAX_U, KIT, KitError, budget_goal, decision_items, level_dir, local, rd, root, wr
 
 # engine facts (references/engine-facts.md)
 PLAYER_HALF_W = 16.0   # standing hull 32 x 32 x 72 (VEC_HULL_MIN/MAX)
@@ -425,11 +425,11 @@ def check_compile(c, md, log, design=None):
                 "引擎拒绝加载坐标范围超出 ±16384 的地图。", "通常是上面 C2 的无界笔刷；也可能是有东西放在了地图外。")
     rep.ran("C4")
     nb, ns, npl, ne = len(b.brushes), sum(len(x.sides) for x in b.brushes), len(b.planes), len(md.ents)
-    ratio = c.dec("map_budget_ratio")
-    goal = ratio["goal"] if isinstance(ratio, dict) else ratio
+    goal, exception = budget_goal(c.dec("map_budget_ratio"), c.level)
     for name, n, cap in (("笔刷", nb, c.dec("brush_cap")), ("笔刷面", ns, c.dec("brushside_cap"))):
         if n > cap * goal:
-            rep.add("C4", f"{name} {n} 个，超过上限 {cap} 的 {goal:.0%}", "接近上限时再加东西就编译失败；G9 硬标准要求留余量。",
+            why = "已批准的例外仍被超出" if exception else "接近上限时再加东西就编译失败；G9 硬标准要求留余量。"
+            rep.add("C4", f"{name} {n} 个，超过上限 {cap} 的 {goal:.0%}", why,
                     "按美术规范的预算规则改做法（凹进的画贴图、远处不建）。")
     if npl > MAX_PLANES:
         rep.add("C4", f"平面 {npl} 个，超过引擎上限 {MAX_PLANES}", "超了 vbsp 失败或地图坏掉。", "减少斜面和细碎笔刷。")

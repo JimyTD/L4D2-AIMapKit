@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 
 from geo import load
-from project import KitError, level_dir, need, rd, wr
+from project import KitError, budget_goal, level_dir, need, rd, wr
 from shapely.geometry import Polygon
 
 
@@ -22,7 +22,7 @@ def run(level: int) -> int:
     g = rd(p)
     k = need("brushside_estimate")
     cap = need("brushside_cap")
-    goal = need("map_budget_ratio")["goal"]
+    goal, exception = budget_goal(need("map_budget_ratio"), level)
     w = load()
     rot = g.get("orientation", {}).get("rotate_deg", 0)
     rows, total = [], 0
@@ -51,7 +51,10 @@ def run(level: int) -> int:
     for sid, grade, f in rows:
         print(f"{sid:<24} {grade:<4} {f:>6}")
     ok = total <= cap * goal
-    print(f"合计约 {total} / 上限 {cap}（{total / cap:.0%}，目标 ≤ {goal:.0%}）：{'在预算内' if ok else '超预算，在 D1 缩范围或降级'}")
-    wr(level_dir(level) / "grades.estimate.json", {"total": total, "cap": cap, "goal": goal, "rows": rows, "failed": 0 if ok else 1})
+    how = f"负责人已批准例外 ≤ {goal:.0%}" if exception else "超预算，在 D1 缩范围或降级，或申请负责人批准小幅例外"
+    print(f"合计约 {total} / 上限 {cap}（{total / cap:.0%}，目标 ≤ {goal:.0%}）：{'在预算内' if ok else how}")
+    wr(level_dir(level) / "grades.estimate.json", {"total": total, "cap": cap, "goal": goal,
+                                                  "approved": exception, "rows": rows,
+                                                  "failed": 0 if ok else 1})
     return 0 if ok else 1
 

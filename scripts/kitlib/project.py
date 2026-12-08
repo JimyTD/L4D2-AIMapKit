@@ -96,6 +96,34 @@ def need(key: str):
     return decisions()[key]
 
 
+def budget_goal(value, level: int):
+    """Budget ratio to check against, and the user-approved exception if one is recorded.
+
+    value is decisions.json map_budget_ratio: a bare number (old projects) or
+    {"goal", "warn", "fail", "request_max", "approved": [{"level", "ratio", "date", "by", "why"}]}.
+    An exception counts only within request_max, and only with the user's words and date, so a
+    fabricated entry shows up in review instead of silently loosening the budget.
+    """
+    if not isinstance(value, dict):
+        return value, None
+    goal = value["goal"]
+    for entry in value.get("approved") or []:
+        if int(entry.get("level") or 0) != int(level):
+            continue
+        ratio = entry.get("ratio")
+        if not isinstance(ratio, (int, float)):
+            raise KitError(f"map_budget_ratio.approved 里第 {level} 关的 ratio 不是数字")
+        if not entry.get("why") or not entry.get("date"):
+            raise KitError(f"map_budget_ratio.approved 第 {level} 关缺 why（负责人原话）或 date")
+        request_max = value.get("request_max")
+        if request_max is not None and ratio > request_max:
+            raise KitError(
+                f"第 {level} 关预算按 {ratio:.0%} 申请，超过可申请上限 {request_max:.0%}："
+                "超这么多必须缩范围或降级，不能申请例外")
+        return max(goal, ratio), entry
+    return goal, None
+
+
 @lru_cache(None)
 def local() -> dict:
     p = root() / "kit.local.json"

@@ -156,6 +156,7 @@ def run() -> int:
         bad += legacy_approval_checks(proj)
         bad += kb_checks(proj)
         bad += route_geom_checks()
+        bad += budget_checks()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     for what, rel, fn, must in CASES:
@@ -204,6 +205,50 @@ def run() -> int:
     bad += ground_slope_checks()
     print("selftest: " + ("全部通过" if not bad else f"{bad} 项没通过"))
     return 1 if bad else 0
+
+
+def budget_checks() -> int:
+    """Budget goal honours a user-approved exception only within request_max."""
+    from project import KitError, budget_goal
+
+    bad = 0
+
+    def expect(what, passed, detail=""):
+        nonlocal bad
+        print(("OK   " if passed else "FAIL ") + what + ("" if passed else "：" + str(detail)))
+        bad += 0 if passed else 1
+
+    goal, exception = budget_goal(0.6, 4)
+    expect("预算：裸数字照旧当目标", goal == 0.6 and exception is None, (goal, exception))
+
+    goal, exception = budget_goal({"goal": 0.6, "warn": 0.8, "fail": 1.0}, 4)
+    expect("预算：没有 approved 时按 goal", goal == 0.6 and exception is None, (goal, exception))
+
+    approved = {"level": 4, "ratio": 0.64, "date": "2026-12-08", "by": "负责人",
+                "why": "超标不大可以先申请批准，这次我批准"}
+    value = {"goal": 0.6, "request_max": 0.70, "approved": [approved]}
+    goal, exception = budget_goal(value, 4)
+    expect("预算：批准的例外在 request_max 内生效并原样返回",
+           goal == 0.64 and exception == approved, (goal, exception))
+
+    goal, exception = budget_goal(value, 3)
+    expect("预算：别的关的批准不影响本关", goal == 0.6 and exception is None, (goal, exception))
+
+    try:
+        budget_goal({"goal": 0.6, "request_max": 0.70,
+                     "approved": [dict(approved, ratio=0.75)]}, 4)
+        expect("预算：超过 request_max 的申请报错", False, "没有报错")
+    except KitError as e:
+        expect("预算：超过 request_max 的申请报错", "request_max" in str(e) or "上限" in str(e), e)
+
+    try:
+        budget_goal({"goal": 0.6, "request_max": 0.70,
+                     "approved": [dict(approved, why="")]}, 4)
+        expect("预算：缺负责人原话的批准报错", False, "没有报错")
+    except KitError as e:
+        expect("预算：缺负责人原话的批准报错", "why" in str(e), e)
+
+    return bad
 
 
 def handoff_checks(proj) -> int:

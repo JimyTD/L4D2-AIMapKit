@@ -11,7 +11,7 @@
    - **有候选**：出压缩方案 `compress.json`，用 `kit detail compress` 核验，它会生成压缩前后的对照图（两图并排，结构体不缩，只缩结构体之间的开阔段，图下列出每段压缩前后的长度和纯跑秒数）。交用户时附：对照图；方位和视线检查结果（该看到的地标压完还看得到吗、方向歪没歪）；你的建议和理由。用户要判断的是：压完以后这段路的感觉对不对、熟悉这里的人还认不认得出来。
    - 用户不是关卡设计师：只给他看得到的依据和明确的建议，不让他凭空定比例。
 4. **朝向**：整关转不转、为什么。结构体斜放会多出 bevel 面，代价要算进预算。这是技术取舍，写清理由即可，不需要用户判断。
-5. **面数初估**：`kit detail estimate <n>`，超预算就在这一步缩范围或降级。
+5. **面数初估**：`kit detail estimate <n>`。超 `goal` 先在 D1 缩范围或降级；缩不下去、超出不多的（不超过 `map_budget_ratio.request_max`），把估算、超在哪个构件类别和减量候选一起交给用户，申请按实际比例批准例外。用户批准后把这一关写进 `map_budget_ratio.approved`（`level`、实际 `ratio`、`date`、`by`、`why` 抄用户原话），重跑 estimate。超 `request_max` 的一律缩范围或降级，不能申请。
 6. **建事件表和总图**：建 `events.json`（先列全规划里的事件）和 `layout.json`。之后每写完一个结构体或开放区就登记进总图，每次核验顺带跑 `kit detail layout`。
 7. 在 `design/detail/L<n>/README.md` 写下分级、地标、分段，以及压缩和朝向的决定。
 
@@ -22,7 +22,7 @@
 
 ## 完成
 
-`kit detail estimate` 在预算内，`layout.json` 写了压缩决定。有压缩候选时，用户拍板后跑 `kit approve L<nn>/D1`；没有候选时 `kit status` 自动显示完成。
+`kit detail estimate` 在预算内（本关已写进 `map_budget_ratio.approved` 的，按批准的 `ratio` 判），`layout.json` 写了压缩决定。有压缩候选时，用户拍板后跑 `kit approve L<nn>/D1`；没有候选时 `kit status` 自动显示完成。
 
 ## 常见坑
 

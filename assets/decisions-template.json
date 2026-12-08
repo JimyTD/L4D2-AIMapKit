@@ -96,7 +96,7 @@
    "unit": "占上限比例",
    "status": "暂定",
    "step": "P3",
-   "hint": "{\"goal\": 设计估算目标, \"warn\": 警告线, \"fail\": 失败线}，都是 brushside_cap 的比例。技术值，由 agent 填默认值、标暂定，生成线实测后调"
+   "hint": "{\"goal\": 设计估算目标, \"warn\": 警告线, \"fail\": 失败线, \"request_max\": 准予申请例外的最高比例（建议 0.70）, \"approved\": [{\"level\": 关号, \"ratio\": 批准的估算比例, \"date\": \"YYYY-MM-DD\", \"by\": \"负责人\", \"why\": \"负责人原话\"}]}，都是 brushside_cap 的比例。超 goal 先缩范围或降级；缩不下去且不超 request_max 的，在停顿点申请负责人批准，批准后写入 approved 再重跑。技术值，由 agent 填默认值、标暂定，生成线实测后调"
   },
   {
    "id": "brushside_estimate",

@@ -68,7 +68,7 @@ kit verify <关号> [--step G3|G4|G5|G6|G7|G9] [--build quick|full] [--only 组,
 - **C1 无漏点**。有漏点时 vvis 不做、vrad 全图照亮。原版地图全部封闭。
 - **C2 vbsp 日志没有 bounds out of range**。vbsp 把近乎轴向的斜面吸附成轴向却不挪距离，细长的刷子编译时变成无界，退出码 0，游戏拒绝加载（Map coordinate extents are too large）。只看最后一次 vbsp 的输出。
 - **C3 编译后世界包围盒在 ±16384 以内**（引擎上限，见 [engine-facts.md](engine-facts.md)）。
-- **C4 笔刷、笔刷面不超 map_budget_ratio.goal 乘上限；平面不超 65536；实体超过 2048 提醒**。
+- **C4 笔刷、笔刷面不超 map_budget_ratio 的判定比例乘上限（本关在 `approved` 里有批准记录的取批准的 `ratio`）；平面不超 65536；实体超过 2048 提醒**。
 - **C5 vbsp 没有丢掉模型**：日志里的 Error loading studio model、Static prop … outside the map、不能做静态道具。这些模型在地图里直接消失，日志只有一行。
 - **C6 说是完整编译的，日志里 vvis、vrad 都完整跑过**（--build full 时查）：快速档的可见性和光照是粗估，当完整编译交付或发布，进游戏才发现帧率和光照不对。
 - **C7 完整编译的这份 VMF 先在快速档上过了 kit verify**（完整编译时查）：`work/L<nn>/verify-quick.json` 记的 VMF 指纹和这次相同、passed 为 true、没加 --only、跑到的步骤不早于这次。`passed` 只看已执行的静态项有没有错，不看还有多少对象没覆盖（覆盖到什么程度另看 `coverage_complete` 和 `kit status`，交付看覆盖清单）。没有快速档记录就说明快速档能查出的问题被拖到了完整编译以后。
