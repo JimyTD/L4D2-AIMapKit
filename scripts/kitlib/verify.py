@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from project import COORD_MAX_U, KIT, KitError, budget_goal, decision_items, level_dir, local, rd, root, wr
+from project import COORD_MAX_U, KIT, KitError, budget_goal, decision_items, level_dir, level_items, local, rd, root, wr
 
 # engine facts (references/engine-facts.md)
 PLAYER_HALF_W = 16.0   # standing hull 32 x 32 x 72 (VEC_HULL_MIN/MAX)
@@ -186,7 +186,7 @@ class Ctx:
     def __init__(self, level, bsp, vmf, log, overrides, generator):
         self.level, self.bsp_path, self.vmf_path, self.log_path = level, bsp, vmf, log
         self.overrides, self.generator = overrides, generator
-        self.items = {i["id"]: i for i in decision_items()}
+        self.items = {i["id"]: i for i in level_items(decision_items(), level)}
         self.used = set()
         self.rep = Report()
         self.build, self.build_from, self.build_why, self.step, self.out_dir = "full", "", [], "G9", None
@@ -286,7 +286,7 @@ def write_inputs(level, vmf, used) -> int:
     if not spec_p.exists():
         raise KitError(f"没有 {rel(spec_p)}：先跑 kit spec {level}")
     ids = [x for u in used or [] for x in u.split(",") if x]
-    now = {i["id"]: i.get("value") for i in decision_items()}
+    now = {i["id"]: i.get("value") for i in level_items(decision_items(), level)}
     miss = [k for k in ids if k not in now]
     if miss:
         raise KitError(f"decisions.json 里没有 {', '.join(miss)}")
@@ -321,7 +321,7 @@ def check_fresh(c, md, design_files, spec=None):
         if inputs is not None:
             # elements.json is derived from spec.json, so with a spec fingerprint neither file's time matters
             files = [p for p in files if p.name != "decisions.json" and not (p.name in ("spec.json", "elements.json") and "spec" in inputs)]
-            now = {i["id"]: i.get("value") for i in decision_items()}
+            now = {i["id"]: i.get("value") for i in level_items(decision_items(), c.level)}
             changed = [k for k, v in (inputs.get("decisions") or {}).items() if now.get(k) != v]
             if changed:
                 rep.add("F1", f"地图用到的标准值改过了：{', '.join(changed[:8])}" + ("…" if len(changed) > 8 else "") + "（生成时的值和 decisions.json 现在的值不同）",

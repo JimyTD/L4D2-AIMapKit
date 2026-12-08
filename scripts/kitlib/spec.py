@@ -33,7 +33,7 @@ from pathlib import Path
 
 from shapely.geometry import Point, Polygon
 
-from project import COORD_MAX_U, KitError, budget_goal, decision_items, decisions, decisions_stamp, plan, plan_level, root
+from project import COORD_MAX_U, KitError, budget_goal, decision_items, decisions, decisions_stamp, level_items, plan, plan_level, root
 from project import level_dir as ldir
 from fmt import BIG_EVENT_TYPES, supply_counts_design, supply_req_label, vehicle_events
 from structure import base_file, layout_shift, level_frame, load_spec, plan_refs_valid
@@ -367,8 +367,11 @@ def run(level_dir: Path):
     label = f"整关 brushside 估算 ≤ 上限的 {goal:.0%}" + ("（负责人已批准例外）" if exception else "")
     ok("预算", label, total <= cap * goal,
        f"约 {total} / {cap}（{total / cap:.0%}）；结构体 {sum(e['total'] for e in est.values() if e)}，开放区 {round(site_faces)}")
-    budget = {"estimate_total": total, "cap": cap, "goal": goal, "approved": exception,
+    budget = {"estimate_total": total, "cap": cap, "goal": goal,
               "by_building": est, "sites_faces": round(site_faces)}
+    if exception:
+        # only levels with an approved exception carry the field: the others' spec stays byte-identical
+        budget["approved"] = exception
 
     # ---- Hammer range
     lim = COORD_MAX_U - dec["map_margin_u"]
@@ -391,7 +394,7 @@ def run(level_dir: Path):
         "entrances": layb["entrances"],
         "events": events,
         "budget_estimate": budget,
-        "standards": decision_items(),
+        "standards": level_items(decision_items(), level),
         "stats": {"structures": len(blds), "areas": len(sites), "events": len(events), "easter_egg_objects": egg_items,
                   "plan_refs_landed": sum(1 for w in want if w in landed), "plan_refs_total": len(want)},
     }
@@ -408,7 +411,7 @@ def run(level_dir: Path):
     if not sp.exists() or sp.read_text(encoding="utf-8") != text:  # unchanged content keeps its time, readers see no change
         sp.write_text(text, encoding="utf-8")
     failed = [r for r in res if not r["pass"]]
-    (level_dir / "spec.check.json").write_text(json.dumps({"passed": len(res) - len(failed), "failed": len(failed), **decisions_stamp(), "results": res},
+    (level_dir / "spec.check.json").write_text(json.dumps({"passed": len(res) - len(failed), "failed": len(failed), **decisions_stamp(level), "results": res},
                                                           ensure_ascii=False, indent=1), encoding="utf-8")
     for r in res:
         if not r["pass"] or "-v" in sys.argv:

@@ -436,7 +436,9 @@ def _newer(out, inputs):
     if out.name.endswith(".check.json"):
         rep = rd(out)
         fp = rep.get("decisions_fp")
-        if fp and "decisions_used" in rep and fp != _dec_fp(rep["decisions_used"]):
+        # reports under design/detail/L<nn>/ are compared with the values that level sees
+        level = next((int(part[1:]) for part in out.parts if re.fullmatch(r"L\d+", part)), None)
+        if fp and "decisions_used" in rep and fp != _dec_fp(rep["decisions_used"], level):
             return False
     return True
 
@@ -486,9 +488,9 @@ def _gaps_state(ld: Path) -> str:
     return msg
 
 
-def _dec_fp(ids):
+def _dec_fp(ids, level=None):
     from project import decisions_fp
-    return decisions_fp(ids, rd(root() / "standards" / "decisions.json")["items"])
+    return decisions_fp(ids, rd(root() / "standards" / "decisions.json")["items"], level)
 
 
 def status() -> int:

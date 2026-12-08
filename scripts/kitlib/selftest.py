@@ -251,7 +251,7 @@ def release_root_checks() -> int:
 
 def budget_checks() -> int:
     """Budget goal honours a user-approved exception only within request_max."""
-    from project import KitError, budget_goal
+    from project import KitError, budget_goal, decisions_fp, level_items
 
     bad = 0
 
@@ -289,6 +289,19 @@ def budget_checks() -> int:
         expect("预算：缺负责人原话的批准报错", False, "没有报错")
     except KitError as e:
         expect("预算：缺负责人原话的批准报错", "why" in str(e), e)
+
+    # approving level 4's exception must not make the other levels' reports and maps look stale
+    before = [{"id": "map_budget_ratio", "value": {"goal": 0.6, "warn": 0.8, "fail": 1.0}}]
+    after = [{"id": "map_budget_ratio", "value": {"goal": 0.6, "warn": 0.8, "fail": 1.0,
+                                                   "request_max": 0.70, "approved": [approved]}}]
+    ids = ["map_budget_ratio"]
+    expect("预算：批准第 4 关后第 1 关的标准指纹不变",
+           decisions_fp(ids, before, 1) == decisions_fp(ids, after, 1), (decisions_fp(ids, before, 1), decisions_fp(ids, after, 1)))
+    expect("预算：第 1 关看到的标准值里没有别关的批准", level_items(after, 1) == before, level_items(after, 1))
+    expect("预算：第 4 关的标准指纹随批准改变",
+           decisions_fp(ids, before, 4) != decisions_fp(ids, after, 4))
+    goal, exception = budget_goal(level_items(after, 4)[0]["value"], 4)
+    expect("预算：第 4 关看到的标准值仍带自己的批准", goal == 0.64 and exception == approved, (goal, exception))
 
     return bad
 

@@ -77,19 +77,40 @@ def decisions() -> dict:
 USED: set = set()  # ids of the standards this process actually read (a check report records them)
 
 
-def decisions_fp(ids=None, items=None) -> str:
+def level_items(items, level) -> list:
+    """decisions.json items as one level sees them. map_budget_ratio keeps only this level's approved entries
+    (and request_max only when it has one), so approving another level's budget exception does not make this
+    level's check reports, generator inputs or verify reports look stale."""
+    view = []
+    for item in items:
+        value = item.get("value")
+        if item["id"] == "map_budget_ratio" and isinstance(value, dict):
+            own = [e for e in value.get("approved") or [] if int(e.get("level") or 0) == int(level)]
+            kept = {k: v for k, v in value.items() if k not in ("approved", "request_max")}
+            if own:
+                kept = {**value, "approved": own}
+            item = {**item, "value": kept}
+        view.append(item)
+    return view
+
+
+def decisions_fp(ids=None, items=None, level=None) -> str:
     """Fingerprint of the values of the given standards (default: the ones read so far in this process).
-    Only values count, not why/status/notes. kit status recomputes it over the same ids."""
+    Only values count, not why/status/notes. kit status recomputes it over the same ids. With a level, the
+    values are the ones that level sees (level_items)."""
     import hashlib
     ids = sorted(USED if ids is None else ids)
-    allv = {i["id"]: i.get("value") for i in (items if items is not None else decision_items())}
+    items = items if items is not None else decision_items()
+    if level is not None:
+        items = level_items(items, level)
+    allv = {i["id"]: i.get("value") for i in items}
     vals = {k: allv.get(k) for k in ids}
     return hashlib.sha256(json.dumps(vals, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:12]
 
 
-def decisions_stamp() -> dict:
+def decisions_stamp(level=None) -> dict:
     """What a check report stores: the standards it read and the fingerprint of their values."""
-    return {"decisions_used": sorted(USED), "decisions_fp": decisions_fp()}
+    return {"decisions_used": sorted(USED), "decisions_fp": decisions_fp(level=level)}
 
 
 def need(key: str):

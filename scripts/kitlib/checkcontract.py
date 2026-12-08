@@ -130,7 +130,7 @@ def input_manifest(c, md=None):
 def consume(report, n, bsp):
     """Actual step's required IDs, versions, inputs and mixed coverage, fail closed."""
     from vmap import MapData
-    from project import decision_items
+    from project import decision_items, level_items
     why = []
     try:
         required = required_rules(report.get("step"))
@@ -163,7 +163,7 @@ def consume(report, n, bsp):
             why.append(f"{cid} 缺本次 BSP/设计输入绑定")
         current = dict(inputs)
         current["files"] = {p: file_hash(p) for p in inputs.get("files", {})}
-        values = {i["id"]: i.get("value") for i in decision_items()}
+        values = {i["id"]: i.get("value") for i in level_items(decision_items(), n)}
         current["decisions"] = {k: values.get(k) for k in inputs.get("decisions", {})}
         current["overrides"] = {k: values.get(k) for k in inputs.get("overrides", {})}
         if inputs.get("resources"):
