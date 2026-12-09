@@ -57,6 +57,18 @@
 
 结构写精确：来不来 Tank、来几只、靠什么结束、守多久。手感只选档位。普通感染者和特感的日常刷新由导演负责，不写。
 
+## 整关要素表 `ident.json`（D5，脚本生成）
+
+`kit spec <n>` 把各文件的要素表汇总成 `design/detail/L<n>/ident.json`：每条带整关唯一的 `key`（`<所属>/ident/-/<id>`）和换算到项目坐标的位置 `region_m`，地标列在 `landmarks`。生成线的 `kit ident` 和 `kit verify` 的 R3 读它。不手改。
+
+核验要求：每个结构体和开放区都写了要素表；每个地标有要素表条目，且条目的照片有“官方”或“确认”等级；每条能定出位置（或写了 `how`）。`face` 指的外墙从路线上看不到时只提醒。本关已有 D6 拍板记录（要素表之前设计的关）的，缺要素表只提醒，不判失败。
+
+## 生成图对比（D6）
+
+- `preview.json`（设计线写）：`{"views": [{"id", "at": [x, y], "yaw_deg", "photo": 照片编号, "fov_deg"}]}`。视点数不超过 `ident_preview_views_max`，站位和朝向尽量接近照片拍摄的位置。
+- `preview/prompts.json`（`kit detail describe <n>` 写）：每个视点一段画面描述（只从设计数据来，去掉地名）、`prompt_sha`、视点里的要素表 key。
+- `preview/<视点 id>.png`：照描述生成的图。
+- `PREVIEW-REVIEW.json`（设计线写）：`{"views": [{"id", "photo", "image", "prompt_sha", "items": [{"key", "ok", "result"}], "missing": ["实景有、生成图没有的"]}]}`；本关不做时写 `{"skipped": "理由"}`。`kit page` 把它放进整关页的“要素表”页签；`prompt_sha` 和现在的描述对不上，标“描述已变，图是旧的”。
 ## 整关规格 `spec.json`（D5，脚本生成）
 
 由 `kit spec <n>` 合成，给生成线读。内容包括：每个结构体模块的 Hammer 位置和转角、每段开放区的完整数据、事件表、面数估算，以及当时的待决定列表。跨文件核验的结果写在 `spec.check.json`。

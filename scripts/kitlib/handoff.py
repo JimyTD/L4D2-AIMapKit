@@ -28,6 +28,7 @@ STRUCTURE_COLLECTIONS = [
     ("object", ("objects",), ("what",)),
     ("atmosphere", ("atmosphere",), ("text",)),
     ("interior", ("interiors",), ("is",)),
+    ("ident", ("ident",), ("what",)),
 ]
 FLOOR_COLLECTIONS = [("space", "spaces", ("use",)), ("door", "doors", ("label", "kind")), ("closed_door", "closed_doors", ("label",))]
 AREA_COLLECTIONS = [
@@ -40,6 +41,8 @@ AREA_COLLECTIONS = [
     ("fixture", ("fixtures",), ("what",)),
     ("object", ("objects",), ("what",)),
     ("atmosphere", ("atmosphere",), ("text",)),
+    ("marking", ("markings",), ("what", "color")),
+    ("ident", ("ident",), ("what",)),
 ]
 
 

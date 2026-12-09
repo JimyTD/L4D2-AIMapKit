@@ -26,12 +26,13 @@ G2 的参照板 `work/refs/refs.json`（外观类型、自制清单）；G3 的�
    - **禁止篡改尺寸与占位替代**：不得为了通过检查删墙、挖大块空洞、撑大门洞，或用 `modelscale` 缩放非门扇模型、换成占位方块来塞进空间或绕过碰撞（kit verify B1、B2 会拦）；确实放不下的原样保留并登记 `gaps.json` 交回设计。
    - **编译后核对**（脚本）：自制模型的部件表声明本地正面轴 `front_axis: +x|-x|+y|-y`，标明哪个面是正面。读取编译后的模型外包盒及该正面的网格外法线，逐项与部件表核对，尺寸或正面轴不符就报错、不进地图。将核对后的 `front_axis` 抄入模型清单供 P7 使用。编译工具会改变模型朝向，只看编译前的预览图查不出来。
    - **碰撞**：用模型自带的碰撞体（单独做的凸包），不在模型外面另包不画的 brush。设计数据里，物件（fixtures、objects）blocks 为 true 并且 vault 为 false 的，以及封路（blockers）和 boundary 里 kind 为 barrier 的段 cross.survivor 为 false 的，才在数据外包上加 playerclip。
-6. **地标**按参照做专用外观；地标级模型的三角面范围按精细档位。
-7. **自制贴图编译后核对**（kit verify 的 R2、M2、T1、T2）：VTF 是 7.4、尺寸是 2 的幂；一个面上贴图横竖缩放差不超过 texture_stretch_max；**文字不镜像**：贴图的 u 轴（向右）叉乘 v 轴（向下）和面的朝外法线点积为负才是正的（缩放为负会翻转方向；srctools 的 Side.normal() 指向刷子里面，不是朝外法线）。带文字的材质在 decisions.json 的 text_materials 里列出。
+6. **要素表**：每条照 G2 记下的照片做到 `compare` 里的每一项（颜色、图案、比例、文字、相对位置；成片的疏密、高低、范围），做在设计 `by` 指的元素上。快速编译之前把全部条目写进 `ident.done.json`，跑 `kit ident <关号> --vmf <VMF>`，过了才编译。
+7. **地标**按参照做专用外观；地标级模型的三角面范围按精细档位。
+8. **自制贴图编译后核对**（kit verify 的 R2、M2、T1、T2）：VTF 是 7.4、尺寸是 2 的幂；一个面上贴图横竖缩放差不超过 texture_stretch_max；**文字不镜像**：贴图的 u 轴（向右）叉乘 v 轴（向下）和面的朝外法线点积为负才是正的（缩放为负会翻转方向；srctools 的 Side.normal() 指向刷子里面，不是朝外法线）。带文字的材质在 decisions.json 的 text_materials 里列出。
 
 ## 产物
 
-- `work/L<nn>/ident.done.json`：按 G2 的每个 id 写一条 `{"id", "done", "evidence"}`。`done` 取 `true`、`false` 或 `"dropped"`。`dropped` 加 `reason` 和 `approval`，分别写理由和用户同意记录。必做项需要 `done: true` 和 `evidence: {"kind": "closeup" 或 "measurement", "path": 项目内证据路径, "bsp_sha256": 本次 BSP 的 SHA256}`。近景须看清对应要素，几何证据写从最终地图复算的数值，采用 [G9 的视觉证据口径](G9-delivery.md)。
+- `work/L<nn>/ident.done.json`：要素表每条一行（key 是设计侧 `ident.json` 的 `key`）：`{"id": key, "done": true, "made_with": [{"material": 材质} 或 {"model": 模型} 或 {"entity": 实体名}], "changed": "这次改了什么"}`。`made_with` 写在 VMF 里用什么做的，`kit ident` 查它们落在这一条的位置上，成片的还查疏密和高度。上次 G9 比对没过的条目，`made_with` 要和上次不同，`changed` 写一句改了什么。放弃写 `"done": "dropped"` 加 `reason` 和 `approval`（负责人原话）。本关没有设计侧要素表的，按 G2 旧台账的每个 id 写 `{"id", "done", "evidence"}`：必做项要 `done: true` 和 `evidence: {"kind": "closeup" 或 "measurement", "path": 项目内证据路径, "bsp_sha256": 本次 BSP 的 SHA256}`，近景须看清对应要素，几何证据写从最终地图复算的数值，采用 [G9 的视觉证据口径](G9-delivery.md)。
 - `work/style.json`：外观规则，项目共用。结构由项目定，每条规则有唯一 id 和参照编号（或“推断”加规范节号）。
 - `work/models.json`：模型清单，`[{"path", "size_u", "tier", "axis_ok", "refs"}]`。供显式 `face_deg` 物件使用的模型附已核对的本地 `front_axis`。
 - `work/licenses.json`：素材来源和许可记录。
@@ -48,6 +49,7 @@ G2 的参照板 `work/refs/refs.json`（外观类型、自制清单）；G3 的�
 
 ## 完成
 
+- **`kit ident <关号> --vmf <VMF>` 通过**，再编译：要素表每条都写了做法，做法落在它的位置上。
 - **`kit verify <关号> --step G5` 通过**（[verify.md](../verify.md)）：没有缺失或 0 字节的资源、vbsp 没丢掉静态道具；打包的贴图是 VTF 7.4、尺寸是 2 的幂；文字不镜像、不超出承载面；三角面数在档位内；贴图不拉伸；以及 G3、G4 的各项。生成线自己写的检查只作自查，不作完成依据。
 - 先快速档后完整编译（[verify.md](../verify.md) 的“快速档和完整编译”）：带外观和摆件快速编译，`kit verify <关号> --step G5 --build quick` 除“待完整编译”的项以外全过，才开始完整编译；完整编译后再跑一次 `--build full`。快速档上看得见的面不能有白盒材质（Q1）。
 - 自制模型编译后外包盒和正面轴与部件表一致（部件表是 G5 自己的产物，由本步 agent 核对）。
@@ -62,5 +64,6 @@ G2 的参照板 `work/refs/refs.json`（外观类型、自制清单）；G3 的�
 - Blender 材质槽顺序错了颜色就错位。
 - 精细程度每关重新问一遍：档位没写进规范。
 - 只看编译前的预览图：编译后模型转了 90°，摆进地图全部朝错。
+- 要素表做了两三条就编译、看 kit verify 报什么再补：要素表齐了再编译。
 - 模型外面另包不画的碰撞 brush：模型一转向，看不见的墙留在原处。
 

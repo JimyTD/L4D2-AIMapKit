@@ -379,6 +379,13 @@ def run(level_dir: Path):
         far = max(abs(v) for v in i["origin_hammer"][:2])
         ok("地图范围", f"{i['id']} 模块原点在地图范围内", far <= lim, f"{far:.0f} 单位")
 
+    # ---- element table (ident): every piece has one, landmarks have entries; summary for the build line
+    import ident
+    warns = []
+    kinds = {pid: k for k, pid, _ in pieces}
+    ident_summary = ident.level(level, lay, src, kinds, shifts, lvl, ok, warns.append)
+    ident.write_summary(level, ident_summary)
+
     # ---- compose spec.json
     egg_items = sum(1 for s in src.values() for o in s.get("objects", []) if o.get("easter_egg"))
     spec = {
@@ -411,11 +418,14 @@ def run(level_dir: Path):
     if not sp.exists() or sp.read_text(encoding="utf-8") != text:  # unchanged content keeps its time, readers see no change
         sp.write_text(text, encoding="utf-8")
     failed = [r for r in res if not r["pass"]]
-    (level_dir / "spec.check.json").write_text(json.dumps({"passed": len(res) - len(failed), "failed": len(failed), **decisions_stamp(level), "results": res},
+    (level_dir / "spec.check.json").write_text(json.dumps({"passed": len(res) - len(failed), "failed": len(failed), **decisions_stamp(level), "results": res,
+                                                           **({"warnings": warns} if warns else {})},
                                                           ensure_ascii=False, indent=1), encoding="utf-8")
     for r in res:
         if not r["pass"] or "-v" in sys.argv:
             print(("PASS " if r["pass"] else "FAIL ") + f"[{r['group']}] {r['check']}" + (f" | {r['detail']}" if r["detail"] else ""))
+    for w in warns:
+        print("WARN " + w)
     print(f"spec.json: {len(res) - len(failed)}/{len(res)} passed; route through {' → '.join(path)}")
     if failed and any(r["group"] == "交接" for r in failed):
         print("设计元素 key 重复：交接清单没写，先改重名")

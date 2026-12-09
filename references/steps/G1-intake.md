@@ -6,6 +6,7 @@
 
 - `design/detail/L<nn>/handoff.json`、`elements.json`、`followups.json`（只取 to 为 build、status 为 open 的项）、`spec.json`。
 - `layout.json` 只读 orientation，`grades.json` 只读 landmark（spec.json 还没带上这两项）。
+- 设计侧要素表 `design/detail/L<nn>/ident.json`（`kit spec` 写）：本关要做像的东西、做在哪、和照片比哪几项。
 - `standards/decisions.json`。
 - 生成线日志最后一节（第一次开工时是设计③ 写的“哪些不要重做”）；`work/L<nn>/gaps.json` 和问题清单里交给本线、未关闭的条目。
 

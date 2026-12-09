@@ -552,5 +552,7 @@
   }
  ],
  "plan_deviations": [],
- "questions": []
+ "questions": [],
+ "ident": [],
+ "ident_why": "自测样例：虚构的院子，没有可对照的实景"
 }

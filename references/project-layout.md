@@ -22,6 +22,7 @@
     detail/L<nn>/       README.md、grades.json、layout.json、events.json、FACTS.md（D2 结构事实底稿，给 agent 用）、structures/、areas/、spec.json、level.html
                         kit spec 顺手写出：elements.json（设计元素总表）、followups.json（待跟进项）、handoff.json（交接）
                         followups.closed.json（生成线关掉的跟进项）、BLIND-REVIEW.json（D6 盲审分类）
+                        ident.json（kit spec 汇总的整关要素表）、preview.json、preview/、PREVIEW-REVIEW.json（D6 生成图对比）
   standards/art.md      美术规范（G0）
   logs/L<nn>-design.md、L<nn>-build.md   每条线的日志：每段结束追加一节交接
   issues.json           跨线的问题（交给规划、跨关、没有线认领的），见 references/rework.md
@@ -30,7 +31,7 @@
     refs/               参照板 refs.json（外观类型、自制清单、缺口提问）
     style.json models.json licenses.json assets-src/   项目共用的外观规则、模型清单、素材许可、自制资源源文件
     其他 *.json         生成器自己的项目共用配置（如环境、运行层、音景）；只属于一关的放 L<nn>/
-    L<nn>/              gaps.json（交回设计的缺口）、dressing/、interior-review.json（G6 室内盲审）、fallbacks.json、playtest.json、human-todo.json、feedback.json、
+    L<nn>/              ident.done.json、ident-check.json、ident-review.json（要素表的做法、编译前核对、眼高比对）、gaps.json（交回设计的缺口）、dressing/、interior-review.json（G6 室内盲审）、fallbacks.json、playtest.json、human-todo.json、feedback.json、
                         manual-checks.md（脚本还没有时的人工核对结果）、invalidated.json、delivered/parts.json
   build/L<nn>/          生成线能重新生成的产物，不提交，只放这一关正式编译的：vmf、<地图>.inputs.json（kit inputs）、bsp、instances/、
                         kinds.json、parts.json、intake.json、faces.json、report.json、REPORT.md、HUMAN-TODO.md、check/、stamps/

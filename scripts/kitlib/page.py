@@ -156,10 +156,36 @@ def main(level_dir: Path):
     total = sum(c["total"] for c in checks)
     prev_name, prev = latest_snapshot(level_dir)
     changes = diff_snapshots(prev, snapshot(level_dir)) if prev else []
+    # element table: one row per entry, photos as thumbnails, entries with nothing carrying them in red
+    from project import sources
+    import ident as ident_mod
+    srcs = sources()
+    summary = ident_mod.load_summary(level) or {"entries": []}
+    owner_of = {e["key"]: e["owner"] for e in summary["entries"]}
+    ident_rows = [{"key": e["key"], "owner": e["owner"], "what": e.get("what", ""), "why": e.get("why", ""),
+                   "by": e.get("by") or [], "own": [k for k in ("at", "line", "poly") if k in e], "how": e.get("how", ""),
+                   "compare": e.get("compare") or [], "landmark": bool(e.get("landmark")),
+                   "photos": [{"id": r, "path": "../../../sources/" + srcs[r]["path"]} for r in e.get("refs") or [] if r in srcs],
+                   "missing": not (e.get("by") or any(k in e for k in ("at", "line", "poly")))}
+                  for e in summary["entries"]]
+    pr = level_dir / "PREVIEW-REVIEW.json"
+    preview = rd(pr) if pr.exists() else None
+    prompts_p = level_dir / "preview" / "prompts.json"
+    prompt_by = {v["id"]: v for v in (rd(prompts_p)["views"] if prompts_p.exists() else [])}
+    preview_rows = []
+    for v in (preview or {}).get("views", []):
+        p = prompt_by.get(v.get("id"), {})
+        photo = srcs.get(v.get("photo") or p.get("photo") or "")
+        preview_rows.append({"id": v.get("id"), "photo": "../../../sources/" + photo["path"] if photo else "",
+                             "image": v.get("image", ""), "items": v.get("items", []), "missing": v.get("missing", []),
+                             "stale": bool(p) and v.get("prompt_sha") != p.get("prompt_sha"),
+                             "owner": owner_of.get(next(iter(p.get("ident") or []), ""), "")})
     data = {
         "box": [x0, y0, x1, y1], "sat": sat, "sites": sites, "buildings": buildings, "routes": routes, "spawns": spawns,
         "objects": objects, "items": items, "interiors": interiors, "events": ev_rows, "devs": devs, "questions": questions, "checks": checks,
         "std": dec, "strip": strip, "pace": pace, "changes": changes, "diff_base": prev_name,
+        "ident": ident_rows, "preview": preview_rows, "preview_done": preview is not None,
+        "preview_skipped": (preview or {}).get("skipped", ""),
         "subtitle": f"第 {level} 关 {lvl['name']}：{lvl['theme']} · 整关评审页（给人看；AI 读各结构体、开放区的源数据）· 北向朝上，滚轮缩放、拖动平移",
         "summary": {
             "grades": f"{gcount['可进入']} / {gcount['外立面']} / {gcount['远景']}", "sites": len(sites),

@@ -275,6 +275,8 @@ def _setup_open_single_project(proj: Path):
         ],
         "plan_deviations": [],
         "questions": [],
+        "ident": [],
+        "ident_why": "自测样例：虚构",
     }
     s_path = proj / "design/detail/L01/structures/A.json"
     s_path.write_text(json.dumps(struct_doc, ensure_ascii=False, indent=2), encoding="utf-8")

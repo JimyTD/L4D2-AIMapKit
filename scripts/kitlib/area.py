@@ -27,6 +27,7 @@ from shapely.ops import unary_union
 
 import fmt
 import groundz
+import ident
 import imagery
 from geo import load
 from project import KIT, decisions, decisions_stamp, level_dir, need, plan_level, root, sources
@@ -373,6 +374,13 @@ def check(spec, world, dec, srcs, plan_level):
             ok("构件", f"挡路的 {fx['id']} 不压路线", not shp.intersects(all_route), "")
             fx_block.append(shp)
         check_src(f"构件 {fx['id']}", fx)
+        ident.check_refs(ok, "构件", f"构件 {fx['id']}", fx.get("refs"), srcs)
+
+    # ---- markings and the element table (what people recognise this place by) ----
+    ident.check_markings(ok, spec, area, srcs, check_src)
+    faces = {g["outline"]: len(bmap[g["outline"]].geom.exterior.coords) - 1
+             for g in spec["structures"] if g["outline"] in bmap and bmap[g["outline"]].geom.geom_type == "Polygon"}
+    ident.check_entries(ok, spec, ident.area_targets(spec), srcs, faces, area_mode=True)
 
     # ---- atmosphere (tier 3) ----
     ok("氛围", "整段开放区有氛围描述", any("area" in a["scope"] for a in spec.get("atmosphere", [])))

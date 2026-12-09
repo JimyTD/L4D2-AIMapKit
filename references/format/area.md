@@ -8,7 +8,8 @@
 | `area` | 可玩范围多边形，顶点顺序就是边界顺序 |
 | `structures` | 范围内和看得到的每个结构体：`{"outline", "name", "grade", "file" 或 "pending", "note", "src"}`；`远景` 级要写 `height_m` 和 `look`。可选 `"under_area": true`（位于本开放区标高之下的基座/底座）或 `"over_area": true`（悬挑在本开放区上方的挑台/连廊），排除地面扣除与连通阻挡；`file` 含 `shell.tiers` 时匹配主轮廓或任一 tier 轮廓 |
 | `ground` | 地面分区：`{"id", "surface": 项目 ground_types 里的 id, "polys": [环 或 {"shell", "holes"}], "src", ...}`，铺满范围内结构体以外的地面。标高见下文。 |
-| `fixtures` | 同结构体的第 2 档构件，不写 `level`、`in` |
+| `fixtures` | 同结构体的第 2 档构件，不写 `level`、`in`；可选 `refs`（照片编号） |
+| `markings` | 画在地面上的线和图案（车位线、跑道线、斑马线、格网）：`{"id", "what", "color", "line" + "width_m" 或 "poly", "refs", "src"}`，要在范围内，`refs` 至少一张照片 |
 | `atmosphere` | 同结构体；`scope` 写 `["area"]` 表示整段 |
 | `blockers` | 封路：`{"id", "label", "line", "width_m", "h_m", "five", "cross", "src"}` |
 | `passages` | 边界上能穿过的口子：`{"id", "line", "crossing": walk|trigger, "trigger", "fires", "src"}` |
@@ -17,6 +18,7 @@
 | `objects` | 同结构体，多两种：`event_door`（`door` 写 `<结构体 id>/<门 id>`）和 `vehicle`（载具，见下） |
 | `links` | 和结构体的衔接：`{"id", "at", "file", "door"}`；结构体文件还没做时写 `pending` |
 | `route` | `{"main": 折线, "alts": [{"name", "path"}], "must_reach": {名字: 点}, "must_not_reach": {名字: 点}, "end_link": link id}` |
+| `ident`、`ident_why` | 要素表，见 [common.md](common.md) 的“要素表” |
 | `plan_refs`、`plan_deviations`、`questions`、`src_defs` | 见 [common.md](common.md) |
 
 ## 地面标高

@@ -174,6 +174,7 @@ def _setup_stepped_project(proj):
         "plan_refs": [{"ref": "room:R0", "at": "o_med"}, {"ref": "section:A", "at": "c2"},
                       {"ref": "item:0", "at": "o_med"}, {"ref": "play:1", "at": "o_btn_a"}],
         "plan_deviations": [], "questions": [],
+        "ident": [], "ident_why": "自测样例：虚构",
     }
     (proj / L / "structures/A.json").write_text(json.dumps(a_doc, ensure_ascii=False), encoding="utf-8")
 
@@ -191,6 +192,7 @@ def _setup_stepped_project(proj):
             "roof_boxes": [],
             "entrances": [{"id": "g_lock", "edge": 0, "level": 1, "s": 4.0, "w_m": 1.4, "h_m": 2.4, "state": "locked", "src": "@made"}],
         },
+        "ident": [], "ident_why": "自测样例：虚构",
     }
     (proj / L / "structures/G.json").write_text(json.dumps(g_doc, ensure_ascii=False), encoding="utf-8")
 
@@ -236,6 +238,7 @@ def _setup_stepped_project(proj):
         "plan_refs": [{"ref": "room:R1", "at": "b2"}, {"ref": "event:0", "at": "o_ev_molo"},
                       {"ref": "block:0", "at": "b1"}, {"ref": "spawn:0", "at": "SP1"}],
         "plan_deviations": [], "questions": [],
+        "ident": [], "ident_why": "自测样例：虚构",
     }
     (proj / L / "areas/yard.json").write_text(json.dumps(terrace, ensure_ascii=False), encoding="utf-8")
 

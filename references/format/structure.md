@@ -21,6 +21,7 @@
 | `objects`、`fixtures`、`atmosphere` | 物件三档 |
 | `interiors` | 室内意图：每个建出来的空间一条（见下面“室内意图”） |
 | `route` | 结构体内的路线 |
+| `ident`、`ident_why` | 要素表，见 [common.md](common.md) 的“要素表”。外立面级照样写，只写朝向路线的外壳 |
 | `parts` | 可选：拆分文件名列表。每个文件含 `floors`、`objects`、`fixtures`、`atmosphere`、`interiors` 等，核验时合并 |
 | `plan_refs`、`plan_deviations`、`questions`、`src_defs` | 见 [common.md](common.md) |
 
@@ -30,12 +31,12 @@
 
 ```json
 {"extends": "design/detail/L<写入关>/structures/<id>.json", "level": <本关>, "remove": ["<写入关里要去掉的元素 id>"],
- "floors": [...], "cores": [...], "fixtures": [...], "atmosphere": [...], "interiors": [...],
+ "floors": [...], "cores": [...], "fixtures": [...], "atmosphere": [...], "interiors": [...], "ident": [...],
  "objects": [...], "route": {...}, "plan_refs": [...], "plan_deviations": [...], "questions": [...], "src_defs": {...}}
 ```
 
 - 继承写入关的外壳、坐标、层高和全部内部；不能写 `shell`、`frame`、`frames`、`outline`、`storeys`、`storeys_src`、`slab_m`、`module`、`grade`、`parts`。外壳要改，找写入关。
-- `floors` 按楼层合并：空间、门、关着的门按 `id` 新增或替换；新楼层直接加。`cores`、`fixtures`、`atmosphere`、`interiors` 按 `id` 合并。`remove` 去掉写入关的元素（比如本关要打开的那扇关着的门）；若去掉了外门，对应 `shell.entrances` 自动移除 `door`/`to` 并置 `state: "blocked"`；继承 `cores[].doors` 中 `id` 或 `to` 被去掉的门同步过滤；被抽空的继承楼层自动移除。
+- `floors` 按楼层合并：空间、门、关着的门按 `id` 新增或替换；新楼层直接加。`cores`、`fixtures`、`atmosphere`、`interiors`、`ident` 按 `id` 合并。`remove` 去掉写入关的元素（比如本关要打开的那扇关着的门）；若去掉了外门，对应 `shell.entrances` 自动移除 `door`/`to` 并置 `state: "blocked"`；继承 `cores[].doors` 中 `id` 或 `to` 被去掉的门同步过滤；被抽空的继承楼层自动移除。
 - `objects`、`route`、`plan_refs`、`plan_deviations`、`questions` 只写本关的，不继承。
 - 核验和生成都读合并后的结果；扩展文件是本关的拍板单元，不影响写入关的拍板和写入关的 `spec.json`。
 - 写入关的文件以后改了，扩展文件的核验会过期，`kit status` 会提示重跑。

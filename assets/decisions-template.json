@@ -434,6 +434,51 @@
    "step": "G6",
    "start": [],
    "hint": "kit verify 摆件（Q2）：设计本来就空的房间、大厅、设备间（不查有没有模型），每条在 manual-checks 写理由"
+  },
+  {
+   "id": "ident_preview_views_max",
+   "value": null,
+   "unit": "个",
+   "status": "暂定",
+   "step": "D6",
+   "start": 12,
+   "hint": "D6 生图对比：每关最多几个视点（站位和朝向尽量接近照片拍摄位置）"
+  },
+  {
+   "id": "ident_preview_diff_max",
+   "value": null,
+   "unit": "条",
+   "status": "暂定",
+   "step": "D6",
+   "start": 5,
+   "hint": "D6 生图对比：每个视点最多列几样“实景一眼能看到、生成图里没有”的东西"
+  },
+  {
+   "id": "ident_preview_range_m",
+   "value": null,
+   "unit": "m",
+   "status": "暂定",
+   "step": "D6",
+   "start": 150,
+   "hint": "kit detail describe 从视点往前取多远的设计内容；kit spec 判外墙从路线上看不看得到也用这个距离"
+  },
+  {
+   "id": "ident_place_tol_m",
+   "value": null,
+   "unit": "m",
+   "status": "暂定",
+   "step": "G3",
+   "start": 2,
+   "hint": "kit ident：材质、模型、实体离要素位置多远以内算落在这一条上"
+  },
+  {
+   "id": "ident_density_tol",
+   "value": null,
+   "unit": "比例",
+   "status": "暂定",
+   "step": "G5",
+   "start": 0.3,
+   "hint": "kit ident：成片要素（树林、草地）范围内的模型疏密和设计 density 最多差多少"
   }
  ]
 }

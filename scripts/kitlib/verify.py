@@ -1045,6 +1045,11 @@ def check_ident(c):
     from checkcontract import file_hash
 
     rep = c.rep
+    import ident as ident_mod
+    summary = ident_mod.load_summary(c.level)
+    if summary and summary.get("entries"):
+        check_ident_table(c, summary)
+        return
     work = root() / "work" / f"L{c.level:02d}"
     design_path, done_path = (work / name for name in ("ident.json", "ident.done.json"))
     c.rule_input_paths = getattr(c, "rule_input_paths", set()) | {design_path, done_path}
@@ -1123,6 +1128,54 @@ def check_ident(c):
     if not expected and not delivered and not any(f["check"] == "R3" for f in rep.findings):
         rep.inapplicable("R3", "识别要素台账为空")
     c.ident = {"must": must, "complete": complete, "dropped": dropped}
+
+
+def check_ident_table(c, summary):
+    """R3 with a design-side element table (design/detail/L<nn>/ident.json): every entry has an eye-level comparison
+    on this BSP (work/L<nn>/ident-review.json) and every compared item came out the same, or was dropped with the
+    user's consent. Entries compared three times without passing stop retrying and are listed for G9."""
+    import ident as ident_mod
+    from checkcontract import file_hash
+    rep = c.rep
+    work = root() / "work" / f"L{c.level:02d}"
+    review_p, done_p = work / "ident-review.json", work / "ident.done.json"
+    c.rule_input_paths = getattr(c, "rule_input_paths", set()) | {level_dir(c.level) / "ident.json", review_p, done_p}
+    map_hash = file_hash(c.bsp_path)
+    reviews = ident_mod._reviews(c.level)
+    done = {r.get("id"): r for r in (rd(done_p) if done_p.exists() else []) if isinstance(r, dict)}
+    must, complete, dropped, stopped = 0, 0, [], []
+    for e in summary["entries"]:
+        key, compare = e["key"], e.get("compare") or []
+        must += 1
+        rep.object_checked("R3", key)
+        row = done.get(key) or {}
+        if row.get("done") == "dropped":
+            dropped.append({"id": key, "reason": row.get("reason"), "approval": row.get("approval")})
+            if not (ident_mod.text(row.get("reason")) and ident_mod.text(row.get("approval"))):
+                rep.add("R3", f"{key} 放弃缺理由或负责人同意记录", "要素表上的东西不能省，只能经负责人同意放弃。",
+                        "在 ident.done.json 写 reason 和 approval（负责人原话）。", key=key)
+            continue
+        rounds = ident_mod.failed_rounds(reviews, key, compare)
+        current = [r for r in reviews if r.get("id") == key and r.get("bsp_sha256") == map_hash]
+        if not current:
+            rep.add("R3", f"{key}（{e.get('what', '')}）没有当前 BSP 的眼高比对记录",
+                    "要素表每条要和实景照片并排比过，比的是这张地图。",
+                    "按 G9 拍这一条的眼高画面和照片并排，交看不到设计的子 agent 按 compare 逐项答，写进 ident-review.json。", key=key)
+            continue
+        last = current[-1]
+        if ident_mod.review_failed(last, compare):
+            res = last.get("result") or {}
+            diff = "；".join(f"{k}：{res.get(k) or '没答'}" for k in compare if not str(res.get(k) or "").startswith("一样"))
+            if len(rounds) >= 3:
+                stopped.append({"id": key, "what": e.get("what"), "diff": diff})
+                rep.add("R3", f"{key}（{e.get('what', '')}）比对 {len(rounds)} 轮仍不一样，已停止重试：{diff}",
+                        "同一条改了几次还不像，再改下去是凑。", "在 G9 消息里单列，交负责人定。", key=key)
+            else:
+                rep.add("R3", f"{key}（{e.get('what', '')}）和照片不一样：{diff}", "要素表上的东西做得不像，就认不出这是哪儿。",
+                        "换做法再生成；kit ident 会要求这次的 made_with 和上次不同并写 changed。", key=key)
+            continue
+        complete += 1
+    c.ident = {"must": must, "complete": complete, "dropped": dropped, "stopped": stopped, "source": "design"}
 
 
 def check_text(c, md, design):
@@ -4032,6 +4085,23 @@ def run(level, a) -> int:
     if a.only:
         want = a.only.split(",")
         groups = [g for g in groups if g in want]
+    # element table first: technical checks on a map whose required elements are not built yet are not progress
+    import ident as ident_mod
+    short = ident_mod.gate(level, vmf, step)
+    if short:
+        c.out_dir.mkdir(parents=True, exist_ok=True)
+        out = {"schema": "kit.verify/2.0", "level": level, "step": step, "groups": groups,
+               "map": {"bsp": rel(bsp), "vmf": rel(vmf)}, "kit": kit_version(), "passed": False, "coverage_complete": False,
+               "technical_passed": False, "fail": len(short), "warn": 0, "checks": [], "findings": [],
+               "static_uncovered": [], "pending_full": [], "ident_gate": short}
+        wr(c.out_dir / "verify.json", out)
+        (c.out_dir / "VERIFY.md").write_text("\n".join([f"# kit verify L{level:02d}（到 {step}）", "",
+                                                        "没跑技术检查：要素表还没做齐。先补完、跑 kit ident 通过，再编译、再跑 kit verify。", ""]
+                                                       + [f"- {x}" for x in short]) + "\n", encoding="utf-8")
+        print(f"kit verify L{level:02d}：要素表还没做齐，技术检查没跑")
+        for x in short:
+            print("  " + x)
+        return 1
     md = vmap.MapData(bsp)
     c.md = md
     log_text = log.read_text(encoding="utf-8", errors="ignore") if log.exists() else ""
@@ -4219,11 +4289,16 @@ def markdown(o):
         L += ["说明：" + "；".join(o["notes"]), ""]
     if "ident" in o:
         ident = o["ident"]
-        L += ["## 外观识别要素", "", f"必做 {ident['must']} 项，完成 {ident['complete']} 项。", ""]
+        title = "要素表（设计）" if ident.get("source") == "design" else "外观识别要素"
+        L += [f"## {title}", "", f"必做 {ident['must']} 项，完成 {ident['complete']} 项。", ""]
         if ident["dropped"]:
             L += ["已放弃的条目", ""]
             L += [f"- {row['id']}（{row['reason'] or '缺理由'}，{row['approval'] or '缺用户同意记录'}）"
                   for row in ident["dropped"]]
+            L.append("")
+        if ident.get("stopped"):
+            L += ["比对三轮仍不一样、已停止重试的条目（G9 消息单列，交负责人定）", ""]
+            L += [f"- {row['id']}（{row['what']}）：{row['diff']}" for row in ident["stopped"]]
             L.append("")
     if o["findings"]:
         L += ["## 问题", ""]

@@ -61,7 +61,7 @@ KB 接班入口统一为 `kit kb list --step <当前步骤>`（步骤未知时 `
 | design/plan/ | 总控 | 登记交给规划；偏差先写设计文件的 plan_deviations，用户拍板后再改 |
 | design/detail/L<nn>/（followups.closed.json 除外） | 这一关的设计线；设计线结束后只有修订会话能改 | 登记交回设计 |
 | design/detail/L<nn>/followups.closed.json | 这一关的生成线 | — |
-| kit spec 生成的 spec.json、spec.check.json、elements.json、followups.json、handoff.json | 谁都可以跑 kit spec 重新生成，不手改 | — |
+| kit spec 生成的 spec.json、spec.check.json、elements.json、followups.json、handoff.json、ident.json | 谁都可以跑 kit spec 重新生成，不手改 | — |
 | standards/decisions.json | 值为空的项由 step 所在步骤的执行者首次填写；填了以后的修改（含暂定改已定）归总控；生成线新增的项归新增它的那条生成线 | 登记交给总控 |
 | standards/art.md、work/ 下除 L<nn>/ 以外的文件、生成器 | 各关的生成线共用，按下面的共用文件规则改 | 登记给正在跑的任一条生成线；都没在跑时，交给下一条开工的 |
 | work/L<nn>/、build/L<nn>/ | 这一关的生成线 | — |

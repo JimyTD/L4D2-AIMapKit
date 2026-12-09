@@ -115,6 +115,9 @@ def cmd(a) -> int:
         if a.sub == "estimate":
             import estimate
             return estimate.run(a.level)
+        if a.sub == "describe":
+            import ident
+            return ident.describe(a.level)
         import scaffold_cli
         return scaffold_cli.run(a)
     if c == "spec":
@@ -134,6 +137,9 @@ def cmd(a) -> int:
     if c == "inputs":
         import verify
         return verify.write_inputs(a.level, _path(a.vmf), a.used)
+    if c == "ident":
+        import ident
+        return ident.run_check(a.level, _path(a.vmf), a.step)
     if c == "nav":
         import nav
         if a.sub == "stage":
@@ -219,6 +225,8 @@ def parser():
     y.add_argument("file")
     y = ss.add_parser("estimate", help="D1 按分级粗估整关面数")
     y.add_argument("level", type=int)
+    y = ss.add_parser("describe", help="D6 按 preview.json 的视点从设计数据生成画面描述（不写地名），给生图对比用")
+    y.add_argument("level", type=int)
     y = ss.add_parser("scaffold", help="从地理数据起稿")
     y.add_argument("what", choices=("near", "corridor", "ground", "close-roads", "boundary", "facade"))
     y.add_argument("--in", dest="inp", required=True, help="参数 JSON 文件（字段见 references/format/scaffold.md）")
@@ -245,6 +253,10 @@ def parser():
     x.add_argument("level", type=int)
     x.add_argument("--vmf", required=True, help="刚写出的 VMF")
     x.add_argument("--used", action="append", required=True, help="这一关生成时读过的待决定项 id，逗号分隔，可重复")
+    x = s.add_parser("ident", help="编译前核对要素表：ident.done.json 写的材质、模型、实体在 VMF 里并落在要素的位置上（结果 work/L<nn>/ident-check.json）")
+    x.add_argument("level", type=int)
+    x.add_argument("--vmf", required=True, help="要编译的 VMF")
+    x.add_argument("--step", default="G5", help="G3、G4 只查 geometry 为 true 的条目；G5 起查全部（默认 G5）")
     x = s.add_parser("nav", help="导航网格流转：stage 放散装图进游戏生成/修补，collect 收回 nav/ 并清理散装，clean 清理残留")
     ss = x.add_subparsers(dest="sub", required=True)
     y = ss.add_parser("stage", help="把这一关的 .bsp（本地 build 或 VPK 解出）和已有 .nav 放到游戏 left4dead2/maps/")

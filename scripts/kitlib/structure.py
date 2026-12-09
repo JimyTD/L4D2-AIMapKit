@@ -65,6 +65,8 @@ def merge_parts(spec, path):
         d = json.loads((path.parent / part).read_text(encoding="utf-8"))
         for k in ("floors", "objects", "fixtures", "atmosphere", "interiors", "plan_refs", "questions", "plan_deviations"):
             spec.setdefault(k, []).extend(d.get(k, []))
+        if "ident" in d:  # a structure without an element table stays without one
+            spec.setdefault("ident", []).extend(d["ident"])
         spec.setdefault("src_defs", {}).update(d.get("src_defs", {}))
     return spec
 
@@ -124,8 +126,12 @@ def load_spec(path) -> dict:
                     e.pop("door", None)
                     e.pop("to", None)
                     e["state"] = "blocked"
-    for k in ("cores", "fixtures", "atmosphere", "interiors"):
+    for k in ("cores", "fixtures", "atmosphere", "interiors", "ident"):
+        if k == "ident" and k not in base and k not in spec:
+            continue
         out[k] = _merge_by_id(base.get(k, []), spec.get(k, []), drop)
+    if "ident_why" in spec:
+        out["ident_why"] = spec["ident_why"]
     if drop:
         for c in out.get("cores", []):
             c["doors"] = [d for d in c.get("doors", []) if d.get("id") not in drop and d.get("to") not in drop]
@@ -674,6 +680,12 @@ def check(spec, m, dec, srcs, plan_level):
     for lv, fl in m["floors"].items():
         for s in fl["spaces"]:
             floor_ids[(lv, s["id"])] = s
+
+    # ---- element table (ident): what people recognise this building by ----
+    import ident
+    faces = {"": len(edges_of(m["fp"]))}
+    faces.update({t["id"]: len(edges_of(t["fp"])) for t in m.get("tiers", []) if t["fp"] is not None})
+    ident.check_entries(ok, spec, ident.structure_targets(spec), srcs, faces, facade_only=facade_only)
 
     if facade_only:
         raw = json.dumps({k: v for k, v in spec.items() if k != "src_defs"}, ensure_ascii=False)
@@ -1720,6 +1732,8 @@ def export(spec, m, dec):
                       "src": resolve_src(spec, o.get("src"))} for o in spec.get("fixtures", [])],
         "atmosphere": spec.get("atmosphere", []),
         "interiors": spec.get("interiors", []),
+        **({"ident": spec["ident"]} if "ident" in spec else {}),
+        **({"ident_why": spec["ident_why"]} if "ident_why" in spec else {}),
         "stats": stats,
         "route": spec.get("route"), "plan_refs": spec.get("plan_refs", []),
         "plan_deviations": spec.get("plan_deviations", []), "questions": spec.get("questions", []),

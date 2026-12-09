@@ -38,7 +38,7 @@
 | `fork` | 可选：`true` 表示开局就分路，`alts` 在主线起点合流 |
 | `sections` | 段落：`{"key", "name", "at": 标签位置, "to": 路线上的锚点, "text"}` |
 | `plays` | 玩法：`{"id", "name", "entities": [类名], "precedent": "原版地图与做法", "precedent_status": "checked|pending"}`。只核了实体名、玩法层面的先例还没找到时写 `pending`；`kit spec` 会把它列进 `followups.json` 交给生成线 |
-| `landmarks` | 可选：这一关一定要像真的结构体，轮廓 id 列表（P3 每关拍板时问用户） |
+| `landmarks` | 可选：这一关一定要像真的地方（P3 每关拍板时问用户）。写轮廓 id，或 `{"name", "kind": "structure"|"area", "ref", "why"}`：`kind` 为 `area` 时 `ref` 是开放区 id，一段路、一片水、一座像都可以。地标的要素表条目要有“官方”或“确认”等级的照片 |
 | `time`、`weather` | 这一关的时间和天气，一句话（例：`"深夜"`、`"晴，地面潮湿"`），附 `time_why`。P3 每关拍板时定；生成线 G7 按它定环境 |
 | `events` | `{"at", "name", "trigger", "level": 低|中|高}` |
 | `items` | `{"kind": medkit|throw|ammo|weapon, "at", "note"}` |
