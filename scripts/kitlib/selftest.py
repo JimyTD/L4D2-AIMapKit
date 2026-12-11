@@ -206,6 +206,7 @@ def run() -> int:
     import ident_tests
     bad += ident_tests.run()
     bad += ground_slope_checks()
+    bad += interior_review_checks()
     print("selftest: " + ("全部通过" if not bad else f"{bad} 项没通过"))
     return 1 if bad else 0
 
@@ -816,6 +817,7 @@ def verify_samples(only=None) -> int:
                 bsp = vsamples.build(proj, name, fn, vbsp, Path(g))
             if run.get("quick_first"):
                 vsamples.compile_rest(bsp, Path(g), fast=True)
+                write_interior_review(proj, bsp)
                 code, out = kit(proj, "verify", "1", "--step", "G6", "--build", "quick")
                 if code != 0:
                     print(f"FAIL kit verify 样本 {name}：快速档本该通过\n{out[-1500:]}")
@@ -841,6 +843,7 @@ def verify_samples(only=None) -> int:
                 vm = next((proj / "build" / "L01").glob("*.vmf"))
                 vm.write_text(vm.read_text(encoding="utf-8") + "\n", encoding="utf-8")
             vsamples.sample_ident(name, proj, bsp)
+            write_interior_review(proj, bsp)
             code, out = kit(proj, "verify", "1", *(run.get("args") or ["--step", "G6"]))
             try:
                 res = json.loads((proj / "work" / "L01" / "verify.json").read_text(encoding="utf-8"))
@@ -895,6 +898,104 @@ def verify_samples(only=None) -> int:
                     print(f"FAIL 样本 {name} 缺 {cid} {severity} {text}")
                     ok = False
             bad += 0 if ok else 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad
+
+
+def write_interior_review(proj, bsp, mutate=None):
+    """Make work/L01/interior-review.json match this spec and this BSP: one 1x1 PNG per built space."""
+    import base64
+    import hashlib
+    work = proj / "work" / "L01"
+    pics = work / "review"
+    pics.mkdir(parents=True, exist_ok=True)
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+    spec = json.loads((proj / L / "spec.json").read_text(encoding="utf-8"))
+    rooms, n = [], 0
+    for st in spec.get("structures", []):
+        for fl in st.get("data", {}).get("floors", []):
+            for sp in fl.get("spaces", []):
+                if not (sp.get("poly_m") or sp.get("rects_m")):
+                    continue
+                n += 1
+                name = f"img{n:04d}.png"
+                (pics / name).write_bytes(png)
+                rooms.append({"key": f"{st['id']}/space/{fl['level']}/{sp['id']}", "images": [name],
+                              "image_sha256": {name: hashlib.sha256(png).hexdigest()}, "answer": "（样例）"})
+    data = {"bsp_sha256": hashlib.sha256(bsp.read_bytes()).hexdigest(), "rooms": rooms}
+    if mutate:
+        mutate(data)
+    (work / "interior-review.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return data
+
+
+def interior_review_checks() -> int:
+    """R4: 室内盲审记录必须对得上当前 BSP 和当前画面。缺文件、缺房间、旧 BSP、换图各一条。"""
+    import vsamples
+    g = game_dir()
+    vbsp = Path(g, "bin", "vbsp.exe") if g else None
+    if not g or not vbsp.exists():
+        print("NOTE 本机没找到游戏或 vbsp：R4 的样本没跑")
+        return 0
+    try:
+        import srctools  # noqa: F401
+        import scipy  # noqa: F401
+    except ImportError:
+        print("NOTE 当前 python 没装 srctools 或 scipy：R4 的样本没跑")
+        return 0
+    bad = 0
+    tmp, proj = fresh()
+    try:
+        verify_project(proj)
+        ld = proj / L
+        ld.mkdir(parents=True, exist_ok=True)
+        import time as _t
+        _t.sleep(1.1)
+        vsamples.design(ld)
+        def add_room(spec):
+            vsamples.sample_design("good", spec)
+            spec["structures"][0]["data"]["floors"][0]["spaces"] = [
+                {"id": "s1", "kind": "room", "poly_m": [[1, 1], [3, 1], [3, 3], [1, 3]],
+                 "use": "样本房间", "is": "样本房间", "now": "还在"},
+                {"id": "s2", "kind": "room", "poly_m": [[5, 1], [7, 1], [7, 3], [5, 3]],
+                 "use": "样本房间二", "is": "样本房间二", "now": "还在"}]
+        edit(proj, f"{L}/spec.json", add_room)
+        vsamples.sample_work("good", proj)
+        (proj / "generator" / "gen.py").write_text("# sample generator\n", encoding="utf-8")
+        os.utime(ld / "spec.json")
+        os.utime(ld / "elements.json")
+        _t.sleep(1.1)
+        bsp = vsamples.build(proj, "good", None, vbsp, Path(g))
+
+        def once(label, expect, mutate=None, remove=False):
+            nonlocal bad
+            path = proj / "work" / "L01" / "interior-review.json"
+            path.unlink(missing_ok=True)
+            if not remove:
+                write_interior_review(proj, bsp, mutate)
+            code, out = kit(proj, "verify", "1", "--step", "G6", "--only", "dressing")
+            try:
+                res = json.loads((proj / "work" / "L01" / "verify.json").read_text(encoding="utf-8"))
+                hit = [f for f in res.get("findings", []) if f.get("check") == "R4"]
+            except (OSError, ValueError):
+                res, hit = None, []
+            if expect is None:
+                ok = not hit and "Traceback" not in out
+            else:
+                ok = code != 0 and any(expect in f.get("what", "") for f in hit) and "Traceback" not in out
+            print(("OK   " if ok else "FAIL ") + "R4 " + label + ("" if ok else f"\n{out[-600:]}"))
+            bad += 0 if ok else 1
+
+        once("当前 BSP + 当前画面：不报", None)
+        once("缺 interior-review.json：报", "缺 interior-review.json", remove=True)
+        once("记录里是旧 BSP：报", "不是这张 BSP",
+             lambda d: d.__setitem__("bsp_sha256", "0" * 64))
+        once("画面被换过：报", "被换过",
+             lambda d: d["rooms"][0]["image_sha256"].__setitem__(
+                 d["rooms"][0]["images"][0], "1" * 64))
+        once("少一间：报", "没有室内盲审记录",
+             lambda d: d["rooms"].pop())
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return bad

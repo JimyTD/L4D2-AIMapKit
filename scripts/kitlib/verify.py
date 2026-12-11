@@ -109,6 +109,7 @@ for _cid, _g, _t in [
     ("V1", "level", "换关不指回本图，两边 landmark 同名都在"), ("V2", "level", "已做出的最后一关是临时终局"),
     ("R1", "resources", "没有缺失或 0 字节的资源"), ("R2", "resources", "自制贴图是 VTF 7.4、尺寸是 2 的幂"),
     ("R3", "resources", "必须可辨认的要素有当前地图证据"),
+    ("R4", "dressing", "室内盲审记录对得上当前 BSP 和当前眼高画面"),
     ("T1", "text", "文字不镜像"), ("T2", "text", "文字不超出承载面、不重复、不被截断"),
     ("M1", "models", "模型三角面数在档位内"), ("M2", "models", "贴图不拉伸"),
     ("P1", "placement", "模型和模型不相交"), ("P2", "placement", "模型不穿进墙和地面"), ("P3", "placement", "模型不悬空"),
@@ -3901,6 +3902,114 @@ def check_looks(c, md, design):
         rep.notes.append(f"Q1 另有 {len(by) - 12} 种白盒材质没逐条列出")
 
 
+def _interior_rows(data):
+    """interior-review.json 的两种历史写法都收：{"rooms": [...]} 或 [...]。"""
+    if isinstance(data, dict):
+        rows = data.get("rooms")
+        return (rows if isinstance(rows, list) else []), data.get("bsp_sha256")
+    return (data if isinstance(data, list) else []), None
+
+
+def _work_image(work, name):
+    """记录里的图名 -> 项目里的文件。先后按：绝对路径、项目根、work/L<nn>、work/L<nn> 下同名唯一文件。"""
+    if not isinstance(name, str) or not name.strip():
+        return None
+    base = root()
+    p = Path(name)
+    cands = [p] if p.is_absolute() else [base / p, work / p]
+    for q in cands:
+        try:
+            q = q.resolve()
+        except OSError:
+            continue
+        if q.is_file() and q.is_relative_to(base.resolve()):
+            return q
+    same = [q for q in work.rglob(p.name) if q.is_file()]
+    return same[0].resolve() if len(same) == 1 else None
+
+
+def check_interior_review(c, design):
+    """R4: 每一间建出来的空间都有一条室内盲审记录，且这条记录是这张 BSP、这几张画面。
+
+    记录格式 work/L<nn>/interior-review.json：{"bsp_sha256": "...", "rooms": [{"key", "images",
+    "image_sha256": {"img001.png": "..."}, "answer"}]}；也收老的数组写法，指纹按条目或 answers[].image_sha256。
+    缺文件、缺房间、bsp_sha256 不是当前 BSP、画面没有指纹或指纹和磁盘上的图不一致，都报错。"""
+    from checkcontract import file_hash
+    rep = c.rep
+    spaces = design.spaces() if design else []
+    if not spaces:
+        rep.inapplicable("R4", "本关没有建出来的室内空间")
+        return
+    work = root() / "work" / f"L{c.level:02d}"
+    path = work / "interior-review.json"
+    c.rule_input_paths = getattr(c, "rule_input_paths", set()) | {path}
+    rep.ran("R4", len(spaces) + 1)
+    targets = {key for key, *_ in spaces}
+    if not path.exists():
+        rep.add("R4", "缺 interior-review.json：这一关没有室内盲审记录",
+                "没有记录，就证明不了每一间都在这张图上盲审过；上一轮的记录换个图也照样能交。",
+                "按 G6 第 9 条出机位、匿名交给看不到设计的子 agent，把每一间的答案和指纹写回这个文件。")
+        return
+    try:
+        data = rd(path)
+    except (OSError, ValueError) as e:
+        rep.add("R4", f"interior-review.json 读不出来：{e}", "记录坏了等于没有。", "按 G6 第 9 条重写这个文件。")
+        return
+    rows, top_sha = _interior_rows(data)
+    if not rows:
+        rep.add("R4", "interior-review.json 里没有 rooms", "空记录不算审过。", "每间一条，写 key、images、image_sha256、answer。")
+        return
+    map_hash = file_hash(c.bsp_path)
+    seen = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            rep.add("R4", "interior-review.json 里有不是对象的条目", "格式不对，判不了。", "每间一条对象。")
+            continue
+        key = row.get("key")
+        if not (isinstance(key, str) and key.strip()):
+            rep.add("R4", "interior-review.json 有条目缺 key", "对不上是哪一间。", "补上 key。")
+            continue
+        if key in seen:
+            rep.add("R4", f"{key} 有两条盲审记录", "一间只能有一条。", "删掉重复的那条。", key=key)
+            continue
+        seen[key] = row
+        if key not in targets:
+            rep.add("R4", f"{key} 不是这一关建出来的空间", "记录和设计对不上。", "按设计里的空间 key 改。", key=key)
+            continue
+        rep.object_checked("R4", key)
+        sha = row.get("bsp_sha256") or top_sha
+        if sha != map_hash:
+            rep.add("R4", f"{key} 的盲审不是这张 BSP（记录 {str(sha or '没写')[:8]}，当前 {map_hash[:8]}）",
+                    "换了图没重审，旧答案不作数。", "在当前 BSP 上重出机位重审，写新记录。", key=key)
+            continue
+        imgs = row.get("images") or []
+        shas = dict(row.get("image_sha256") or {}) if isinstance(row.get("image_sha256"), dict) else {}
+        for a in row.get("answers") or []:
+            if isinstance(a, dict) and a.get("image") and a.get("image_sha256"):
+                shas.setdefault(a["image"], a["image_sha256"])
+        if not imgs:
+            rep.add("R4", f"{key} 没有盲审画面", "没有画面就不是盲审。", "每间至少一张眼高画面。", key=key)
+            continue
+        for im in imgs:
+            name = im if isinstance(im, str) else (im.get("file") or im.get("path") if isinstance(im, dict) else None)
+            rec = shas.get(name) or (shas.get(Path(str(name)).name) if name else None)
+            pic = _work_image(work, name)
+            if pic is None:
+                rep.add("R4", f"{key} 的画面 {name} 找不到", "记录指向的图不在项目里。", "把图画回记录写的位置。", key=key)
+                continue
+            actual = file_hash(pic)
+            if not rec:
+                rep.add("R4", f"{key} 的画面 {name} 没有指纹", "没有指纹就分不清记录和图上的是不是同一次审。",
+                        "在这间的 image_sha256 里写这张图的 sha256。", key=key)
+            elif rec != actual:
+                rep.add("R4", f"{key} 的画面被换过（{name}）", "记录和磁盘上的图不一致，等于没审这张。",
+                        "用当前画面重审并更新记录。", key=key)
+            else:
+                c.rule_input_paths.add(pic)
+    for key in sorted(targets - seen.keys()):
+        rep.add("R4", f"{key} 没有室内盲审记录", "建出来的空间都要审，空着不算过。", "补这一间的机位、答案和指纹。", key=key)
+
+
 def check_dressing(c, md, design):
     """Q2: every designed room, hall and service space has at least one model in it (by the visible mesh's centre),
     and the map has models at all. A map compiled without its dressing cannot show floating, sunk or clipping
@@ -4163,6 +4272,7 @@ def run(level, a) -> int:
         check_looks(c, md, design)
     if "dressing" in groups:
         check_dressing(c, md, design)
+        check_interior_review(c, design)
     if "light" in groups:
         check_light(c, md, design, runs)
     if "vis" in groups:

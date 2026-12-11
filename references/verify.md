@@ -181,6 +181,8 @@ P1、P2 量碰撞体（.phy），P3 一般量碰撞底。实际来源为游戏�
 
 - **Q2 设计里的空间有模型**：地图里至少有模型；设计里 kind 为 room、hall、service 的空间（void、visible_only 除外），每个里面至少有一个模型（按看得见的网格中心落在空间里算）。快速编译也要带摆件：没有摆件就查不出悬空、陷进、穿插。设计本来就空的写进 verify_bare_keys 并在 manual-checks 写理由。
 
+- **R4 室内盲审记录对得上这张图**：`work/L<nn>/interior-review.json` 每个建出来的空间一条，`bsp_sha256` 必须是当前 BSP，`images` 里每张图要能在项目里找到、`image_sha256` 和磁盘上的图一致。缺文件、缺房间、旧 BSP、换过画面都报错。记录里没有“通过/不通过”、没有 `match_count`：判定由 Kit 从答案和设计算，不由会话写。旧格式（`match`、`match_count`）不算过。
+
 ### 光照与音景（light，G7 起）
 
 - **G1 跑过 vrad，补丁数不超 vrad_patch_max**（待完整编译：-fast 不细分补丁）。
