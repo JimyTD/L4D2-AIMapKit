@@ -32,3 +32,11 @@
 ## 完成
 
 用户拍板后跑 `kit approve L<nn>/D6`。改数据时变成“拍板后已修改”的单元，只要没改设计，一并登记：`kit approve L<nn>/D6 L<nn>/structures/<id> …`。
+
+`kit approve L<nn>/D6` 会先查三样，缺一样就拒绝登记、一个都不写：
+
+- `spec.check.json` 存在、通过，且比设计文件新（设计改过就重跑 `kit spec`）；
+- `BLIND-REVIEW.json` 比设计文件新（外观或设计改过，盲审要重做，不能沿用）；
+- `PREVIEW-REVIEW.json` 有视点结果，或写了带理由的 `{"skipped": "…"}`。
+
+`kit status` 的“D6 前置”一行逐条列出缺什么、哪一样过期。

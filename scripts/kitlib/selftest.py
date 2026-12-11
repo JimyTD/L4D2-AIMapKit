@@ -105,6 +105,15 @@ CASES = [
 ]
 
 
+def stamp_d6(proj):
+    """D6 的两份评审材料要比设计文件新；样例复制过来时把它们按现在的时刻重新盖一次。"""
+    now = __import__("time").time()
+    for n in ("BLIND-REVIEW.json", "PREVIEW-REVIEW.json"):
+        p = proj / L / n
+        if p.exists():
+            os.utime(p, (now, now))
+
+
 def fresh():
     tmp = Path(tempfile.mkdtemp(prefix="kit_selftest_"))
     proj = tmp / "p"
@@ -351,7 +360,9 @@ def handoff_checks(proj) -> int:
         res.append(("改了值，下一步不会被带回规划阶段", "下一步：P3" not in after))
         # D6 covers the design, not the embedded standards; handoff lists are compared by content
         kit(tmp, "spec", "1")
-        kit(tmp, "approve", "L01/D6", "--note", "selftest")
+        stamp_d6(tmp)
+        code6, out6 = kit(tmp, "approve", "L01/D6", "--note", "selftest")
+        res.append(("D6 前置齐时能登记", code6 == 0 and "已记录拍板" in out6))
         edit(tmp, "standards/decisions.json", lambda d: byid(d["items"], "corridor_min").__setitem__("why", "selftest: why changed"))
         kit(tmp, "spec", "1")
         _, s6 = kit(tmp, "status")
@@ -541,6 +552,36 @@ def status_checks(proj) -> int:
     edit(proj, "design/plan/levels/L1.json", lambda d: d["legs"][0].update({"compress": True, "compress_why": "selftest"}))
     _, out = kit(proj, "status")
     expect("status：有压缩候选时 D1 要求拍板", "段压缩候选；待拍板" in out, out)
+    # D6 前置：盲审、生成图对比、spec 核验都齐了才让登记（12-09 的 approve 照样登记）
+    kit(proj, "spec", "1")
+    stamp_d6(proj)
+    blind = proj / L / "BLIND-REVIEW.json"
+    prev = proj / L / "PREVIEW-REVIEW.json"
+    keep_blind, keep_prev = blind.read_bytes(), prev.read_bytes()
+    blind.unlink()
+    code, out = kit(proj, "approve", "L01/D6", "--note", "selftest")
+    expect("approve：缺盲审时拒绝登记 D6", code != 0 and "缺 BLIND-REVIEW.json" in out, out)
+    stamp_d6(proj)
+    prev.unlink()
+    code, out = kit(proj, "approve", "L01/D6", "--note", "selftest")
+    expect("approve：缺生成图对比时拒绝登记 D6", code != 0 and "缺 PREVIEW-REVIEW.json" in out, out)
+    prev.write_bytes(b'{"skipped": "  "}')
+    stamp_d6(proj)
+    code, out = kit(proj, "approve", "L01/D6", "--note", "selftest")
+    expect("approve：skipped 没写理由时拒绝登记 D6", code != 0 and "skipped 没写理由" in out, out)
+    prev.write_bytes(keep_prev)
+    blind.write_bytes(b"[]")
+    old = __import__("time").time() - 60
+    os.utime(blind, (old, old))
+    code, out = kit(proj, "approve", "L01/D6", "--note", "selftest")
+    expect("approve：盲审比设计旧时拒绝登记 D6", code != 0 and "盲审过期" in out, out)
+    prev.write_bytes(keep_prev)
+    blind.write_bytes(keep_blind)
+    stamp_d6(proj)
+    code, out = kit(proj, "approve", "L01/D6", "--note", "selftest")
+    expect("approve：前置齐时登记 D6", code == 0 and "已记录拍板" in out, out)
+    _, out = kit(proj, "status")
+    expect("status：D6 前置齐时显示齐", "D6 前置" in out and "齐" in out, out)
     return bad
 
 

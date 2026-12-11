@@ -161,6 +161,53 @@ def approvals() -> dict:
     return rd(p) if p.exists() else {}
 
 
+def _detail_inputs(ld: Path) -> list:
+    """D6 审的是这些文件：布局、事件、每个结构体和开放区。核验报告和搭建数据不算。"""
+    out = [ld / "layout.json", ld / "events.json"]
+    for kind in ("structures", "areas"):
+        for f in sorted((ld / kind).glob("*.json")):
+            if f.name.endswith((".check.json", ".build.json")):
+                continue
+            out.append(f)
+    return out
+
+
+def d6_blockers(ld: Path) -> list:
+    """D6 能不能登记。返回没过的理由；空表示可以。12-09：盲审没重做、生成图对比只写 skipped，approve 照样登记。"""
+    if not (ld / "spec.json").exists():
+        return ["还没有 spec.json：先跑 kit spec"]
+    ins = _detail_inputs(ld)
+    out = []
+    chk = ld / "spec.check.json"
+    ok = _check_ok(chk)
+    if ok is None:
+        out.append("缺 spec.check.json：先跑 kit spec")
+    elif not ok:
+        out.append("spec 核验没过：先跑 kit spec 修完再交")
+    elif not _newer(chk, ins):
+        out.append("spec 核验过期：设计改过，重跑 kit spec")
+    blind = ld / "BLIND-REVIEW.json"
+    if not blind.exists():
+        out.append("缺 BLIND-REVIEW.json：D6 盲审没做")
+    elif not _newer(blind, ins):
+        out.append("盲审过期：设计改过，重做盲审")
+    prev = ld / "PREVIEW-REVIEW.json"
+    if not prev.exists():
+        out.append("缺 PREVIEW-REVIEW.json：生成图对比没做")
+    else:
+        try:
+            pv = rd(prev)
+        except (OSError, ValueError):
+            pv = None
+        if not isinstance(pv, dict):
+            out.append('PREVIEW-REVIEW.json 格式不对：应为 {"views": [...]} 或 {"skipped": "理由"}')
+        elif pv.get("skipped") is not None and not str(pv["skipped"]).strip():
+            out.append("PREVIEW-REVIEW.json 的 skipped 没写理由")
+        elif not pv.get("views") and pv.get("skipped") is None:
+            out.append("PREVIEW-REVIEW.json 既没有视点结果也没有 skipped 理由")
+    return out
+
+
 def approve(names, note: str) -> int:
     u = units()
     names = [names] if isinstance(names, str) else list(names)
@@ -179,6 +226,15 @@ def approve(names, note: str) -> int:
     bad = [n for n in names if n not in u]
     if bad:
         raise KitError(f"没有单元 {', '.join(bad)}；kit status 列出全部单元")
+    blocked = []
+    for unit in names:
+        if re.fullmatch(r"L\d+/D6", unit):
+            ld = root() / "design" / "detail" / unit.split("/")[0]
+            why = d6_blockers(ld)
+            if why:
+                blocked.append((unit, why))
+    if blocked:
+        raise KitError("；".join(f"{unit} 不能登记：\n- " + "\n- ".join(why) for unit, why in blocked))
     a = approvals()
     for unit in names:
         a[unit] = {"sha": _sha(u[unit]), "date": datetime.date.today().isoformat(), "note": note}
@@ -671,6 +727,9 @@ def status() -> int:
             rows.append((f"{L} D5 合成", "通过" if _check_ok(ld / "spec.check.json") else "spec 核验未通过"))
         s6 = approval_state(f"{L}/D6", u[f"{L}/D6"]) if spec.exists() else "—"
         rows.append((f"{L} D6 整关拍板", s6))
+        if spec.exists():
+            blk = d6_blockers(ld)
+            rows.append((f"    {L} D6 前置", "齐" if not blk else f"缺 {len(blk)} 项：" + "；".join(blk)))
         gaps_msg = _gaps_state(ld)
         if gaps_msg:
             rows.append((f"    {L} 生成线缺口", gaps_msg))
