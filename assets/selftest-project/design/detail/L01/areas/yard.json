@@ -58,10 +58,63 @@
    "src": "@made"
   }
  ],
+ "visible_extent": [
+  [-170, -160],
+  [220, -160],
+  [220, 190],
+  [-170, 190]
+ ],
+ "vista_sectors": [
+  {
+   "id": "north_open",
+   "from_deg": 84,
+   "to_deg": 108,
+   "why": "自测样例：北侧栅栏外是校区空地，照片里能看到远处的树带和楼",
+   "photo": {"ref": "S0002", "bearing_deg": 96, "fov_deg": 40}
+  }
+ ],
+ "scenery": [
+  {
+   "id": "north_trees",
+   "type": "tree_line",
+   "tier": "near",
+   "line": [[-40, 31], [60, 31]],
+   "width_m": 8,
+   "size_m": [100, 8, 9],
+   "count": 24,
+   "spacing_m": 4,
+   "material": "nature/blendgrassdirt001a",
+   "color": "树绿",
+   "boundary_kind": "tree_line",
+   "refs": ["S0002"],
+   "src": "@made"
+  },
+  {
+   "id": "yard_tree",
+   "type": "tree",
+   "tier": "play",
+   "at": [33, 24],
+   "size_m": [4, 4, 7],
+   "material": "nature/blendgrassdirt001a",
+   "color": "树绿",
+   "src": "@made"
+  }
+ ],
+ "views": [
+  {
+   "id": "v_yard",
+   "at": [20, 16],
+   "yaw_deg": 90,
+   "fov_deg": 80,
+   "sees": ["structure:A", "scenery:north_trees", "ground:G1"]
+  }
+ ],
  "ground": [
   {
    "id": "G1",
    "surface": "grass",
+   "material": "nature/blendgrassdirt001a",
+   "detail": {"kind": "grass", "density": 1},
    "polys": [
     [
      [
@@ -149,6 +202,7 @@
   {
    "id": "s3",
    "kind": "barrier",
+   "boundary_kind": "fence",
    "from": [
     30,
     12
@@ -177,6 +231,7 @@
   {
    "id": "s4",
    "kind": "exit",
+   "boundary_kind": "building_row",
    "from": [
     56,
     12
@@ -195,6 +250,7 @@
   {
    "id": "s5",
    "kind": "barrier",
+   "boundary_kind": "tree_line",
    "from": [
     56,
     26
@@ -223,6 +279,7 @@
   {
    "id": "s6",
    "kind": "barrier",
+   "boundary_kind": "tree_line",
    "from": [
     -10,
     26
@@ -251,6 +308,7 @@
   {
    "id": "s7",
    "kind": "barrier",
+   "boundary_kind": "fence",
    "from": [
     -10,
     4

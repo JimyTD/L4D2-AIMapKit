@@ -387,6 +387,10 @@ def run(level_dir: Path):
     ident.write_summary(level, ident_summary)
 
     # ---- compose spec.json
+    # 场地外围与远景：整关对账（远景楼要写 place/facade/color、分级和距离对得上）
+    import scenery
+    scenery.check_level(ok, {"structures": [{"id": pid, "grade": b.get("grade"), "data": b} for pid, b in blds.items()],
+                             "areas": [{"id": pid, "data": sites[pid]} for pid in sites]}, dec)
     egg_items = sum(1 for s in src.values() for o in s.get("objects", []) if o.get("easter_egg"))
     spec = {
         "schema": "detail.spec/1.0",

@@ -22,6 +22,8 @@ GROUP_FUNCTIONS = {
     "level": ["check_level"], "resources": ["check_resources", "check_ident"], "text": ["check_text"],
     "models": ["check_models"], "placement": ["check_visible", "check_placement", "check_mount_heights", "check_orientation"],
     "looks": ["check_looks"], "dressing": ["check_dressing"], "light": ["check_light"], "vis": ["check_vis"],
+    # 场景组在 scenery.py 里：规则版本按那个文件的哈希算依赖（见 rule_version）
+    "scenery_plan": [], "scenery_geo": [], "scenery_view": [], "scenery_visual": [],
 }
 RUNTIME_IDS = {"A7", "H3"}
 
@@ -56,6 +58,8 @@ def rule_version(cid):
         dependencies += ["vlogic.py", "fmt.py"]
     if group == "supply":
         dependencies += ["fmt.py"]
+    if group.startswith("scenery_"):
+        dependencies += ["scenery.py"]
     if cid in ("A5", "A6", "A7", "P3"):
         dependencies += ["capabilities.py"]
     if cid in ("H1", "H2", "H3"):

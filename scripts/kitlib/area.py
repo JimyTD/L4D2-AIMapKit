@@ -517,6 +517,10 @@ def check(spec, world, dec, srcs, plan_level):
     raw = json.dumps({k: v for k, v in spec.items() if k != "src_defs"}, ensure_ascii=False)
     for name in defs:
         ok("来源", f"来源定义 @{name} 有元素引用", f'"@{name}"' in raw)
+    # 场地外围与远景的账：这里有什么、多大、什么材质、从哪个视点看得到（第三件）
+    import scenery
+    route = spec.get("route") or {}
+    scenery.check_area(ok, spec, dec, srcs, route)
     return res
 
 

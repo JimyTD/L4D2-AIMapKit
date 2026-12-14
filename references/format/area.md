@@ -20,6 +20,13 @@
 | `route` | `{"main": 折线, "alts": [{"name", "path"}], "must_reach": {名字: 点}, "must_not_reach": {名字: 点}, "end_link": link id}` |
 | `ident`、`ident_why` | 要素表，见 [common.md](common.md) 的“要素表” |
 | `plan_refs`、`plan_deviations`、`questions`、`src_defs` | 见 [common.md](common.md) |
+| `visible_extent` | 这段场地要建到多大：多边形（项目坐标，必须包含 `area`），或从最外圈登记对象外扩的米数（≥ `scene_extent_min_m`）。半径 12 m 就贴天空盒是“开阔处一步到虚空”，不是省面数 |
+| `vista_sectors` | 真的开阔的方位：`[{"id", "from_deg", "to_deg", "why", "photo": {"ref", "bearing_deg", "fov_deg"}}]`。方位从 `area` 形心起算；单块 ≤ `scene_vista_sector_max_deg`，合计 ≤ 360°×`scene_vista_share_max`；照片要是资料库里用途含 `look` 的，且对着这个扇区 |
+| `scenery` | 场地景物：树、树带、绿篱、围挡、建筑列、地形、车、停车、杂物、牌子、水。`{"id", "type", "tier", "at" 或 "line"+"width_m" 或 "poly" 或 "sector", "size_m", "material", "color", "count", "boundary_kind", "refs", "src"}`。`tier` 是 `play/near/mid/far/sky`，和到主路线的距离对得上（`kit spec` 查）；`boundary_kind`（`building_row/tree_line/terrain/fence`）表示它在边界上靠什么撑住视线，`wall` 不算 |
+| `views` | 这里应该看到什么：`[{"id", "at", "yaw_deg", "fov_deg": 60–100, "sees": ["structure:A", "scenery:north_trees", "ground:G1", ...]}]`。每段至少一个；`sees` ≥ `scene_view_sees_min` 件、≥ `scene_view_types_min` 种，且都在本文件登记过。Kit 的 N3 按 BSP 复核这几件真的在画面里、没被更近的东西挡住 |
+| `ground[].material` | 这一块地面顶面实际用的材质（不是类别）。`kit verify` N6 拿它和 BSP 顶面比，写得含糊就只能是“设计写了、地图用了别的” |
+| `ground[].detail` | `{"kind": "grass|leaves|gravel|cracks|litter", "density": 正数}`：`planting`/`bare` 必填。detail props 只在带 `%detailtype` 的位移面上生成，所以这一类地面要做成位移面（见 [engine-facts.md](../engine-facts.md)） |
+| `boundary[].boundary_kind` | `barrier`/`exit` 外面是什么撑住视线，取值同上。纯墙挡出来的只是空 |
 
 ## 地面标高
 

@@ -21,10 +21,18 @@
 4. 出口写明接到哪一段。出入口用 `links` 引用结构体文件里的门。刷怪口写什么时候用。场地物件跟着写，触发接到事件表。
 5. **标线**：画在地面上的线和图案（车位线、跑道线、斑马线、格网）写 `markings`，带颜色和照片。
 6. **要素表**：每段写 `ident`（[format/common.md](../format/common.md) 的“要素表”，写多少见 [rules.md](../rules.md) 的“外观”）。先跑 `kit sources find <对象> --use look`。成片的（树林、草坡、铺地）按片写范围、疏密、高低；看得到的楼只写朝向这段路线的那一面（`by` 写 `structure:<轮廓>`，`face` 写边号）；远景楼按 `look` 写，不写内部。
+7. **场地账**（[format/area.md](../format/area.md) 的 `visible_extent`、`vista_sectors`、`scenery`、`views`、`ground.material`/`detail`、`boundary_kind`）：这段往外应该看到什么，由你写，不是由生成线看着补。
+   - 先写 `visible_extent`：场地建到多大。默认至少 `scene_extent_min_m`；写小了，往外就是天空盒边上的虚空。
+   - 沿边界逐个方位写 `scenery`（树带、路、车、楼、低矮平房、地形、围挡），带 `tier`、尺寸、材质、颜色、照片。贴着路线的用 `play`/`near`，三四十米外 `near`/`mid`，再远 `far`，整个天际线 `sky`。
+   - 真的开阔（江面、广场尽头、田野）写 `vista_sectors`，带照片、方位、视场和 `why`。开阔有总量上限，不能整圈都写成“本来就开阔”。
+   - 每段至少一个 `views`：站在这里往哪个方向、fov 多大、应该看到哪几件。写不出三件的，说明这段场地还没设计完。
+   - 地面写 `ground[].material`（顶面实际材质）；种植区和裸土写 `detail`（种类、密度）。整片铺装超过 `scene_paved_empty_run_m` 的，要写标线或车位。
+   - 不要用墙、横幅、围挡把视线挡掉来省事：`boundary_kind` 里没有 `wall`。
+8. 写完跑 `kit scene audit <关号>`：每个视点切 12 个扇区，列出“站在这里往这个方向应该看到什么”。没有账的扇区会单列；这份 `work/L<nn>/scene-audit.md` 要交负责人看，交付前扇区不能有空账。
 
 ## 命令
 
-`kit detail area <文件>`，以及 `kit detail layout <layout.json>`。
+`kit detail area <文件>`，`kit detail layout <layout.json>`，`kit scene audit <关号>`（出扇区账表）。
 
 ## 拍板
 
@@ -35,7 +43,7 @@
 
 ## 完成
 
-`kit detail area` 全部通过（连通、走不到、边界闭合、地面覆盖、封路不压路线、刷怪口位置、衔接点和门一致）。整关详设用户说可以后，跑 `kit approve L<nn>/detail`。
+`kit detail area` 全部通过（连通、走不到、边界闭合、地面覆盖、封路不压路线、刷怪口位置、衔接点和门一致、场地账齐）。`kit scene audit` 没有空扇区。整关详设用户说可以后，跑 `kit approve L<nn>/detail`；场地账单独拍板：`kit approve L<nn>/site`（`kit scene audit` 的表要一起交）。
 
 ## 常见坑
 
@@ -43,3 +51,6 @@
 - 地面、标线、构件资料里都有，却只在氛围里写一句：生成出来认不出是哪儿。要认出这里的东西写进要素表。
 - 树林逐棵写进要素表：按片写范围、疏密、高低就够了。
 - 刷怪口放在玩家看得见的地方，或者离路线太近。
+- 边界只写一段墙。墙挡出来的不是“看不到”，是“墙后面全是空”：`boundary_kind` 要写墙外靠什么撑住视线。
+- 地面只写“草地”不写材质。生成线只能猜，N6 会报顶面材质对不上。
+- 把整圈都写成 vista 省事：合计超过上限就报，而且交付前 G9 会拦。

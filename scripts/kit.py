@@ -140,6 +140,13 @@ def cmd(a) -> int:
     if c == "ident":
         import ident
         return ident.run_check(a.level, _path(a.vmf), a.step)
+    if c == "scene":
+        import scenery
+        from project import level_dir, rd, root
+        sp = level_dir(a.level) / "spec.json"
+        if not sp.exists():
+            raise SystemExit(f"没有 L{a.level:02d}/spec.json：先跑 kit spec {a.level}")
+        return scenery.run_audit(a.level, rd(sp), root() / "work" / f"L{a.level:02d}")
     if c == "blind":
         import blind
         import vdesign
@@ -283,6 +290,10 @@ def parser():
     x.add_argument("level", type=int)
     x.add_argument("--vmf", required=True, help="要编译的 VMF")
     x.add_argument("--step", default="G5", help="G3、G4 只查 geometry 为 true 的条目；G5 起查全部（默认 G5）")
+    x = s.add_parser("scene", help="场地外围与远景：按设计数据出扇区账表（work/L<nn>/scene-audit.md，给人看的）")
+    ss = x.add_subparsers(dest="sub", required=True)
+    y = ss.add_parser("audit", help="每个视点切 12 个扇区，列出这里应该看到什么、角宽、来源；没有账的扇区单列")
+    y.add_argument("level", type=int)
     x = s.add_parser("blind", help="室内盲审：Kit 出机位、匿名交题、收回原始答案、自己判（G6 第 9 条）")
     ss = x.add_subparsers(dest="sub", required=True)
     y = ss.add_parser("poses", help="按设计算出这一关每一间要审的进门机位（交给会话去渲染）")

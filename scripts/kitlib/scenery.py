@@ -1,0 +1,1770 @@
+"""场地外围与远景（第三件）：设计写账、Kit 对账、人看扇区表。
+
+问题不是“视野没挡住”，是**这里有什么没人写**。允许设计写“这里本来就开阔”，但必须写明是哪个方位、
+为什么开阔、有照片，而且开阔有总量上限。看得见的大件必须有出处；生成线可以额外摆矿泉水瓶那样的小饰物，
+但不许用墙、横幅、箱子去“挡住”本来该有内容的地方。
+
+分级只用于控制做法和面数，不是“远处可以不建”：`play`（路线穿过 / 可进入 / 地标）、`near`、`mid`、`far`、`sky`。
+可进入的楼内部永远按 `play` 算，不受距离影响。
+
+本模块两部分：
+- 设计侧（`check_area` / `check_level` / `audit`）：纯 JSON，`kit detail area`、`kit spec`、`kit scene audit` 调。
+- 地图侧（`check`）：只读 BSP，`kit verify` 的 scenery_* 组调；判定全部是“设计写了没有、地图里在不在”，
+  不判断“像不像”。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+
+from shapely.geometry import LineString, Point, Polygon
+from shapely.ops import unary_union
+from shapely.prepared import prep
+
+TIERS = ("play", "near", "mid", "far", "sky")
+# 边界必须是“能撑住视线的东西”。纯 wall 不在里面：墙挡出来的只是空。
+BOUNDARY_KINDS = ("building_row", "tree_line", "terrain", "fence")
+SURFACES = ("paved", "planting", "bare", "water")
+DETAILS = ("grass", "leaves", "gravel", "cracks", "litter")
+PLACES = ("main", "skybox")
+GRADE_TIER = {"可进入": "play", "外立面": "near", "远景": "far", "省略": "sky"}
+VERTICAL = ("building_row", "tree_line", "hedge", "terrain", "fence", "sign", "clutter", "building")
+BOARD = ("sign",)
+SHELTER_KINDS = ("building_row", "building", "terrain")
+# 场地边界自身的那道墙：落在开放区轮廓外这么宽的一条带里的面，算“这块场地的边”，不算无主的面。
+# 不是为了放过墙，而是为了让“墙后面到天边一片黄”在 N1 之外由 N2/N8 抓（墙本身是合法的边界）。
+EDGE_BAND_M = 2.0
+
+# 地面类型是项目自己的词表（ground_types 的 id）。这里只把词映射到四种语义，判断才通用。
+_WORDS = (("water", "water"), ("pond", "water"), ("lake", "water"), ("river", "water"), ("canal", "water"),
+          ("grass", "planting"), ("plant", "planting"), ("lawn", "planting"), ("green", "planting"),
+          ("forest", "planting"), ("tree", "planting"), ("bush", "planting"),
+          ("dirt", "bare"), ("bare", "bare"), ("sand", "bare"), ("soil", "bare"), ("mud", "bare"), ("gravel", "bare"),
+          ("road", "paved"), ("paved", "paved"), ("asphalt", "paved"), ("concrete", "paved"),
+          ("sidewalk", "paved"), ("pavement", "paved"), ("parking", "paved"), ("plaza", "paved"), ("tile", "paved"))
+SOILISH = ("soil", "dirt", "sand", "mud")
+GREENERY = ("grass", "plant", "leaf", "leaves", "lawn", "foliage", "green")
+
+
+def soilish(material):
+    """材质名是不是“黄泥/裸土”。混合材质（blendgrassdirt 这类）里带草的算种植，不算裸土。"""
+    n = str(material or "").lower()
+    return any(w in n for w in SOILISH) and not any(w in n for w in GREENERY)
+
+
+def canon_surface(name):
+    """项目地面类型 id -> paved / planting / bare / water。认不出来按 bare（最便宜，也最容易暴露“没写”）。"""
+    n = str(name or "").lower()
+    for w, s in _WORDS:
+        if w in n:
+            return s
+    return "bare"
+
+
+# ---------------------------------------------------------------- 标准值
+
+_TEMPLATE = None
+
+
+def _template():
+    global _TEMPLATE
+    if _TEMPLATE is None:
+        from project import KIT, rd
+        _TEMPLATE = {i["id"]: i for i in rd(KIT / "assets" / "decisions-template.json")["items"]}
+    return _TEMPLATE
+
+
+def val(dec, key):
+    """一条标准值：项目写了用项目的，没写用 Kit 模板起始值（与 kit verify 的 Ctx.dec 同一口径）。
+
+    新加的条目在老项目里还没人填，不能让 `kit detail area` 因为缺一项就抛异常；缺到连起始值都没有才是错。"""
+    if isinstance(dec, dict) and dec.get(key) is not None:
+        return dec[key]
+    it = _template().get(key) or {}
+    if it.get("start") is not None:
+        return it["start"]
+    raise KeyError(f"待决定列表里没有 {key}，Kit 模板也没有起始值")
+
+
+def vocab(dec):
+    """scenery_types：type -> {"min_h_m", "min_area_m2", "tiers", "photo"}。"""
+    v = val(dec, "scenery_types") if not isinstance(dec, dict) or dec.get("scenery_types") is None else dec["scenery_types"]
+    return v if isinstance(v, dict) else {}
+
+
+def floor_of(dec, kind):
+    v = vocab(dec).get(kind) or {}
+    return (float(v.get("min_h_m") or val(dec, "scene_object_floor_h_m")),
+            float(v.get("min_area_m2") or val(dec, "scene_object_floor_m2")))
+
+
+def tier_ok(dec, kind, tier):
+    t = (vocab(dec).get(kind) or {}).get("tiers")
+    return not t or tier in t
+
+
+def photo_required(dec, kind):
+    return bool((vocab(dec).get(kind) or {}).get("photo"))
+
+
+def poly_of(entry):
+    """scenery / ground 的占地：`poly` 直接给，`line`+`width_m` 缓冲，`at`+`size_m` 一个方框。"""
+    if entry.get("poly"):
+        return valid_poly(Polygon(entry["poly"])).buffer(0.01)
+    if entry.get("line"):
+        w = float(entry.get("width_m") or 1.0)
+        return LineString(entry["line"]).buffer(w / 2, cap_style=2)
+    if entry.get("at"):
+        sz = entry.get("size_m") or [1, 1]
+        w, d = (list(sz) + [1, 1])[:2]
+        x, y = entry["at"]
+        return Polygon([[x - w / 2, y - d / 2], [x + w / 2, y - d / 2], [x + w / 2, y + d / 2], [x - w / 2, y + d / 2]])
+    return None
+
+
+def valid_poly(p):
+    """自相交多边形不静默修：shapely 的 buffer(0) 会把蝴蝶结算成一半面积，`area` 直接是 0。
+    修完面积对不上原来的就是坏数据，返回空，让检查报“没有占地”。"""
+    if p.is_valid:
+        return p
+    from shapely.validation import make_valid
+    fixed = make_valid(p)
+    polys = [g for g in getattr(fixed, "geoms", [fixed]) if g.geom_type in ("Polygon", "MultiPolygon")]
+    return unary_union(polys) if polys else Polygon()
+
+
+def poly_problem(ring):
+    """设计里写的多边形有没有毛病：点不够、自相交。返回中文原因，没毛病返回 ''。"""
+    try:
+        if not ring or len(ring) < 3:
+            return "点不够 3 个"
+        p = Polygon(ring)
+    except (TypeError, ValueError):
+        return "坐标写法不对"
+    if not p.is_valid:
+        from shapely.validation import explain_validity
+        return "多边形自相交或重复点：" + explain_validity(p)
+    if p.area <= 0:
+        return "面积为 0"
+    return ""
+
+
+def scenery_polys(entry):
+    """一条 scenery 展开成 [(poly, count)]。`line/poly + count` 的组格式不要求逐棵写。"""
+    if entry.get("sector"):
+        sec = entry["sector"]
+        az, d = math.radians(float(sec["az_deg"])), float(sec["dist_m"])
+        x, y = sec.get("from") or (0.0, 0.0)
+        r = max(1.0, float(entry.get("width_m") or 1.0)) / 2
+        return [(Point(x + d * math.cos(az), y + d * math.sin(az)).buffer(r), 1)]
+    p = poly_of(entry)
+    return [] if p is None or p.is_empty else [(p, int(entry.get("count") or 1))]
+
+
+def height_of(entry):
+    sz = entry.get("size_m") or []
+    return float((sz[2] if len(sz) > 2 else 0) or entry.get("height_m") or 0)
+
+
+def angle_deg(width_m, distance_m):
+    return math.degrees(2 * math.atan2(max(width_m, 0.01) / 2, max(distance_m, 0.5)))
+
+
+def sector_list(rows, dec):
+    """把 {from_deg,to_deg} 的清单换成闭区间；跨 0° 按 +360 展开。
+
+    这里**不**加照片容差：容差只用于判“照片是不是对着这个扇区”，不能用来把扇区撑宽。
+    一撑宽，十几条 3° 的声明就能首尾相接盖满 360°，虚空全部合法化。"""
+    out = []
+    for s in rows or []:
+        try:
+            f, t = float(s["from_deg"]) % 360, float(s["to_deg"]) % 360
+        except (KeyError, TypeError, ValueError):
+            continue
+        if t <= f:
+            t += 360
+        out.append((f, t, s))
+    return out
+
+
+def span_union_deg(rows):
+    """若干 {from_deg,to_deg} 的**并集**占多少度（不是简单相加：重叠、首尾相接的都只算一次）。"""
+    iv = []
+    for s in rows or []:
+        try:
+            f, t = float(s["from_deg"]) % 360, float(s["to_deg"]) % 360
+        except (KeyError, TypeError, ValueError):
+            continue
+        if t <= f:
+            t += 360
+        if t > 360:            # 跨 0° 的那一段拆成两截，并集才算得对
+            iv += [(0.0, t - 360), (f, 360.0)]
+        else:
+            iv.append((f, t))
+    if not iv:
+        return 0.0
+    iv.sort()
+    total, cf, ct = 0.0, *iv[0]
+    for f, t in iv[1:]:
+        if f > ct:
+            total += ct - cf
+            cf, ct = f, t
+        else:
+            ct = max(ct, t)
+    return total + (ct - cf)
+
+
+def in_sectors(az, secs):
+    a = az % 360
+    return any(f <= a <= t or f <= a + 360 <= t for f, t, _ in secs)
+
+
+def _photo_ok(srcs, ph, tol, need=None):
+    import ident
+    if not isinstance(ph, dict):
+        return False, "缺 photo"
+    if not ident.is_look_source(srcs, ph.get("ref")):
+        return False, f"照片 {ph.get('ref')} 不在资料库里或用途不含 look"
+    for k, lo, hi in (("bearing_deg", 0, 360), ("fov_deg", 5, 180)):
+        v = ph.get(k)
+        if not isinstance(v, (int, float)) or not lo <= v <= hi:
+            return False, f"photo.{k} 缺失或越界"
+    if need is not None:
+        gap = abs((float(ph["bearing_deg"]) - need + 180) % 360 - 180)
+        if gap > float(ph["fov_deg"]) / 2 + tol:
+            return False, f"照片方位 {float(ph['bearing_deg']):g}° 离这个扇区 {need:g}° 超过视场加容差"
+    return True, ""
+
+
+# ---------------------------------------------------------------- 设计侧：开放区
+
+def check_area(ok, spec, dec, srcs, route):
+    """一开放区的场地账。D3 写、`kit detail area` 查；缺一项就 FAIL，不给“生成线看着补”留口子。"""
+    srcs = srcs or {}
+    tol = float(val(dec, "scene_vista_photo_tol_deg"))
+    kinds = vocab(dec)
+    area = Polygon(spec["area"])
+
+    ext = spec.get("visible_extent")
+    ok("场地账", "写了 visible_extent（场地要建到多大）", ext is not None, "多边形，或从最外圈登记对象外扩的米数")
+    if isinstance(ext, dict):
+        ext = ext.get("poly") or ext.get("m")
+    if isinstance(ext, list) and len(ext) >= 3:
+        bad = poly_problem(ext)
+        ok("场地账", "visible_extent 多边形不自相交", not bad, bad)
+        try:
+            poly = Polygon(ext)
+            inside = poly.is_valid and poly.buffer(0.001).contains(area)
+            ok("场地账", "visible_extent 多边形有效且包含可玩范围", inside, f"{poly.area:.0f} m²")
+        except ValueError:
+            ok("场地账", "visible_extent 多边形有效", False, str(ext)[:60])
+    elif isinstance(ext, (int, float)):
+        ok("场地账", f"visible_extent 不小于 {val(dec, 'scene_extent_min_m')} m", ext >= float(val(dec, "scene_extent_min_m")),
+           "太小时往外的每个方向都在天空盒边上看虚空；要么写大，要么用 boundary_kind 连续遮住")
+    elif ext is not None:
+        ok("场地账", "visible_extent 是多边形或米数", False, type(ext).__name__)
+
+    vista = spec.get("vista_sectors")
+    ok("场地账", "vista_sectors 是数组（没有就写 []）", isinstance(vista, list), type(vista).__name__)
+    vista = vista if isinstance(vista, list) else []
+    cap_n = int(val(dec, "scene_vista_max_count"))
+    ok("场地账", f"开阔声明不超过 {cap_n} 块（挑几块真的开阔的写，不是把整圈拆成小片）", len(vista) <= cap_n,
+       f"{len(vista)} 块")
+    for i, s in enumerate(vista):
+        f, t = s.get("from_deg"), s.get("to_deg")
+        span = ((float(t) - float(f)) % 360) if isinstance(f, (int, float)) and isinstance(t, (int, float)) else 0
+        sid = s.get("id", i)
+        ok("场地账", f"开阔声明 {sid} 有跨度和 why", span > 0 and bool(str(s.get("why") or "").strip()), f"{span:g}°")
+        ok("场地账", f"开阔声明 {sid} 不超过单块上限 {val(dec, 'scene_vista_sector_max_deg')}°",
+           span <= float(val(dec, "scene_vista_sector_max_deg")), f"{span:g}°")
+        gd, why = _photo_ok(srcs, s.get("photo"), tol, ((float(f) + span / 2) % 360) if span else None)
+        ok("场地账", f"开阔声明 {sid} 的照片能用（资料库里、写了方位和视场、对着这个扇区）", gd, why)
+    # 用并集算：重叠、首尾相接只算一次。相加会被“拆成十几块小块、互相覆盖”骗过去。
+    total = span_union_deg(vista)
+    ok("场地账", f"开阔声明合计不超过 {float(val(dec, 'scene_vista_share_max')):.0%} 的方位（重叠只算一次）",
+       total <= 360 * float(val(dec, "scene_vista_share_max")), f"{total:.0f}° / 360°")
+    sep = float(val(dec, "scene_vista_min_gap_deg"))
+    gap = 360.0 - total if vista else 0.0
+    ok("场地账", f"开阔声明之外至少留 {sep:g}° 不是开阔地（整圈都声明敞开等于没有边界）",
+       not vista or gap >= sep, f"非开阔方位 {gap:.0f}°")
+    # 同一张照片反复用在相隔很远的方位，等于没有照片（相邻两块共用一张全景可以）
+    refs = {}
+    for i, s in enumerate(vista):
+        r = (s.get("photo") or {}).get("ref")
+        if r:
+            refs.setdefault(r, []).append(i)
+    far_dup = {}
+    for r, ids in refs.items():
+        for a_i in range(len(ids)):
+            for b_i in range(a_i + 1, len(ids)):
+                sa, sb = vista[ids[a_i]], vista[ids[b_i]]
+                mid_a = (float(sa["from_deg"]) + ((float(sa["to_deg"]) - float(sa["from_deg"])) % 360) / 2) % 360
+                mid_b = (float(sb["from_deg"]) + ((float(sb["to_deg"]) - float(sb["from_deg"])) % 360) / 2) % 360
+                if abs((mid_a - mid_b + 180) % 360 - 180) > 90:
+                    far_dup.setdefault(r, []).append((sa.get("id"), sb.get("id")))
+    ok("场地账", "同一张照片不能给相隔 90° 以上的两块开阔声明用", not far_dup,
+       "；".join(f"{r}：{a}/{b}" for r, v in far_dup.items() for a, b in v[:2]))
+
+    for sc in spec.get("scenery") or []:
+        sid, kind = sc.get("id"), sc.get("type")
+        ok("场地账", f"景物 {sid} 有 id 且 type 在闭集里（{_hint(kinds)}）", bool(sid) and kind in kinds, f"{sid}/{kind}")
+        tier = sc.get("tier")
+        ok("场地账", f"景物 {sid} 的 tier 合法（{'/'.join(TIERS)}）", tier in TIERS, str(tier))
+        if kind in kinds:
+            ok("场地账", f"景物 {sid}（{kind}）的 tier 在该类型的允许范围里", tier_ok(dec, kind, tier), str(tier))
+        p = poly_of(sc) if not sc.get("sector") else None
+        if sc.get("poly"):
+            bad = poly_problem(sc["poly"])
+            ok("场地账", f"景物 {sid} 的 poly 不自相交", not bad, bad)
+        ok("场地账", f"景物 {sid} 有位置（at / line / poly / sector）", bool(sc.get("sector")) or (p is not None and not p.is_empty), "")
+        ok("场地账", f"景物 {sid} 写了尺寸、材质、颜色",
+           bool(sc.get("size_m") or sc.get("width_m") or sc.get("line") or sc.get("poly"))
+           and bool(str(sc.get("material") or "").strip()) and bool(str(sc.get("color") or "").strip()), "")
+        if p is not None and not p.is_empty and kind in kinds:
+            h_min, a_min = floor_of(dec, kind)
+            h = height_of(sc)
+            ok("场地账", f"景物 {sid}（{kind}）够大：高 ≥ {h_min:g} m、占地 ≥ {a_min:g} m²", h >= h_min and p.area >= a_min,
+               f"{h:.1f} m / {p.area:.1f} m²")
+        ok("场地账", f"景物 {sid} 写了 src", bool(sc.get("src")), "")
+        if photo_required(dec, kind):
+            ok("场地账", f"景物 {sid}（{kind}）写了照片（这种类型只靠文字认不出来）", bool(sc.get("refs") or sc.get("photo")), "")
+        bk = sc.get("boundary_kind")
+        ok("场地账", f"景物 {sid} 的 boundary_kind 在允许集合里（{'、'.join(BOUNDARY_KINDS)}）", bk is None or bk in BOUNDARY_KINDS, str(bk))
+        if tier == "sky":
+            ok("场地账", f"景物 {sid} 是 sky 档：要写它在天空盒里的位置（sector 或 at）", bool(sc.get("sector") or sc.get("at")), "")
+
+    for g in spec.get("ground") or []:
+        gid = g.get("id")
+        for poly in g.get("polys") or []:
+            ring = poly.get("shell") if isinstance(poly, dict) else poly
+            bad = poly_problem(ring)
+            ok("场地账", f"地面 {gid} 的多边形不自相交", not bad, bad)
+        ok("场地账", f"地面 {gid} 写了 material（顶面实际要用它，不是只写类型）", bool(str(g.get("material") or "").strip()), str(g.get("material")))
+        c = canon_surface(g.get("surface"))
+        if c in ("planting", "bare"):
+            dt = g.get("detail") or {}
+            ok("场地账", f"地面 {gid}（{g.get('surface')} → {c}）写了 detail 种类和密度",
+               dt.get("kind") in DETAILS and isinstance(dt.get("density"), (int, float)) and dt.get("density") > 0,
+               json.dumps(dt, ensure_ascii=False))
+        if c == "planting":
+            ok("场地账", f"地面 {gid} 是种植区：不许拿黄泥/裸土当种植材质",
+               not soilish(g.get("material")), str(g.get("material")))
+            ok("场地账", f"地面 {gid} 是种植区：写了种草/树/绿篱（不然抬高的土台就是空的）",
+               any(s.get("type") in ("tree", "tree_line", "hedge") for s in spec.get("scenery") or []), "")
+        if c == "paved":
+            long_side = _long_side(_ground_polys(g))
+            if long_side > float(val(dec, "scene_paved_empty_run_m")):
+                ok("场地账", f"地面 {gid} 是一整片铺装（{long_side:.0f} m）：写了标线或车位（markings）",
+                   bool(spec.get("markings")), "空沥青在原版里靠标线、路缘、停车和贴花撑住")
+
+    for s in spec.get("boundary") or []:
+        if s.get("kind") in ("barrier", "exit"):
+            ok("场地账", f"边界段 {s.get('id')} 写了 boundary_kind（外面是什么撑住视线，纯 wall 不算）",
+               s.get("boundary_kind") in BOUNDARY_KINDS, str(s.get("boundary_kind")))
+
+    views = spec.get("views")
+    ok("场地账", "views 是数组（每个开放区至少一个视点：这里应该看到什么）", isinstance(views, list) and len(views) >= 1,
+       f"{len(views or [])} 个")
+    for v in views or []:
+        vid = v.get("id")
+        ok("场地账", f"视点 {vid} 有位置、朝向和 fov 60–100",
+           bool(v.get("at")) and isinstance(v.get("fov_deg"), (int, float)) and 60 <= v["fov_deg"] <= 100,
+           str(v.get("fov_deg")))
+        sees = v.get("sees") or []
+        ok("场地账", f"视点 {vid} 的 sees 不少于 {val(dec, 'scene_view_sees_min')} 件",
+           len(sees) >= int(val(dec, "scene_view_sees_min")), f"{len(sees)} 件")
+        names = {str(x).split(":", 1)[0] for x in sees}
+        ok("场地账", f"视点 {vid} 的 sees 至少来自 {val(dec, 'scene_view_types_min')} 种",
+           len(names) >= int(val(dec, "scene_view_types_min")), "、".join(sorted(names)) or "无")
+        for x in sees:
+            ok("场地账", f"视点 {vid} 的 {x} 在登记表里", _ref_exists(spec, x), x)
+
+
+def _hint(kinds):
+    return "、".join(sorted(kinds)) or "standards/decisions.json 的 scenery_types 还没写"
+
+
+def _ground_polys(g):
+    out = []
+    for p in g.get("polys") or []:
+        ring = p.get("shell") if isinstance(p, dict) else p
+        try:
+            if ring and len(ring) >= 3:
+                out.append(valid_poly(Polygon(ring, p.get("holes", []) if isinstance(p, dict) else [])))
+        except ValueError:
+            continue
+    return out
+
+
+def ground_polys(g):
+    return unary_union(_ground_polys(g)) if g.get("polys") else Polygon()
+
+
+def _long_side(geom):
+    if isinstance(geom, (list, tuple)):
+        geom = unary_union([g for g in geom if g is not None and not g.is_empty])
+    if geom.is_empty:
+        return 0.0
+    r = geom.minimum_rotated_rectangle
+    pts = list(r.exterior.coords)
+    return max(math.dist(pts[0], pts[1]), math.dist(pts[1], pts[2]))
+
+
+def _ref_exists(spec, ref):
+    kind, _, name = str(ref).partition(":")
+    if kind == "structure":
+        return any(g.get("outline") == name or g.get("id") == name for g in spec.get("structures") or [])
+    if kind == "ground":
+        return any(g.get("id") == name for g in spec.get("ground") or [])
+    if kind == "scenery":
+        return any(g.get("id") == name for g in spec.get("scenery") or [])
+    return False
+
+
+# ---------------------------------------------------------------- 设计侧：整关
+
+def check_level(ok, spec, dec):
+    """整关的场地账。`kit spec` 调：远景楼必须有 place/facade/color，外立面要有立面，分级和距离对得上。"""
+    route_pts = []
+    for a in spec.get("areas") or []:
+        for p in (a["data"].get("route") or {}).get("main") or []:
+            route_pts.append(Point(p))
+    if not route_pts:
+        ok("场地账", "整关有室外路线（没有就按纯室内关处理）", True, "纯室内")
+        return
+    route = LineString([(p.x, p.y) for p in route_pts])
+    for st in spec.get("structures") or []:
+        d = st["data"]
+        grade = d.get("grade") or st.get("grade")
+        if grade == "远景":
+            ok("场地账", f"远景楼 {st['id']} 写了 place（main/skybox）", d.get("place") in PLACES, str(d.get("place")))
+        if grade == "远景":
+            # 远景楼不建内部，只有立面：G7 按 facade + color 建立面，缺了就只能是灰块。
+            ok("场地账", f"远景楼 {st['id']} 写了 facade（远处按它建立面，不是一块灰板）", bool(d.get("facade")), str(d.get("facade")))
+            ok("场地账", f"远景楼 {st['id']} 写了 color（远处只靠立面贴图和颜色）", bool(d.get("color")), str(d.get("color")))
+        elif grade == "外立面":
+            fac = d.get("facade") or (d.get("shell") or {}).get("facades")
+            ok("场地账", f"楼 {st['id']}（{grade}）写了立面（facade 或 shell.facades）", bool(fac), "")
+    for a in spec.get("areas") or []:
+        data = a["data"]
+        for sc in data.get("scenery") or []:
+            p = poly_of(sc) if not sc.get("sector") else None
+            tier = sc.get("tier")
+            if p is None or p.is_empty or tier in ("play", "sky"):
+                continue
+            bands = [float(x) for x in val(dec, "scene_depth_bands_m")]
+            dist = p.distance(route)
+            want = "near" if dist <= bands[1] else ("mid" if dist <= bands[-1] else "far")
+            ok("场地账", f"景物 {sc.get('id')} 的 tier 和它到路线的距离对得上（{dist:.0f} m → {want}）", tier == want,
+               f"写的是 {tier}" if tier != want else "")
+    missing = [a["id"] for a in spec.get("areas") or [] if a["data"].get("visible_extent") is None]
+    ok("场地账", "每个开放区都写了 visible_extent", not missing, "、".join(missing))
+
+
+# ---------------------------------------------------------------- 扇区账表（A20）
+
+def _viewpoints(spec, every):
+    """视点：路线每 every 米、每个事件、每个可进入结构体、每个开放区形心。与 N3b 的 Kit 固定视点同一套算法。"""
+    out = []
+    for a in spec.get("areas") or []:
+        data = a["data"]
+        main = (data.get("route") or {}).get("main") or []
+        line = LineString(main) if len(main) >= 2 else None
+        if line is not None and line.length:
+            n = max(1, int(line.length // every))
+            for i in range(n + 1):
+                p = line.interpolate(min(1.0, i / n), normalized=True)
+                out.append((f"{a['id']}#{i}", (p.x, p.y)))
+        if data.get("area"):
+            c = Polygon(data["area"]).centroid
+            out.append((f"{a['id']}~c", (c.x, c.y)))
+        for o in data.get("objects") or []:
+            if o.get("fires") and o.get("at"):
+                out.append((f"{a['id']}/{o['id']}", tuple(o["at"])))
+    for st in spec.get("structures") or []:
+        if (st["data"].get("grade") or st.get("grade")) != "可进入":
+            continue
+        fp = st["data"].get("footprint_m")
+        if fp:
+            c = Polygon(fp).centroid
+            out.append((st["id"], (c.x, c.y)))
+    return out
+
+
+def _expect_rows(spec, at, sectors_n, dec):
+    """一个视点切 N 个扇区：每行写这里按设计应该看到什么、角宽多大、距离多远、来源是哪条账。"""
+    sec = 360.0 / sectors_n
+    x, y = at
+    rows = []
+    for i in range(sectors_n):
+        a0 = i * sec
+        found, vista = [], []
+        for a in spec.get("areas") or []:
+            data = a["data"]
+            for sc in data.get("scenery") or []:
+                for p, _n in scenery_polys(sc):
+                    if p.is_empty or p.distance(Point(x, y)) < 2.0:
+                        continue
+                    c = p.centroid
+                    az = math.degrees(math.atan2(c.y - y, c.x - x)) % 360
+                    d = max(p.distance(Point(x, y)), 0.5)
+                    w = max(p.bounds[2] - p.bounds[0], p.bounds[3] - p.bounds[1])
+                    half = angle_deg(w, d) / 2
+                    if a0 <= az < a0 + sec or abs(((az - (a0 + sec / 2) + 180) % 360) - 180) <= half:
+                        found.append({"ref": f"scenery:{sc.get('id')}", "kind": sc.get("type"), "tier": sc.get("tier"),
+                                      "deg": round(angle_deg(w, d), 1), "d_m": round(d, 1)})
+            for st in data.get("structures") or []:
+                if not st.get("footprint_m"):
+                    continue
+                p = Polygon(st["footprint_m"])
+                if p.distance(Point(x, y)) < 2.0:
+                    continue  # 站在它门口：它自己就是脚下的东西，不算“这个方向看得到”
+                az = math.degrees(math.atan2(p.centroid.y - y, p.centroid.x - x)) % 360
+                d = max(p.distance(Point(x, y)), 0.5)
+                w = max(p.bounds[2] - p.bounds[0], p.bounds[3] - p.bounds[1])
+                if a0 <= az < a0 + sec or abs(((az - (a0 + sec / 2) + 180) % 360) - 180) <= angle_deg(w, d) / 2:
+                    found.append({"ref": f"structure:{st.get('outline') or st.get('name')}", "kind": "building",
+                                  "tier": GRADE_TIER.get(st.get("grade"), "near"), "deg": round(angle_deg(w, d), 1), "d_m": round(d, 1)})
+            for g in data.get("ground") or []:
+                p = ground_polys(g)
+                if p.is_empty or p.distance(Point(x, y)) > 3:
+                    continue
+                found.append({"ref": f"ground:{g.get('id')}", "kind": "ground", "tier": "play",
+                              "deg": None, "d_m": 0.0, "surface": canon_surface(g.get("surface"))})
+            for s in data.get("vista_sectors") or []:
+                f, t = float(s["from_deg"]) % 360, float(s["to_deg"]) % 360
+                mid = (f + ((t - f) % 360) / 2) % 360
+                if a0 <= mid < a0 + sec:
+                    vista.append({"id": s.get("id") or f"{f:g}–{t:g}", "photo": (s.get("photo") or {}).get("ref")})
+        rows.append({"from": round(a0, 1), "to": round((a0 + sec) % 360, 1),
+                     "content": found, "vista": vista})
+    return rows
+
+
+def audit(level, spec, dec):
+    """`kit scene audit`：纯设计数据出扇区表。负责人看的是“一栋左侧：行道树 / 柏油路 / 停车 / 30 m 外四层楼”。"""
+    every = float(val(dec, "scene_view_every_m"))
+    n = float(val(dec, "scene_sector_deg"))
+    sectors_n = max(1, int(round(360 / n)))
+    out = {"schema": "kit.scene-audit/1", "level": level, "sector_deg": n, "views": []}
+    gaps = []
+    for vid, at in _viewpoints(spec, every):
+        rows = _expect_rows(spec, at, sectors_n, dec)
+        for r in rows:
+            solid = [c for c in r["content"] if c["kind"] != "ground"]
+            if not solid and not r["vista"]:
+                gaps.append({"view": vid, "at": [round(at[0], 1), round(at[1], 1)], "sector": r["from"],
+                             "why": "这个扇区没有登记任何竖着的东西，也没声明敞开"})
+        out["views"].append({"id": vid, "at": [round(at[0], 1), round(at[1], 1)], "sectors": rows})
+    out["gaps"] = gaps
+    return out
+
+
+def audit_md(a, level):
+    lines = [f"# L{level:02d} 场地扇区账表", "",
+             "每个视点切 12 个扇区。`期望内容` 是设计写的；`角宽` 是这个距离上它应该占多少度；`vista` 是声明敞开、带照片的方位。",
+             "这张表给负责人看：“站在这里往这个方向，应该看到什么”。Kit 只在设计的登记范围里算，不看生成出来的东西。",
+             "", "| 视点 | 方位 | 期望内容 | 角宽(°) | 距离(m) | vista |", "|---|---|---|---|---|---|"]
+    for v in a["views"]:
+        for r in v["sectors"]:
+            solid = [c for c in r["content"] if c["kind"] != "ground"]
+            for c in solid:
+                lines.append(f"| {v['id']} | {r['from']:.0f}°–{r['to']:.0f}° | {c['ref']}（{c['kind']}） | {c['deg']} | {c['d_m']} | |")
+            for c in r["content"]:
+                if c["kind"] == "ground":
+                    lines.append(f"| {v['id']} | {r['from']:.0f}°–{r['to']:.0f}° | 地面 {c['ref']}（{c['surface']}） | | 0 | |")
+            for vi in r["vista"]:
+                lines.append(f"| {v['id']} | {r['from']:.0f}°–{r['to']:.0f}° | 声明敞开 | | | {vi['id']}（{vi['photo']}） |")
+            if not r["content"] and not r["vista"]:
+                lines.append(f"| {v['id']} | {r['from']:.0f}°–{r['to']:.0f}° | **没有账** | | | |")
+    lines += ["", f"没有账的扇区：{len(a['gaps'])} 个。"]
+    for g in a["gaps"][:60]:
+        lines.append(f"- {g['view']} {g['sector']:.0f}°：这个方向没有登记任何东西，也没声明敞开")
+    return "\n".join(lines) + "\n"
+
+
+def run_audit(level, spec, out_dir):
+    import project
+    import vdesign
+    from project import level_dir
+    dec = project.decisions()
+    el = level_dir(level) / "elements.json"
+    design = vdesign.Design(spec, json.loads(el.read_text(encoding="utf-8"))["elements"] if el.exists() else [])
+    blank = missing_site(design)
+    if blank:
+        print("先补齐这些，再出扇区账表：")
+        for aid, miss in blank:
+            print(f"FAIL {aid} 还没写场地账：缺 " + "、".join(miss))
+        return 1
+    a = audit(level, spec, dec)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "scene-audit.json").write_text(json.dumps(a, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    (out_dir / "scene-audit.md").write_text(audit_md(a, level), encoding="utf-8")
+    bad = len(a["gaps"])
+    print(f"扇区账表：work/L{level:02d}/scene-audit.md，{len(a['views'])} 个视点，{bad} 个扇区没有账")
+    for g in a["gaps"][:10]:
+        print(f"  没有账：{g['view']} {g['sector']:.0f}°")
+    return 1 if bad else 0
+
+
+def approve_ready(design, level):
+    """`kit approve L<nn>/site` 之前：场地账要写齐，扇区表要没有空账。返回没过的理由。"""
+    from project import level_dir, root
+    why = []
+    blank = missing_site(design)
+    for aid, miss in blank:
+        why.append(f"{aid} 还没写场地账：缺 " + "、".join(miss))
+    if why:
+        return why
+    out = root() / "work" / f"L{level:02d}"
+    p = out / "scene-audit.json"
+    if not p.exists():
+        return ["还没有扇区账表：跑 kit scene audit <关号>（表要交负责人看）"]
+    try:
+        a = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ["scene-audit.json 读不了：重跑 kit scene audit"]
+    # 不信文件里的结论：按当前设计在内存里重算一遍，和交给负责人的那份逐字对比
+    import project
+    now = json.loads(json.dumps(audit(level, design.spec, project.decisions()), ensure_ascii=False))
+    if now.get("gaps"):
+        return [f"扇区账表还有 {len(now['gaps'])} 个扇区没有账（这些方位就是空的）：补齐设计再跑 kit scene audit"]
+    if json.dumps(now, sort_keys=True, ensure_ascii=False) != json.dumps(a, sort_keys=True, ensure_ascii=False):
+        return ["work 里的扇区账表不是当前设计算出来的（设计改过，或表被手改过）：重跑 kit scene audit，重新交负责人"]
+    return []
+
+
+# ================================================================ 地图侧：N1–N6
+#
+# 只读最终 BSP。三条账：
+#   归属账 N1/N3：画面上每个面都能归到设计登记的对象；设计写的视点真的看得到。
+#   不空账 N2/N6：没有未声明的虚空；地面有 detail、overlay、植被、对得上的材质。
+#   计量账 N4/N5：档位和距离对得上，单对象和全关的面数在上限内。
+#
+# 全部是“设计了没有、地图里在不在”，不判断像不像（查不了的写进 references/verify.md 的清单）。
+
+U = 1 / 0.0254
+YAW_STEP = 1.0          # 水平方位 1°；垂直只用来判定“这个面是不是竖的”，不逐格采样
+EL_BAND = (0.0, 20.0)   # 判“这里有东西”的仰角带：地平线附近到 20°
+# 这些 tools/ 材质是**看得见**的：它们是实心色块（天空盒内壁、黑场），不能按工具面排除。
+VISIBLE_TOOLS = ("tools/toolsblack", "tools/toolswhite", "tools/toolsskybox")
+
+
+class Tris:
+    """全场三角面：世界面（含 brush entity）、位移、可见模型。带材质、类别、是否竖直、来源下标。只建一次。
+
+    三类要分开：
+    - `face` / `model`：真的看得见的实体，既挡视线也算“内容”；
+    - `sky`：天空面（tools/toolsskybox、SURF_SKY）。射线打到它等于“这里能看到天”，是虚空判据，不是内容；
+    - `skybox`：3D 天空盒里的几何。它和地图叠在不同空间里，不能当遮挡，也不算这块场地的内容。
+    """
+
+    def __init__(self, md, reg=None):
+        import numpy as np
+        import vmap
+        from srctools.bsp import VisLeafFlags
+        chunks, mats, kinds, objs, fids = [], [], [], [], []
+        # brush entity 的面在 BSP 里是局部坐标（vmap.faces 直接读 bsp.faces）；
+        # 不搬的话，一整座 func_brush 的墙会落在世界原点附近，射线判成“那里没东西”。
+        moved = {}
+        skybox = set()
+        try:
+            for ent, bm in md.bsp.bmodels.items():
+                if ent is md.bsp.ents.spawn:
+                    continue
+                if not len(getattr(bm, "faces", ()) or ()):
+                    continue
+                o, M = vmap.vec(ent["origin"]), vmap.rot(ent["angles"] or "0 0 0")
+                for f in bm.faces:
+                    moved[id(f)] = (o, M)
+            world = md.bsp.bmodels.get(md.bsp.ents.spawn)
+            for leaf in (world.node.iter_leafs() if world is not None else ()):
+                if leaf.flags & VisLeafFlags.SKY_3D:
+                    skybox.update(id(f) for f in leaf.faces)
+        except (AttributeError, KeyError, ValueError):
+            moved = {}
+        for f, pts, _nout, ti in md.faces():
+            if 0 <= int(getattr(f, "_dispinfo_ind", -1) or -1) < 10 ** 6:
+                continue   # 位移基面：真正的形状在 md.displacements() 里，两份都算会把地面算两遍
+            t = moved.get(id(f))
+            if t is not None:
+                pts = pts @ t[1] + t[0]
+            m = (ti.mat if ti is not None else "").lower()
+            flags = ti.flags.value if ti is not None and hasattr(ti, "flags") else 0
+            tool = m.startswith("tools/")
+            sky = bool(flags & 0x4) or m in VISIBLE_TOOLS[2:]
+            if tool and not sky and m not in VISIBLE_TOOLS[:2]:
+                tool = True
+            elif m in VISIBLE_TOOLS[:2]:
+                tool = False
+            kind = "sky" if sky else ("skybox" if id(f) in skybox else ("tool" if tool or flags & 0x80 else "face"))
+            V = np.repeat(pts[:1], len(pts) - 2, 0)
+            A = pts[1:-1]
+            B = pts[2:]
+            chunks.append(np.stack([V, A, B], 1))
+            mats += [m] * (len(pts) - 2)
+            kinds += [kind] * (len(pts) - 2)
+            objs += [None] * (len(pts) - 2)
+            fids += [id(f)] * (len(pts) - 2)
+        for d in md.displacements():
+            m = (d["src"].get("material") or "").lower()
+            if not d.get("sight_coll", True):
+                continue
+            if len(d["tris"]):
+                chunks.append(d["verts"][np.asarray(d["tris"], int)])
+                mats += [m] * len(d["tris"])
+                kinds += ["face"] * len(d["tris"])
+                objs += [None] * len(d["tris"])
+                fids += [("disp", d["src"].get("face"))] * len(d["tris"])
+        for vm in md.visible_models():
+            if not len(vm["tris"]):
+                continue
+            # 模型用外包盒当遮挡：几百 k 个三角面逐个投影太慢，150 m 外一棵树的外包盒和它的树冠是一个意思。
+            lo, hi = vm["lo"], vm["hi"]
+            o = (float(vm["src"].get("origin", [0, 0, 0])[0]) / U, float(vm["src"].get("origin", [0, 0, 0])[1]) / U,
+                 float(vm["src"].get("origin", [0, 0, 0])[2]) / U)
+            own = owner(reg, o[0], o[1], o[2]) if reg else None
+            box = _box_tris(lo, hi)
+            chunks.append(np.asarray(box, float))
+            mats += [(vm["src"].get("model") or "").lower()] * len(box)
+            kinds += ["model"] * len(box)
+            objs += [{"id": own["id"], "origin": o} if own else {"id": None, "origin": o} for _ in box]
+            fids += [("model", id(vm))] * len(box)
+        self.V = np.concatenate(chunks, 0) if chunks else np.zeros((0, 3, 3))
+        self.mat, self.kind, self.obj, self.fid = mats, kinds, objs, fids
+        if self.V.size:
+            n = np.cross(self.V[:, 1] - self.V[:, 0], self.V[:, 2] - self.V[:, 0])
+            ln = np.linalg.norm(n, axis=1)
+            self.nz = np.where(ln > 1e-9, n[:, 2] / np.maximum(ln, 1e-9), 0.0)
+        else:
+            self.nz = np.zeros(0)
+        self.vert = np.abs(self.nz) < 0.5
+        self.n = len(self.V)
+        self.ctr = self.V.mean(1) if self.n else np.zeros((0, 3))
+        self.lo = self.V.min(1) if self.n else np.zeros((0, 3))
+        self.hi = self.V.max(1) if self.n else np.zeros((0, 3))
+        # 挡视线、算内容：世界面和模型。天空面单独算“看到天”，天空盒几何两边都不算。
+        self.solid = np.array([k in ("face", "model") for k in kinds], bool)
+        self.sky = np.array([k == "sky" for k in kinds], bool)
+        self.hitmask = self.solid | self.sky
+
+
+def _box_tris(lo, hi):
+    """一个轴对齐盒的 12 个三角形（模型遮挡代理）。"""
+    x0, y0, z0 = (float(v) for v in lo)
+    x1, y1, z1 = (float(v) for v in hi)
+    c = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+         (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]
+    quads = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
+    out = []
+    for a, b, cc, d in quads:
+        out += [[c[a], c[b], c[cc]], [c[a], c[cc], c[d]]]
+    return out
+
+
+class Index:
+    """2D 桶索引，按三角面的 XY 外包盒。射线先取这个桶，再算投影（不然每次都要扫全场）。"""
+
+    def __init__(self, tris, cell=768.0):
+        import numpy as np
+        self.cell, self.b = float(cell), {}
+        if not tris.n:
+            self.tris = tris
+            return
+        self.tris = tris
+        k = np.floor(tris.lo[:, :2] / cell).astype(int)
+        k2 = np.floor(tris.hi[:, :2] / cell).astype(int)
+        for i in np.flatnonzero(tris.hitmask):
+            for x in range(k[i, 0], k2[i, 0] + 1):
+                for y in range(k[i, 1], k2[i, 1] + 1):
+                    self.b.setdefault((x, y), []).append(i)
+
+    def near(self, x, y, r):
+        import numpy as np
+        c = self.cell
+        ks = range(int(math.floor((x - r) / c)), int(math.floor((x + r) / c)) + 1)
+        near = set()
+        for kx in ks:
+            for ky in range(int(math.floor((y - r) / c)), int(math.floor((y + r) / c)) + 1):
+                near.update(self.b.get((kx, ky), ()))
+        if not near:
+            return np.zeros(0, np.int64)
+        idx = np.fromiter(near, np.int64)
+        d = np.hypot(self.tris.ctr[idx, 0] - x, self.tris.ctr[idx, 1] - y)
+        return idx[d <= r * 1.5]
+
+
+def cast(tris, idx, p, reach, el=EL_BAND, step=YAW_STEP):
+    """从眼高 p 看一圈：每个方位格取最近命中。
+
+    做法：把候选三角面投影到“方位 × 仰角”上，只保留仰角与 el 相交的面，按方位格取最小水平距离。
+    返回 (距离数组, 三角面下标数组)，距离单位 Hammer 单位，inf 表示这一格没打到东西。"""
+    import numpy as np
+    n = int(round(360 / step))
+    out_d = np.full(n, np.inf)
+    out_i = np.full(n, -1, dtype=np.int64)
+    if not len(idx):
+        return out_d, out_i
+    V = tris.V[idx]
+    dx, dy, dz = V[:, :, 0] - p[0], V[:, :, 1] - p[1], V[:, :, 2] - p[2]
+    hyp = np.hypot(dx, dy)
+    dzmax, dzmin = dz.max(1), dz.min(1)
+    elev_max = np.degrees(np.arctan2(dzmax, np.maximum(hyp.min(1), 1e-6)))
+    elev_min = np.degrees(np.arctan2(dzmin, np.maximum(hyp.max(1), 1e-6)))
+    ang = np.degrees(np.arctan2(dy, dx)) % 360
+    r = np.radians(ang)
+    mean = np.degrees(np.arctan2(np.sin(r).mean(1), np.cos(r).mean(1))) % 360
+    rel = (ang - mean[:, None] + 180) % 360 - 180
+    span_lo, span_hi = rel.min(1) + mean, rel.max(1) + mean
+    good = (span_hi - span_lo <= 180) & (elev_max >= el[0]) & (elev_min <= el[1]) & (hyp.max(1) > 8)
+    sel = np.flatnonzero(good)
+    # 先按每个三角面自己的最近点距离丢一遍：比它已经命中的更远的格子不必再展开
+    dmin = hyp.min(1)
+    sel = sel[dmin[sel] <= reach]
+    if not len(sel):
+        return out_d, out_i
+    b0 = np.ceil(span_lo[sel] / step).astype(np.int64)
+    b1 = np.floor(span_hi[sel] / step).astype(np.int64)
+    b0, b1 = np.maximum(b0, 0), np.minimum(b1, n - 1)
+    cnt = b1 - b0 + 1
+    keep = cnt > 0
+    sel, b0, cnt = sel[keep], b0[keep], cnt[keep]
+    if not len(sel):
+        return out_d, out_i
+    rep = np.repeat(sel, cnt)
+    base = np.repeat(b0, cnt)
+    offs = np.arange(cnt.sum()) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+    bins = base + offs
+    d = np.minimum(hyp[rep].min(1), reach)
+    keep = d < out_d[bins]
+    bins, rep, d = bins[keep], rep[keep], d[keep]
+    if not len(bins):
+        return out_d, out_i
+    order = np.lexsort((d, bins))
+    bins, rep, d = bins[order], rep[order], d[order]
+    first = np.ones(len(order), bool)
+    first[1:] = bins[1:] != bins[:-1]
+    out_d[bins[first]] = d[first]
+    out_i[bins[first]] = idx[rep[first]]
+    return out_d, out_i
+
+
+def samples(md, design, dec):
+    """室外采样点：开放区可玩范围 12.5 m 网格，去掉可进入楼里、上方 6 m 内有顶的（半室外）、站不住的。
+
+    返回 (点列表, 反推室外面积 m²)。纯室内关返回空表，N1/N2 记“不适用”。"""
+    import numpy as np
+    import vmap
+    polys = [Polygon(a["data"]["area"]) for a in design.areas.values() if a["data"].get("area")]
+    if not polys:
+        return [], 0.0
+    site = unary_union(polys)
+
+    def by_design():
+        """只按设计坐标取点，不读地图几何。"""
+        holes = [Polygon(st["footprint_m"]).buffer(0.2) for a in design.areas.values()
+                 for st in a["data"].get("structures") or [] if st.get("grade") == "可进入" and st.get("footprint_m")]
+        open_site = site.difference(unary_union(holes)) if holes else site
+        step = float(val(dec, "scene_ray_step_m"))
+        pts, minx, miny, maxx, maxy = [], *open_site.bounds
+        y = miny + step / 2
+        while y < maxy:
+            x = minx + step / 2
+            while x < maxx:
+                if open_site.contains(Point(x, y)):
+                    pts.append(np.array(design.area_pt(x, y)) + np.array([0, 0, 64]))
+                x += step
+            y += step
+        return pts
+
+    step_m = float(val(dec, "scene_ray_step_m"))
+    holes = []
+    for a in design.areas.values():
+        for st in a["data"].get("structures") or []:
+            if st.get("grade") == "可进入" and st.get("footprint_m"):
+                holes.append(Polygon(st["footprint_m"]).buffer(0.2))
+    open_site = site.difference(unary_union(holes)) if holes else site
+    cand, minx, miny, maxx, maxy = [], *open_site.bounds
+    y = miny + step_m / 2
+    while y < maxy:
+        x = minx + step_m / 2
+        while x < maxx:
+            if open_site.contains(Point(x, y)):
+                cand.append((x, y))
+            x += step_m
+        y += step_m
+    # 天空盒刷是“开着的天”，不是顶盖：材质全是 tools/toolsskybox 的不算遮挡
+    solids = [s for s in md.solids() if (s.contents & vmap.MASK_PLAYER)
+              and not all(str(m).lower().startswith("tools/toolssky") for m in (s.src.get("materials") or ["x"]))]
+    grid = vmap.Grid(solids, 256)
+    shelter_u = float(val(dec, "scene_shelter_m")) * U
+    out = []
+    for x, y in cand:
+        p = design.area_pt(x, y)
+        eye = p + [0, 0, 64]
+        lo, hi = np.array([eye[0] - 16, eye[1] - 16, eye[2] + 8]), np.array([eye[0] + 16, eye[1] + 16, eye[2] + 64])
+        if any((s.lo <= hi).all() and (s.hi >= lo).all() for s in grid.query(lo, hi)):
+            continue  # 站不住：脚下到头顶之间被实体占着
+        lo, hi = np.array([eye[0] - 24, eye[1] - 24, eye[2] + 8]), np.array([eye[0] + 24, eye[1] + 24, eye[2] + shelter_u])
+        if any(s.lo[2] > eye[2] + 8 for s in grid.query(lo, hi)):
+            continue  # 半室外：雨棚、连廊、桥、室内天花板
+        out.append(eye)
+    if not out:
+        # 地图里每一处都算“有顶盖”时按设计坐标取点：这种情况多半是外壳把整个院子包住了，
+        # 不等于这块场地不用查（N1/N2 记“不适用”就等于没人查）。
+        out = by_design()
+    return out, site.area
+
+
+def registry(design):
+    """设计登记的对象：结构体（按开放区给的外轮廓 × 高度）、景物、地面分区。N1/N4 都用它。"""
+    out = []
+    seen = set()
+    for a in design.areas.values():
+        data = a["data"]
+        for st in data.get("structures") or []:
+            fp = st.get("footprint_m")
+            if not fp or len(fp) < 3:
+                # 没写占地的结构体不能只从登记表里消失：那等于“没登记”。记下来，N8 会报。
+                out.append({"id": f"structure:{st.get('outline') or st.get('name')}", "kind": "structure",
+                            "poly": Polygon(), "z0": 0.0, "z1": 0.0, "tier": "near", "grade": st.get("grade"),
+                            "declared_h": None, "declared_area": 0.0, "facade": st.get("facade"),
+                            "type": "building", "no_footprint": True})
+                continue
+            p = valid_poly(Polygon(fp))
+            if p.is_empty:
+                continue
+            key = ("structure", st.get("outline") or st.get("name"))
+            if key in seen:
+                continue
+            seen.add(key)
+            h = float(st.get("height_m") or 0)
+            if not h and st.get("levels"):
+                try:
+                    h = float(st["levels"]) * 3.3
+                except (TypeError, ValueError):
+                    h = 0.0
+            out.append({"id": f"structure:{key[1]}", "kind": "structure", "poly": p, "z0": -8.0, "z1": h or 40.0,
+                        "tier": GRADE_TIER.get(st.get("grade"), "near"), "grade": st.get("grade"),
+                        "declared_h": float(st.get("height_m") or 0) or None, "declared_area": p.area,
+                        "facade": st.get("facade"), "type": "building"})
+        for sc in data.get("scenery") or []:
+            for p, n in scenery_polys(sc):
+                if p.is_empty:
+                    continue
+                h = height_of(sc) or 1.0
+                out.append({"id": f"scenery:{sc.get('id')}", "kind": "scenery", "type": sc.get("type"), "poly": p,
+                            "z0": -2.0, "z1": h, "tier": sc.get("tier"), "count": int(sc.get("count") or 1),
+                            "boundary_kind": sc.get("boundary_kind"), "material": sc.get("material"),
+                            "declared_h": height_of(sc) or None, "declared_area": p.area})
+        for g in data.get("ground") or []:
+            p = ground_polys(g)
+            if p.is_empty:
+                continue
+            # 地面的高度带要有界：不然广场中间一个灰盒子会被算成“地面”，N6 的材质对账也永远对不上。
+            z = float(g.get("elev_m") or 0)
+            out.append({"id": f"ground:{g.get('id')}", "kind": "ground", "poly": p, "z0": z - 0.5, "z1": z + 3.0,
+                        "surface": canon_surface(g.get("surface")), "material": g.get("material"), "detail": g.get("detail"),
+                        "declared_area": p.area})
+    for r in out:
+        if r["poly"].is_empty:
+            r.setdefault("pb", None)
+            r["area"] = 0.0
+            continue
+        r["pb"] = prep(r["poly"].buffer(0.6))
+        r["area"] = r["poly"].area
+    return out
+
+
+def owner(reg, x, y, z_m=None, tol=0.6):
+    """(x,y) 米落在哪个登记对象里；同高多个时取最小的那个（共墙归小的）。"""
+    pt = Point(x, y)
+    hits = [r for r in reg if (z_m is None or r["z0"] - tol <= z_m <= r["z1"] + tol)
+            and r.get("pb") is not None
+            and (r["pb"].contains(pt) if tol == 0.6 else r["poly"].buffer(tol).contains(pt))]
+    return min(hits, key=lambda r: r["area"]) if hits else None
+
+
+def _dist_to_route(p, route):
+    return p.distance(route) if route is not None else float("inf")
+
+
+def _level_route(design):
+    pts = []
+    for a in design.areas.values():
+        pts += [(p[0], p[1]) for p in (a["data"].get("route") or {}).get("main") or []]
+    return LineString(pts) if len(pts) >= 2 else None
+
+
+def outdoor_area(design):
+    """室外地面面积 m²：各开放区 ground 多边形之和（水面也算：全写成水不能让场地这一层消失）。
+    C7 用它决定要不要先到 G7。"""
+    total = 0.0
+    for a in design.areas.values():
+        for g in a["data"].get("ground") or []:
+            p = ground_polys(g)
+            if p is not None and not p.is_empty:
+                total += p.area
+    return total
+
+
+def missing_site(design):
+    """哪些开放区还没写场地账（visible_extent / vista_sectors / views / ground.material / scenery 一项没写就算）。"""
+    out = []
+    for a in design.areas.values():
+        d = a["data"]
+        why = []
+        if d.get("visible_extent") is None:
+            why.append("visible_extent")
+        if not isinstance(d.get("vista_sectors"), list):
+            why.append("vista_sectors")
+        if not d.get("views"):
+            why.append("views")
+        if any(not str(g.get("material") or "").strip() for g in d.get("ground") or []):
+            why.append("ground.material")
+        if why:
+            out.append((a["id"], why))
+    return out
+
+
+def _dec(c):
+    return c.dec if callable(getattr(c, "dec", None)) else (lambda k: val({}, k))
+
+
+def _opt(dec, key, default=None):
+    """可选标准值：项目没写、模板也没有起始值时用 default（不能因为一条新加的账把整条检查抛崩）。"""
+    try:
+        v = val(dec, key)
+    except KeyError:
+        return default
+    return default if v is None else v
+
+
+def _pick(points, limit):
+    """采样点太多时均匀取：只取前 N 个会把场地另一半整片漏掉。"""
+    n = len(points)
+    if n <= limit:
+        return list(points)
+    step = n / float(limit)
+    return [points[min(n - 1, int(i * step))] for i in range(limit)]
+
+
+def _boundary_faces(tris, design):
+    """哪些面是“设计写过的边界段”本身（场地边上的那道墙/栅栏）。
+
+    边界是设计的一部分，不是无主的面；但它挡住的视线要穿过去再看一次：墙后面也得有东西。
+    """
+    import numpy as np
+    out = np.zeros(tris.n, bool)
+    if not tris.n:
+        return out
+    segs = []
+    for a in design.areas.values():
+        for s in a["data"].get("boundary") or []:
+            if not s.get("from") or not s.get("to"):
+                continue
+            h = float(s.get("h_m") or 2.0)
+            segs.append((LineString([s["from"], s["to"]]).buffer(0.8, cap_style=2), h))
+    if not segs:
+        return out
+    idx = np.flatnonzero(tris.solid)
+    pts = tris.ctr[idx] / U
+    lo = tris.lo[idx] / U
+    hi = tris.hi[idx] / U
+    for k, j in enumerate(idx):
+        p = Point(pts[k, 0], pts[k, 1])
+        for poly, h in segs:
+            if poly.contains(p) and (hi[k, 2] - lo[k, 2]) <= h + 1.0:
+                out[j] = True
+                break
+    return out
+
+
+def _all_vista(design, dec):
+    out = []
+    for a in design.areas.values():
+        out += sector_list(a["data"].get("vista_sectors"), dec)
+    return out
+
+
+SCENERY_PLAN = ("N7",)
+SCENERY_GEO = ("N1", "N4", "N8")
+SCENERY_VIEW = ("N2", "N3")
+SCENERY_VISUAL = ("N5", "N6")
+ALL_IDS = SCENERY_PLAN + SCENERY_GEO + SCENERY_VIEW + SCENERY_VISUAL
+GROUPS = {"scenery_plan": SCENERY_PLAN, "scenery_geo": SCENERY_GEO, "scenery_view": SCENERY_VIEW,
+          "scenery_visual": SCENERY_VISUAL}
+
+
+class _Only:
+    """只让本组负责的检查 id 落进报告；其余照算但不记（同一条射线服务四组，不能因为分组把工作做四遍）。"""
+
+    def __init__(self, rep, want):
+        self.rep, self.want = rep, set(want)
+
+    def __getattr__(self, name):
+        return getattr(self.rep, name)
+
+    def add(self, cid, *a, **k):
+        if cid in self.want:
+            self.rep.add(cid, *a, **k)
+
+    def ran(self, cid, n=1):
+        if cid in self.want:
+            self.rep.ran(cid, n)
+
+    def object_checked(self, cid, obj):
+        if cid in self.want:
+            self.rep.object_checked(cid, obj)
+
+    def inapplicable(self, cid, ev):
+        if cid in self.want:
+            self.rep.inapplicable(cid, ev)
+
+    def uncovered(self, cid, obj, why):
+        if cid in self.want:
+            self.rep.uncovered(cid, obj, why)
+
+
+def check(c, md, design, want=None):
+    """N1–N8。`c` 是 verify 的 Ctx（或同样带 rep/dec 的替身）；`want` 是这一组负责的 id（默认全部）。"""
+    import numpy as np
+    dec = _dec(c)
+    want = set(want or ALL_IDS)
+    rep = _Only(c.rep, want)
+    reg = getattr(c, "_scene_reg", None)
+    if reg is None:
+        reg = c._scene_reg = registry(design)
+    tris = getattr(c, "_scene_tris", None)
+    if tris is None:
+        tris = c._scene_tris = Tris(md, reg)
+    idx = getattr(c, "_scene_idx", None)
+    if idx is None:
+        idx = c._scene_idx = Index(tris)
+    # 遮挡和归属：看得见的世界面与模型。天空面单独判“看到天”；工具面（playerclip、nodraw、trigger）两边都不算。
+    occl = np.flatnonzero(tris.hitmask) if tris.n else np.zeros(0, np.int64)
+    vista = _all_vista(design, dec)
+    route = _level_route(design)
+    blank = missing_site(design)
+    if want & {"N1", "N2", "N3", "N4", "N8"}:
+        if blank:
+            # 设计还没写场地账：不判“建错了”，判“这一层还没法查”。G9 的覆盖完整性会拦住交付。
+            why = "；".join(f"{aid} 缺 " + "、".join(miss) for aid, miss in blank[:6])
+            for cid in sorted(want & {"N1", "N2", "N3", "N8"}):
+                rep.uncovered(cid, "site", "设计还没写场地账：" + why)
+            if "N4" in want:
+                _tiers(c, rep, tris, reg, route, dec)
+        else:
+            pts, area_m2 = samples(md, design, dec)
+            if not pts:
+                for cid in sorted(want & {"N1", "N2", "N3", "N8"}):
+                    rep.inapplicable(cid, "没有室外采样点：纯室内关")
+            else:
+                for cid in sorted(want & {"N1", "N2", "N8"}):
+                    rep.ran(cid)
+                _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design)
+                _bands(c, rep, reg, pts, vista, route, dec)
+                _reverse(c, rep, tris, reg, design, dec)
+            _views(c, rep, tris, idx, occl, reg, design, dec)
+            _tiers(c, rep, tris, reg, route, dec)
+    if want & {"N5", "N6"}:
+        _visual(c, rep, md, tris, reg, design, route, dec)
+        _budget(c, rep, md, dec)
+    if "N7" in want:
+        _site_approval(c, rep, design, dec)
+
+
+def _owner_at(tris, reg, j):
+    """这个命中归谁：模型按 origin 记过，世界面按命中三角面的中心。"""
+    o = tris.obj[j] if tris.obj else None
+    if o is not None:
+        if o.get("id"):
+            return next((r for r in reg if r["id"] == o["id"]), None)
+        return None
+    c = tris.ctr[j] / U
+    return owner(reg, c[0], c[1], c[2])
+
+
+def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
+    """N1 归属、N2 虚空。两件事一起算：同一条射线本来就同时回答“这是什么”和“这里有没有底”。"""
+    import numpy as np
+    need = int(val(dec, "scene_outdoor_min_samples"))
+    per = float(val(dec, "scene_outdoor_sample_area_m2"))
+    rep.object_checked("N1", "outdoor")
+    if len(pts) < need:
+        rep.add("N1", f"室外采样点只有 {len(pts)} 个，少于 {need}", "室外面积大却几乎没有采样，等于整片场地没人查。",
+                "检查开放区 data.area 和地面多边形坐标。", extra={"samples": len(pts)})
+    if area_m2 and len(pts) * per < area_m2:
+        rep.add("N1", f"每 {per:g} m² 不到一个采样点（{area_m2:.0f} m² → {len(pts)} 个）",
+                "采样太稀时边角上的空洞查不出来。", "扩大开放区采样或核对场地范围。", extra={"area_m2": round(area_m2)})
+    reach = float(val(dec, "scene_extent_min_m")) * 2 * U
+    near_h = float(val(dec, "scene_near_band_min_h_m"))
+    # 三类面分开看：
+    #   owned    设计登记过的东西（结构体、景物、地面）——正常内容；
+    #   edge     设计写了边界段的那道墙/栅栏——合法，但视线要穿过去再看一次：墙后面也得有东西；
+    #   stray    两边都不是：设计里没有的墙。它不是“这里到头了”，是设计漏写。
+    edge = getattr(c, "_scene_edge", None)
+    if edge is None:
+        edge = c._scene_edge = _boundary_faces(tris, design)
+    owned = np.array([_owner_at(tris, reg, j) is not None for j in range(tris.n)], bool) if tris.n else np.zeros(0, bool)
+    stray = np.array([k == "face" for k in tris.kind], bool) if tris.n else np.zeros(0, bool)
+    stray &= ~owned & ~edge
+    any_edge = bool(edge.any())
+    bad_void, bad_unowned, bad_wall, bad_sector = [], [], [], []
+    for p in _pick(pts, 600):
+        near = np.intersect1d(idx.near(p[0], p[1], reach), occl)
+        inner = near[~edge[near]] if any_edge else near
+        d, hit = cast(tris, near, p, reach)
+        d2, hit2 = cast(tris, inner, p, reach) if any_edge else (d, hit)
+        void, unowned, wall = 0, 0, 0
+        degs, wall_degs = [], []
+        vert = np.zeros(360, bool)
+        for i in range(360):
+            j = int(hit[i])
+            jj = j
+            if j >= 0 and any_edge and bool(edge[j]):
+                # 设计写的边界：不算没出处，但墙后面不能是空的
+                wall += 1
+                wall_degs.append(i)
+                jj = int(hit2[i])
+                if jj < 0 or tris.kind[jj] == "sky" or not owned[jj]:
+                    if not in_sectors(i, vista):
+                        void += 1
+                        degs.append(i)
+                    continue
+            elif j < 0:
+                void += 1
+                degs.append(i)
+                continue
+            elif tris.kind[j] == "sky":
+                if not in_sectors(i, vista):
+                    void += 1
+                    degs.append(i)
+                continue
+            elif stray[j]:
+                unowned += 1
+                continue
+            o = _owner_at(tris, reg, jj)
+            if o is None:
+                continue
+            if o["kind"] != "ground" and (o["z1"] - o["z0"]) >= near_h and d2[i] <= 150 * U:
+                vert[i] = True
+        if void:
+            bad_void.append((void, p, degs))
+        if unowned:
+            bad_unowned.append((unowned, p))
+        if wall:
+            bad_wall.append((wall, p, wall_degs))
+        cov = float(vert.mean())
+        worst, run = 0, 0
+        for v in vert:
+            if v:
+                worst = max(worst, run)
+                run = 0
+            else:
+                run += 1
+        worst = max(worst, run)
+        if cov < float(val(dec, "scene_sector_cover_min")) or worst > float(val(dec, "scene_sector_gap_max_deg")):
+            bad_sector.append((p, cov, worst))
+    if bad_unowned:
+        bad_unowned.sort(key=lambda r: -r[0])
+        n, p = bad_unowned[0]
+        rep.object_checked("N1", f"@{p[0] / U:.0f},{p[1] / U:.0f}")
+        rep.add("N1", f"视点（{p[0] / U:.0f}, {p[1] / U:.0f} 米处）有 {n} 度的画面没有出处",
+                "画面里有面，但设计数据里没有对应的结构体、景物或地面分区。",
+                "把这块面登记成景物/结构体（位置、尺寸、材质、颜色），或者按设计删掉；不要用一块大平面顶替。",
+                where=list(p))
+        if len(bad_unowned) > 1:
+            rep.notes.append(f"N1 另有 {len(bad_unowned) - 1} 个视点也有“设计里没有的面”")
+    if bad_void:
+        bad_void.sort(key=lambda r: -r[0])
+        n, p, degs = bad_void[0]
+        rep.add("N2", f"视点（{p[0] / U:.0f}, {p[1] / U:.0f} 米处）有 {n} 度的方位看到天空盒/虚空，那里没声明敞开",
+                "这个方向没有任何东西撑着视线：设计没登记内容，也没写“这里本来就开阔”。",
+                "设计线在这个方位登记内容（树带、楼、地形、围挡），或写进 vista_sectors 并给照片和理由。",
+                where=list(p), extra={"degrees": n, "at_deg": int(degs[0])})
+        if len(bad_void) > 1:
+            rep.notes.append(f"N2 另有 {len(bad_void) - 1} 个视点看到未声明的虚空")
+    for p, cov, gap in bad_sector[:10]:
+        rep.add("N2", f"视点（{p[0] / U:.0f}, {p[1] / U:.0f} 米处）的视野只有 {cov:.0%} 由登记的高物体撑住，最大缺口 {gap}°",
+                "登记的物体撑不住整圈视线时，剩下的方位实际是空的；缺口越大，越容易看见虚空。",
+                "在这个方位补登记（树列、楼、地形、围挡），或把这一段写成 vista 并给照片。",
+                where=list(p), extra={"cover": round(cov, 3), "gap": gap})
+    if len(bad_sector) > 10:
+        rep.notes.append(f"N2 另有 {len(bad_sector) - 10} 个视点没过（同一批采样点）")
+
+
+def _bands(c, rep, reg, pts, vista, route, dec):
+    """N2 的纵深账：25/60/120/150 m 每一段都要有登记的高物体，近段只认楼和树带。"""
+    bands = [float(x) for x in val(dec, "scene_depth_bands_m")]
+    seg_min = float(val(dec, "scene_segment_min_deg"))
+    near_min = float(val(dec, "scene_near_band_min_deg"))
+    near_h = float(val(dec, "scene_near_band_min_h_m"))
+    objs = [r for r in reg if r["kind"] != "ground" and not r["poly"].is_empty and (r["z1"] - r["z0"]) >= near_h]
+    bad = []
+    for p in _pick(pts, 200):
+        q = Point(p[0] / U, p[1] / U)
+        for k, far in enumerate(bands):
+            near = 0.0 if k == 0 else bands[k - 1]
+            hits = []
+            for o in objs:
+                d = o["poly"].distance(q)
+                if not (near < d <= far):
+                    continue
+                w = max(o["poly"].bounds[2] - o["poly"].bounds[0], o["poly"].bounds[3] - o["poly"].bounds[1])
+                deg = angle_deg(w, d)
+                kind = o.get("boundary_kind") or o.get("type") or ("building" if o["kind"] == "structure" else "")
+                if k <= 1:
+                    if kind not in ("building_row", "building", "tree_line"):
+                        continue
+                    if seg_min <= 0 or deg < near_min:
+                        continue
+                elif deg < seg_min:
+                    continue
+                hits.append(o["id"])
+            if hits:
+                continue
+            # 这一整圈环带一件登记的高物体都没有：开阔声明有总量上限，撑不住整圈，所以不豁免
+            bad.append((q, near, far))
+    for q, near, far in bad[:10]:
+        rep.add("N2", f"视点（{q.x:.0f}, {q.y:.0f} 米处）{near:g}–{far:g} m 这一段没有任何登记的高物体",
+                "只判最远那一层会漏掉中间几百米全空：远景有楼，近处仍然是空的。",
+                "设计线在这一段登记内容（行道树、路对面的楼、树带、地形）；确实开阔就写 vista 并给照片。",
+                extra={"band": [near, far]})
+    if len(bad) > 10:
+        rep.notes.append(f"N2 另有 {len(bad) - 10} 个视点的纵深环带是空的")
+
+
+def _tiers(c, rep, tris, reg, route, dec):
+    """N4：档位和距离对得上，单对象面数和材质在上限内，整关远景面数在上限内。"""
+    if route is None:
+        return
+    import numpy as np
+    bands = [float(x) for x in val(dec, "scene_depth_bands_m")]
+    caps = {t: _opt(dec, f"{t}_object_brushsides_max") for t in TIERS}
+    mats_max = val(dec, "object_materials_max") or {}
+    tol_h = float(val(dec, "scene_size_tol"))
+    tol_a = float(val(dec, "scene_footprint_tol"))
+    # 按面归属，不按笔刷中心：一支跨过半个场地的巨型笔刷不能把整片算给一个对象。
+    is_face = np.array([k == "face" for k in tris.kind], bool) if tris.n else np.zeros(0, bool)
+    per = {}
+    for j in np.flatnonzero(is_face):
+        j = int(j)
+        cc = tris.ctr[j] / U
+        o = owner(reg, cc[0], cc[1], cc[2])
+        if o is None:
+            continue
+        row = per.setdefault(o["id"], {"fids": set(), "mats": set(), "lo": None, "hi": None, "o": o})
+        row["fids"].add(tris.fid[j])
+        if not str(tris.mat[j]).startswith("tools/"):
+            row["mats"].add(str(tris.mat[j]).lower())
+        lo, hi = tris.lo[j], tris.hi[j]
+        row["lo"] = lo.copy() if row["lo"] is None else np.minimum(row["lo"], lo)
+        row["hi"] = hi.copy() if row["hi"] is None else np.maximum(row["hi"], hi)
+    for row in per.values():
+        row["sides"] = len(row["fids"])
+    far_sides = 0
+    for o in reg:
+        if o["kind"] == "ground" or o["poly"].is_empty:
+            continue
+        d = o["poly"].distance(route)
+        want = "near" if d <= bands[1] else ("mid" if d <= bands[-1] else "far")
+        if o["tier"] not in ("play", "sky") and o["tier"] != want:
+            rep.add("N4", f"对象 {o['id']} 写的是 {o['tier']} 档，但它离路线 {d:.0f} m，应当是 {want}",
+                    "档位决定允许的做法和面数；写错档位等于把远处的做法用在近处，或者反过来白花面数。",
+                    f"改成 {want}，或者把它真的挪到 {o['tier']} 档的距离上。", extra={"d_m": round(d, 1), "tier": o["tier"]})
+            continue
+        row = per.get(o["id"])
+        cap = caps.get(o["tier"])
+        if row and cap and row["sides"] > float(cap):
+            rep.add("N4", f"{o['id']} 是 {o['tier']} 档，却有 {row['sides']} 个笔刷面，超过 {float(cap):.0f}",
+                    "远处一件东西花掉的面数不会变成画面，只会变成编译时间和帧率。",
+                    "远处用单盒加立面贴图；窗框、栏杆、雨棚这些只在近处做。", extra={"sides": row["sides"]})
+        if o["tier"] == "far" and row:
+            far_sides += row["sides"]
+        if row and o["tier"] in mats_max and len(row["mats"]) > int(mats_max[o["tier"]]):
+            rep.add("N4", f"{o['id']} 是 {o['tier']} 档，用了 {len(row['mats'])} 种材质，上限 {mats_max[o['tier']]}",
+                    "材质种数直接变成 draw call；远处每种多一个材质，整关就多一批。",
+                    "远处合并材质；立面贴图把窗格、砖缝画进去。", extra={"materials": sorted(row["mats"])[:8]})
+        if o["kind"] == "structure" and o.get("declared_h") and row:
+            h = float(row["hi"][2] - row["lo"][2])
+            if abs(h - o["declared_h"]) / o["declared_h"] > tol_h:
+                rep.add("N4", f"{o['id']} 设计高 {o['declared_h']:.1f} m，地图里量到 {h:.1f} m",
+                        "体量和设计不符时，视点算出来的角宽、遮挡关系全都不成立。",
+                        "按设计的层数和层高建；要改体量先改设计。", extra={"built_h": round(h, 2)})
+            a = float((row["hi"][0] - row["lo"][0]) * (row["hi"][1] - row["lo"][1]))
+            if o.get("declared_area") and abs(a - o["declared_area"]) / o["declared_area"] > tol_a:
+                rep.add("N4", f"{o['id']} 设计占地 {o['declared_area']:.0f} m²，地图里量到 {a:.0f} m²",
+                        "占地变化超过容差通常意味着外形被简化成盒子或者被放大。",
+                        "按设计轮廓建；简化也要在容差内。", extra={"built_area": round(a)})
+    per_100 = float((val(dec, "far_group_brushsides_max") or [100, 240])[1])
+    n100 = max(1.0, route.length / 100.0)
+    if far_sides / n100 > per_100:
+        rep.add("N4", f"far 档合计 {far_sides} 个笔刷面，每 100 m 边界 {far_sides / n100:.0f}，上限 {per_100:.0f}",
+                "远景是整关面数最容易失控的地方：一栋远景楼做成实体就会翻倍。",
+                "远景一律单盒加带窗格的立面贴图，不做窗洞、不做阳台。", extra={"far_sides": far_sides})
+
+
+def _reverse(c, rep, tris, reg, design, dec):
+    """N8 反向账：设计写的每一件都要在图上找得到，件数对得上。只查“图上有出处”会把空场地全放过。"""
+    import numpy as np
+    tol = float(_opt(dec, "scene_instances_tol", 0.2))
+    faces = {}
+    is_face = np.array([k == "face" for k in tris.kind], bool) if tris.n else np.zeros(0, bool)
+    for j in np.flatnonzero(is_face):
+        j = int(j)
+        o = _owner_at(tris, reg, j)
+        if o is not None:
+            faces.setdefault(o["id"], set()).add(tris.fid[j])
+    inst = {}
+    for o in tris.obj:
+        if o and o.get("id"):
+            inst.setdefault(o["id"], set()).add(tuple(o["origin"]))
+    for r in reg:
+        if r["kind"] not in ("structure", "scenery") or r.get("tier") == "sky":
+            continue
+        if r.get("no_footprint"):
+            rep.add("N8", f"{r['id']} 没写占地（footprint_m）", "没有占地就没法核它建没建、在哪、多大。",
+                    "在结构体里写 footprint_m，或在开放区里写它落在哪。")
+            continue
+        n_f, n_i = len(faces.get(r["id"], ())), len(inst.get(r["id"], ()))
+        want = max(1, int(r.get("count") or 1))
+        if not n_f and not n_i:
+            rep.add("N8", f"设计登记了 {r['id']}（{r.get('type') or '结构体'}），地图里这个位置既没有面也没有模型",
+                    "账上有、图上没有：这是“设计写了、生成线没做”，比多摆一件东西严重得多。",
+                    "按设计的位置、尺寸、材质建出来；不要用远处的墙或别的东西顶替。",
+                    extra={"declared_m2": round(r.get("declared_area") or 0)})
+            continue
+        if r["kind"] == "scenery" and n_i and n_i < want * (1 - tol):
+            rep.add("N8", f"{r['id']} 设计写了 {want} 件，地图里只找到 {n_i} 件",
+                    "一棵巨型树能盖满整片种植区的冠幅，但盖不住“这里该有 24 棵”这件事。",
+                    "按设计的件数和间距摆；密度不够就用更省面的模型，不是少摆。",
+                    extra={"want": want, "found": n_i})
+    for a in design.areas.values():
+        for s in a["data"].get("boundary") or []:
+            if (s.get("boundary_kind") != "fence") or (s.get("cross") or {}).get("sight") != "through":
+                continue
+            if s.get("from") and s.get("to"):
+                _fence_through(c, rep, tris, s, design)
+
+
+def _fence_through(c, rep, tris, seg, design):
+    """N8：写了“视线能看穿”的栅栏，不许拿实心墙顶替。从里侧平视穿过去，看有没有被挡住。"""
+    import numpy as np
+    a = np.array(seg["from"], float)
+    b = np.array(seg["to"], float)
+    length = float(np.linalg.norm(b - a))
+    if length < 2.0:
+        return
+    u = (b - a) / length
+    nrm = np.array([-u[1], u[0]])
+    solid = np.flatnonzero(tris.solid) if tris.n else np.zeros(0, np.int64)
+    if not len(solid):
+        return
+    blocked = 0
+    probes = (0.2, 0.35, 0.5, 0.65, 0.8)
+    for t in probes:
+        mid = a + u * (length * t)
+        hits = 0
+        for side in (1.0, -1.0):
+            p = mid - nrm * 1.5 * side
+            eye = np.array(design.area_pt(p[0], p[1]), float) + np.array([0.0, 0.0, 1.2 * U])
+            direction = np.array([nrm[0] * side, nrm[1] * side, 0.0])
+            d, k = _ray(tris, solid, eye, direction, 3.0 * U)
+            if k >= 0 and d / U < 2.6:
+                hits += 1
+        blocked += hits == 2
+    # 一根立柱只挡住一两个探针；五个全挡住就是一整面实心的
+    if blocked == len(probes):
+        rep.add("N8", f"边界段 {seg.get('id')} 写的是“视线能看穿”的栅栏，地图里整段都是实心面",
+                "拿实心墙当栅栏：玩家看不见外面，设计写的“能看穿”不成立，墙后面有没有东西也查不出来。",
+                "按设计做栅栏（立柱加横杆，留出透空），或者把设计改成墙并写清墙后面是什么。",
+                where=[float(x) for x in (a + b) / 2], extra={"segment": seg.get("id")})
+
+
+def _ray(tris, solid, origin, direction, reach):
+    """一条射线：返回 (最近命中距离, 三角面下标)；没有命中返回 (inf, -1)。"""
+    import numpy as np
+    V = tris.V[solid]
+    e1, e2 = V[:, 1] - V[:, 0], V[:, 2] - V[:, 0]
+    h = np.cross(direction, e2)
+    det = (e1 * h).sum(1)
+    ok = np.abs(det) > 1e-9
+    if not ok.any():
+        return float("inf"), -1
+    inv = np.zeros_like(det)
+    inv[ok] = 1.0 / det[ok]
+    s = origin - V[:, 0]
+    uu = inv * (s * h).sum(1)
+    q = np.cross(s, e1)
+    vv = inv * (q * direction).sum(1)
+    tt = inv * (e2 * q).sum(1)
+    good = ok & (uu >= -1e-6) & (vv >= -1e-6) & (uu + vv <= 1 + 1e-6) & (tt > 1e-4) & (tt <= reach)
+    if not good.any():
+        return float("inf"), -1
+    idx = np.flatnonzero(good)
+    k = idx[np.argmin(tt[idx])]
+    return float(tt[k]), int(solid[k])
+
+
+def _visual(c, rep, md, tris, reg, design, route, dec):
+    """N6：地面 detail、overlay、天空盒、地面材质、植被、远景楼。全是“写了没有、在不在”。"""
+    import numpy as np
+    grounds = [r for r in reg if r["kind"] == "ground"]
+    outdoor = [g for g in grounds if g["surface"] != "water"]
+    if not grounds:
+        rep.inapplicable("N6", "没有室外地面分区")
+        return
+    bsp = md.bsp
+    blank = missing_site(design)
+    if blank:
+        for aid, why in blank:
+            rep.uncovered("N6", f"area:{aid}", "开放区还没写场地账（缺 " + "、".join(why) + "）：先跑 kit detail area / kit scene audit")
+        return
+    props = list(getattr(bsp, "detail_props", []) or [])
+    overlays = list(getattr(bsp, "overlays", []) or [])
+    grid_m2 = float(val(dec, "detail_grid_m2"))
+    per_cell = int(val(dec, "detail_per_cell_min"))
+    cover_min = float(val(dec, "detail_coverage_min"))
+    paved_min = float(_opt(dec, "detail_grid_cover_paved", cover_min) or cover_min)
+    cell_u = math.sqrt(grid_m2) * U
+    for g in outdoor:
+        poly = g["poly"]
+        if poly.area < 20:
+            continue
+        cells = {}
+        for d in props:
+            o = np.array([d.origin.x, d.origin.y]) / U
+            if not poly.buffer(0.5).contains(Point(o[0], o[1])):
+                continue
+            cellxy = (math.floor(d.origin.x / cell_u), math.floor(d.origin.y / cell_u))
+            cells[cellxy] = cells.get(cellxy, 0) + 1
+        total = sum(1 for k in cells.values() if k >= per_cell)
+        # 分母：这块地面里能落 detail 的格子数（一个格子就是 grid_m2 平方米，不再乘一次单位换算）
+        want = max(1.0, poly.area / grid_m2)
+        share = total / want
+        floor = paved_min if g["surface"] == "paved" else cover_min
+        if g["surface"] in ("planting", "bare", "paved") and share < floor:
+            rep.add("N6", f"{g['id']}（{g['surface']}）detail props 只覆盖 {share:.0%} 的格子，下限 {floor:.0%}",
+                    "地面没有细碎东西时，几百平方米就是一块色板；detail 几乎不占笔刷面，是最便宜的密度。",
+                    "按地面材质选 detail 族，每格至少 2–3 个，尺度、旋转有变化。",
+                    extra={"share": round(share, 3), "cells": total})
+        if not cells and poly.area >= 400:
+            rep.add("N6", f"{g['id']} 一平方米 detail props 都没有（{poly.area:.0f} m²）",
+                    "整片地面没有任何细碎东西，看起来就是一块贴图。",
+                    "按地面类型铺 detail props（草、落叶、碎石、裂缝）。", extra={"area_m2": round(poly.area)})
+    if not props and sum(g["poly"].area for g in outdoor) >= 400:
+        rep.add("N6", "整张地图没有一个 detail prop", "原版室外关有上万到几万个 detail props；没有时地面就是平的色块。",
+                "从 detail.vbsp 里按地面材质选族，铺到 planting/bare/paved 上。")
+    # overlay：数量、材质种类、离路线距离
+    n_min = max(20, int(sum(g["poly"].area for g in outdoor) / float(val(dec, "overlay_area_div_m2"))))
+    if len(overlays) < n_min:
+        rep.add("N6", f"overlay 只有 {len(overlays)} 张，下限 {n_min}（按室外面积算）",
+                "overlay 用来做污渍、裂缝、标线、路缘，几乎不占笔刷面。原版同类关 100–250 张。",
+                "在铺装、墙根、路口铺贴花；单张不要太重复。", extra={"overlays": len(overlays)})
+    mats = {str(getattr(o, "texture", "")).lower() for o in overlays if getattr(o, "texture", None)}
+    if len(overlays) >= n_min and len(mats) < 3:
+        rep.add("N6", f"overlay 只有 {len(mats)} 种材质（{', '.join(sorted(mats)) or '无'}），至少 3 种",
+                "同一种贴花铺满地面会被一眼看出来。", "换材质、改 tint、改缩放。")
+    if route is not None and overlays:
+        far = 0
+        for o in overlays:
+            try:
+                c0 = np.array([float(x) for x in str(o.origin).split()]) / U
+            except ValueError:
+                continue
+            if Point(c0[0], c0[1]).distance(route) > 25:
+                far += 1
+        share = far / len(overlays)
+        low = float(_opt(dec, "overlay_beyond_25m", 0.0) or 0.0)
+        if share < low:
+            rep.add("N6", f"只有 {share:.0%} 的 overlay 在路线 25 m 之外，下限 {low:.0%}",
+                    "只把贴花堆在玩家脚下，远处的铺装和墙根还是空白的。",
+                    "把 overlay 铺到 25 m 以外的地面、墙根、路口。", extra={"share": round(share, 3)})
+    # 地面顶面材质要和写的一致（只认朝上、落在该地面分区高度带里的面）
+    tops = np.flatnonzero((tris.nz > 0.7) & np.array([k == "face" for k in tris.kind], bool)) if tris.n else np.zeros(0, np.int64)
+    bad, seen = {}, {}
+    for j in tops[:40000]:
+        cc = tris.ctr[j] / U
+        o = owner(reg, cc[0], cc[1], cc[2])
+        if o is None or o["kind"] != "ground" or not o.get("material"):
+            continue
+        seen[o["id"]] = seen.get(o["id"], 0) + 1
+        if str(tris.mat[j]).lower() != str(o["material"]).lower():
+            bad[o["id"]] = bad.get(o["id"], 0) + 1
+    for gid, n in bad.items():
+        if seen.get(gid) and n / seen[gid] > 0.2:
+            rep.add("N6", f"{gid} 的地面顶面材质和设计写的对不上（{n}/{seen[gid]} 个面）",
+                    "设计写了材质，地图用了别的：颜色、粗糙度、detail 族都会跟着变。",
+                    "按设计写的材质刷顶面；要换材质先改设计。", extra={"faces": n})
+    # 天空盒：要有、缩放要对、覆盖半径要够
+    sky_cam = [e for e in md.ents if e["classname"].lower() == "sky_camera"]
+    area_out = sum(g["poly"].area for g in grounds)
+    if area_out >= 200:
+        if not sky_cam:
+            rep.add("N6", f"室外地面 {area_out:.0f} m²，但地图里没有 sky_camera",
+                    "没有 3D 天空盒时远景只能靠 2D 天空贴图，抬头和远看都穿帮。",
+                    "放一个 sky_camera，缩放按 standards 里的值，远景楼放进天空盒。")
+        else:
+            scale = float(sky_cam[0]["scale"] or 0) or 16.0
+            lo_scale = float(val(dec, "sky_camera_min_scale"))
+            if scale < lo_scale:
+                rep.add("N6", f"sky_camera 缩放 {scale:g}，低于 {lo_scale:g}",
+                        "缩放太小等于把远景拉近，天空盒里的楼会显得很大。",
+                        "按原版做法用 32（官方 24 张图全是 32）。", extra={"scale": scale})
+            ext = _sky_extent(md, sky_cam[0], scale)
+            lo_ext = float(val(dec, "sky_camera_min_extent_m"))
+            if ext is not None and ext < lo_ext:
+                rep.add("N6", f"天空盒只覆盖到 {ext:.0f} m，下限 {lo_ext:.0f} m",
+                        "天空盒范围小于场地时，远处抬头就是 2D 天空或黑边，和“外面还有一座城”对不上。",
+                        "把天空盒地形、远景楼往外铺到设计写的可见范围。", extra={"extent_m": round(ext)})
+    # 种植区植被：冠幅覆盖要够
+    boxes = []
+    for vm in md.visible_models():
+        src = vm["src"]
+        o = owner(reg, float(src.get("origin", [0, 0, 0])[0]) / U, float(src.get("origin", [0, 0, 0])[1]) / U, None)
+        if o is None or o["kind"] != "scenery" or o.get("type") not in ("tree", "tree_line", "hedge"):
+            continue
+        lo, hi = vm["lo"] / U, vm["hi"] / U
+        boxes.append(Polygon([(lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1])]))
+    for g in outdoor:
+        if g["surface"] != "planting":
+            continue
+        cover = unary_union(boxes).intersection(g["poly"]).area / max(g["poly"].area, 1e-6) if boxes else 0.0
+        lo_cov = float(val(dec, "planting_coverage_min"))
+        if cover < lo_cov:
+            rep.add("N6", f"种植区 {g['id']} 的树冠只盖住 {cover:.0%}，下限 {lo_cov:.0%}",
+                    "抬高的种植台没有植被时，看起来就是一块黄土台。",
+                    "按设计补树/草/绿篱；树要模型，不要柱加冠盒。", extra={"cover": round(cover, 3)})
+    # 远景楼：place / facade / color 三件都要有；写 main 的必须在主图里建出来
+    for st in design.structs.values():
+        d = st.get("data") or {}
+        if (d.get("grade") or st.get("grade")) != "远景":
+            continue
+        for k in ("place", "facade", "color"):
+            if not d.get(k):
+                rep.add("N4", f"远景楼 {st['id']} 没写 {k}", "远景只靠立面贴图和颜色；没写就只能是一个灰块。",
+                        f"在结构体里写 {k}（place 取 main/skybox）。", extra={"structure": st["id"]})
+        if d.get("place") == "main" and not any(r["id"] == f"structure:{st['id']}" and not r["poly"].is_empty for r in reg):
+            rep.add("N8", f"远景楼 {st['id']} 写的是 main（建在主图里），但地图里找不到它",
+                    "写 main 的远景楼不放进天空盒，必须在主图里真的建出来。", "按设计建出来，或把 place 改成 skybox。")
+    # N5 总量：模型、位移、静态道具的三角面。口径照官方图实测校准（见 decisions-template.json）。
+    _budget(c, rep, md, dec)
+
+
+def _budget(c, rep, md, dec):
+    """N5：全关三角面总量。纯室内关也要算，所以不放进取景判断里。"""
+    prop_tris, unresolved = 0, 0
+    for p in getattr(md.bsp, "props", []) or []:
+        mi = md.content.model(p.model)
+        if mi and mi.get("tris"):
+            prop_tris += int(mi["tris"])
+        else:
+            unresolved += 1
+    if unresolved:
+        rep.uncovered("N5", "static_props", f"{unresolved} 个静态道具的模型读不出三角面（不在资源母表里）")
+    totals = (("model_tris_total_max", sum(len(m["tris"]) for m in md.visible_models()), "可见模型三角面"),
+              ("displacement_tris_max", sum(len(d["tris"]) for d in md.displacements()), "位移三角面"),
+              ("static_prop_tris_max", prop_tris, "静态道具三角面"))
+    for cap, tot, label in totals:
+        limit = float(_opt(dec, cap, float("inf")))
+        if tot > limit:
+            rep.add("N5", f"全关{label} {tot}，超过上限 {limit:.0f}", "总量超了就是帧率超了；按档位削减远处的做法。",
+                    "先减远景和 mid 的细节，再谈近处。", extra={"total": tot})
+    rep.ran("N5")
+
+
+def _sky_extent(md, cam, scale):
+    """天空盒覆盖半径（米）：天空盒里离相机最远的一块几何，按相机缩放折算回主图。"""
+    import numpy as np
+    from srctools.bsp import VisLeafFlags
+    world = md.bsp.bmodels.get(md.bsp.ents.spawn)
+    if world is None:
+        return None
+    origin = np.array([float(x) for x in str(cam["origin"]).split()] or [0, 0, 0])
+    far = 0.0
+    for leaf in world.node.iter_leafs():
+        if not (leaf.flags & VisLeafFlags.SKY_3D):
+            continue
+        for corner in (leaf.mins, leaf.maxes):
+            far = max(far, float(np.linalg.norm(np.array(list(corner)) - origin)))
+    return far / U * scale if far else None
+
+
+def _views(c, rep, tris, idx, occl, reg, design, dec):
+    """N3：设计写的视点要成立；被挡住时区分是设计写错还是生成线没建。"""
+    import numpy as np
+    for a in design.areas.values():
+        data = a["data"]
+        for v in data.get("views") or []:
+            at, fov = v.get("at"), v.get("fov_deg")
+            if not at or not isinstance(fov, (int, float)):
+                continue
+            p = design.area_pt(at[0], at[1]) + [0, 0, 64]
+            yaw = float(v.get("yaw_deg") or 0)
+            half = float(fov) / 2
+            d, hit = cast(tris, np.intersect1d(idx.near(p[0], p[1], 400 * U), occl), p, 400 * U)
+            for ref in v.get("sees") or []:
+                kind, _, name = str(ref).partition(":")
+                o = next((r for r in reg if r["id"] == f"{kind}:{name}"), None)
+                if o is None or o["poly"].is_empty:
+                    continue
+                q = o["poly"].centroid
+                az = math.degrees(math.atan2(q.y - at[1], q.x - at[0])) % 360
+                if abs((az - yaw + 180) % 360 - 180) > half + 5:
+                    rep.add("N3", f"视点 {v.get('id')} 的 {ref} 不在 fov 里（方位 {az:.0f}°，朝向 {yaw:g}°）",
+                            "fov 里看不到的东西不能算“这里应该看到”。", "改 yaw 或 fov，或者把它从 sees 里去掉。")
+                    continue
+                width = max(o["poly"].bounds[2] - o["poly"].bounds[0], o["poly"].bounds[3] - o["poly"].bounds[1])
+                dq = max(o["poly"].distance(Point(at[0], at[1])), 0.5)
+                if angle_deg(width, dq) < 1.0:
+                    rep.add("N3", f"视点 {v.get('id')} 的 {ref} 只有 {angle_deg(width, dq):.1f}° 宽，太细看不出",
+                            "角宽不到 1° 的东西在画面上只有几个像素。", "拉到更近的视点，或者换一件更显眼的东西。")
+                    continue
+                inside = [i for i in range(360) if abs((i - az + 180) % 360 - 180) <= angle_deg(width, dq) / 2]
+                if not inside:
+                    continue
+                got = 0
+                for i in inside:
+                    j = int(hit[i])
+                    if j >= 0 and _owner_at(tris, reg, j) is o:
+                        got += 1
+                share = got / len(inside)
+                if share >= 0.4:
+                    continue
+                blocked = None
+                for i in inside:
+                    j = int(hit[i])
+                    if j >= 0 and tris.kind[j] != "sky":
+                        blocked = _owner_at(tris, reg, j)
+                        break
+                if blocked is None:
+                    rep.add("N3", f"视点 {v.get('id')} 的 {ref} 画面里根本找不到",
+                            "账上有、几何里没有：要么没建，要么被删了。", "按设计建出来。", extra={"ref": ref})
+                elif blocked["id"] != o["id"]:
+                    rep.add("N3", f"视点 {v.get('id')} 看 {ref} 时被更近的 {blocked['id']} 挡住了（只有 {share:.0%} 看得到）",
+                            "设计写的视点在自己写的对象之间就看不到，说明布局或视点写错了。",
+                            "移视点、改 yaw，或者调布局。", extra={"blocked_by": blocked["id"]})
+
+
+def _site_approval(c, rep, design, dec):
+    """N7：场地账要拍过板；没拍板不算覆盖（不判失败，让 G9 的覆盖完整性把它拦住）。"""
+    try:
+        import manage
+        unit = f"L{c.level:02d}/site"
+        files = manage.units().get(unit)
+        if not files:
+            rep.uncovered("N7", unit, "没有 site 单元：先 kit init --upgrade")
+            return
+        state = manage.approval_state(unit, files)
+        if state == "已拍板":
+            rep.ran("N7")
+            rep.object_checked("N7", unit)
+        elif state == "拍板后已修改":
+            rep.add("N7", "场地账拍板后改过（远景、景物、地面、视点、开阔声明）", "改过的场地账没有重新拍板，等于生成线按一个没批的版本建。",
+                    "重新跑 kit page、交负责人，然后 kit approve L<nn>/site。")
+        else:
+            rep.uncovered("N7", unit, "场地账还没拍板：kit approve L<nn>/site")
+    except Exception as e:  # noqa: BLE001  —— 拍板状态读不了不能把技术检查整体带崩
+        rep.uncovered("N7", "site", f"读不了拍板记录：{e}")

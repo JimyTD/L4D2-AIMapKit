@@ -14,7 +14,11 @@
 2. **布光规则**（可检查）：起点、终点安全屋各至少一个颜色取自美术规范光色表“暖”档的光源；每个事件触发物 event_light_r_u 以内有光源或发光面；沿路线相邻两个光源的间距不超过 light_gap_max_u（量法只有一套，见 [verify.md](../verify.md) 的 G2，由 kit verify 查，生成线不另写一套）；颜色按美术规范的光色表。目的是路线和互动物看得清：设计意图里本该暗的地方（断电、野外、写了黑的），可以靠月光、天光、手电和发光面看清，不为凑灯距补灯；这些地方在 manual-checks.md 写明理由，检查按理由放过。
 3. **灯具和光源对得上**（脚本）：每个光源都有对应的灯具模型或发光面（G6 的灯具清单），没有“有光没灯”；布景文件里灯具组写 lit 为 true 的都有光源。设计数据里没有字段说明“亮着”的，不从中文推，登记进 fallbacks.json；格式缺这个字段的，在本段停顿点“只是告诉你的”里告诉负责人。
 4. 设计案点名参照原版天气或雾时，用 `kit game find env_fog_controller --map <地图>` 取起始值，再由负责人看效果定。
-5. **3D 天空盒和远景**：从地理数据取可玩范围外一圈（宽度是 skybox_ring_m）的建筑轮廓和地形，按远景级自动生成；虚构项目按 `sources/geodata/world.json` 里同一圈的轮廓。不靠 AI 自己想。
+5. **3D 天空盒和远景**：按设计写的账建，不是按生成线自己想的建。
+   - 天空盒：`sky_camera` 必须有，缩放 ≥ `sky_camera_min_scale`，可玩范围到天空盒边界 ≥ `sky_camera_min_extent_m`（12 m 的旧值作废）。
+   - `place: skybox` 的远景对象放进天空盒坐标；`place: main` 的按主图坐标建。`tier: sky` 的对象在主图坐标出现即算错。
+   - 远景楼按设计写的 `facade` + `color` 建立面，不做窗洞、不做阳台；`far` 档单件笔刷面 ≤ `far_object_brushsides_max`，材质种数 ≤ `object_materials_max.far`。
+   - 设计没写的远景、天际线、地面类型，不自己补、不用墙和横幅挡。`kit verify` 的 N1 会报“画面里有、账上没有”。
 6. **光照密度**：室外大面 lightmapscale_out，室内 lightmapscale_in。
 7. **音景**按美术规范的对照表：每种空间类型放对应的原版 soundscape。会响的物件：设计数据里没有声音字段的，同样不从中文推，登记进 fallbacks.json。
 8. **不改设计几何**：环境、可见性或布光调优不得删改设计墙体、挖大块空洞或用 `modelscale` 缩放模型；可见性或光照确与设计冲突时登记 `gaps.json` 交回设计。
@@ -25,7 +29,7 @@
 
 ## 完成
 
-`kit verify <关号> --step G7` 通过（[verify.md](../verify.md)）：跑过 vrad、补丁数 ≤ vrad_patch_max；跑过 vvis、可见比例 ≤ vis_ratio_max；有音景；布光提醒（路线和互动物附近有光、光源附近有灯具）逐条处理，设计本该暗的写进 verify_dark_keys 并在 manual-checks.md 写理由。生成线自己写的检查只作自查，不作完成依据。先快速档后完整编译（[verify.md](../verify.md) 的“快速档和完整编译”）：带外观和摆件快速编译，`kit verify <关号> --step G7 --build quick` 除“待完整编译”的项以外全过，才开始完整编译；完整编译后再跑一次 `--build full`。G1 补丁数、X1 可见比例在快速档上标“待完整编译”，完整编译后才判。起点终点的暖光、每种空间类型对应的音景名，由本步 agent 按美术规范核对，结果写进 `work/L<nn>/manual-checks.md`。
+`kit verify <关号> --step G7` 通过（[verify.md](../verify.md)）：跑过 vrad、补丁数 ≤ vrad_patch_max；跑过 vvis、可见比例 ≤ vis_ratio_max；有音景；N5/N6 过（全关三角面在预算内、地面 detail/overlay/植被/天空盒/地面材质对得上设计）；布光提醒（路线和互动物附近有光、光源附近有灯具）逐条处理，设计本该暗的写进 verify_dark_keys 并在 manual-checks.md 写理由。生成线自己写的检查只作自查，不作完成依据。先快速档后完整编译（[verify.md](../verify.md) 的“快速档和完整编译”）：带外观和摆件快速编译，`kit verify <关号> --step G7 --build quick` 除“待完整编译”的项以外全过，才开始完整编译；完整编译后再跑一次 `--build full`。G1 补丁数、X1 可见比例在快速档上标“待完整编译”，完整编译后才判。室外地面 ≥200 m² 的关，C7 要求快速档先跑到 G7：地面和远景的问题在快速档就能查，不留到完整编译之后。起点终点的暖光、每种空间类型对应的音景名，由本步 agent 按美术规范核对，结果写进 `work/L<nn>/manual-checks.md`。
 
 ## 常见坑
 

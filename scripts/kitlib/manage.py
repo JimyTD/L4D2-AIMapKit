@@ -153,6 +153,11 @@ def units() -> dict:
                 parts = [f] + [ld / kind / p for p in rd(f).get("parts", [])]
                 u[f"{L}/{kind}/{f.stem}"] = parts
         u[f"{L}/D6"] = [ld / "spec.json"]
+        site = [f for f in sorted((ld / "areas").glob("*.json")) if not f.name.endswith((".build.json", ".check.json"))]
+        if (ld / "grades.json").exists():
+            site.insert(0, ld / "grades.json")
+        if site:
+            u[f"{L}/site"] = site
         if (ld / "spec.json").exists():
             wd = r / "work" / L
             bsp = _level_bsp(L)
@@ -280,6 +285,46 @@ def g_blockers(unit: str, deep: bool = True) -> list:
     return out
 
 
+def site_blockers(ld: Path) -> list:
+    """`kit approve L<nn>/site` 能不能登记：场地账写齐、扇区表没有空账、设计都在版本控制里。
+
+    N7 认这个投影：批过的场地账再改，verify 立刻报“拍板后改过”。"""
+    import scenery
+    import vdesign
+    spec_p, el_p = ld / "spec.json", ld / "elements.json"
+    if not spec_p.exists():
+        return ["还没有 spec.json：先跑 kit spec"]
+    try:
+        spec = rd(spec_p)
+        els = rd(el_p).get("elements", []) if el_p.exists() else []
+    except (OSError, ValueError):
+        return ["spec.json / elements.json 读不了"]
+    design = vdesign.Design(spec, els)
+    out = scenery.approve_ready(design, int(ld.name.lstrip("L") or 0) if ld.name.startswith("L") else 0)
+    if (ld / "areas").exists() and bool(ld.glob("areas/*.json")):
+        out += _untracked([ld / "grades.json"] + sorted((ld / "areas").glob("*.json")))
+    return out
+
+
+def _untracked(paths) -> list:
+    """设计文件必须被 git 跟踪：没跟踪的场地账没有可核的版本，拍板等于拍了个会变的东西。"""
+    import subprocess
+    r = root()
+    if not (r / ".git").exists():
+        return []
+    files = [p for p in paths if Path(p).exists()]
+    if not files:
+        return []
+    try:
+        p = subprocess.run(["git", "ls-files", "--error-unmatch", "--", *[str(Path(f).relative_to(r).as_posix()) for f in files]],
+                           cwd=str(r), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if p.returncode == 0:
+        return []
+    return ["场地账里有文件还没进版本控制（git add 后提交）：" + (p.stderr.strip().splitlines() or ["?"])[-1][:160]]
+
+
 def approve(names, note: str) -> int:
     u = units()
     names = [names] if isinstance(names, str) else list(names)
@@ -300,7 +345,11 @@ def approve(names, note: str) -> int:
         raise KitError(f"没有单元 {', '.join(bad)}；kit status 列出全部单元")
     blocked = []
     for unit in names:
-        if re.fullmatch(r"L\d+/D6", unit):
+        if re.fullmatch(r"L\d+/site", unit):
+            why = site_blockers(root() / "design" / "detail" / unit.split("/")[0])
+            if why:
+                blocked.append((unit, why))
+        elif re.fullmatch(r"L\d+/D6", unit):
             ld = root() / "design" / "detail" / unit.split("/")[0]
             why = d6_blockers(ld)
             if why:
@@ -802,6 +851,11 @@ def status() -> int:
         else:
             rows.append((f"{L} D5 合成", "通过" if _check_ok(ld / "spec.check.json") else "spec 核验未通过"))
         s6 = approval_state(f"{L}/D6", u[f"{L}/D6"]) if spec.exists() else "—"
+        if f"{L}/site" in u:
+            ss = approval_state(f"{L}/site", u[f"{L}/site"])
+            sblk = site_blockers(ld) if spec.exists() and ss != "已拍板" else []
+            rows.append((f"{L} 场地账", ss + ("" if ss == "已拍板" else
+                                               ("；前置齐，交负责人后 kit approve " + f"{L}/site" if not sblk else "；缺：" + "；".join(sblk[:4])))))
         rows.append((f"{L} D6 整关拍板", s6))
         if spec.exists():
             blk = d6_blockers(ld)

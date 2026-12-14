@@ -32,7 +32,7 @@ def yard_meets_shifted_door(d):
     seg["s7"]["from"] = [-10, -2]
     seg["s7"]["to"] = [0, -2]
     s0 = {"id": "s0", "kind": "barrier", "from": [0, -2], "to": [0, 0], "h_m": 2, "view": "栅栏外是平移后的 A 楼西墙",
-          "five": FENCE, "cross": CROSS, "src": "@made"}
+          "boundary_kind": "fence", "five": FENCE, "cross": CROSS, "src": "@made"}
     d["boundary"] = [s0] + d["boundary"]
     d["links"][0]["at"] = list(DOOR)
     d["route"]["main"][0] = [-0.6, 0]

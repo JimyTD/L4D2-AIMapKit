@@ -58,6 +58,7 @@ kit verify 覆盖下面 3、4 的文字和贴图、7 的几何、8 的接线、9
 12. 门和门扇：门洞按设计尺寸做，不为配门扇收窄；门扇按门洞选或做，和门洞净宽的差不超过 door_leaf_fit_tol_u（单扇、双扇按门扇模型的宽度判，不按名字），没有合适的门扇就放大、自制，或不放门扇；门扇绕铰链从关到开的扫掠范围不与门框以外的 brush 和挡路构件相交。能开的门打开后，从最终地图量出的净宽、净高不小于设计的路线门最小尺寸（route_door_w_min、route_door_h_min）。
 13. 模型不穿建筑：模型外包盒（按转角算）伸进建筑 brush 的深度不超过 model_brush_intersect_max_u；贴墙摆的布景（摆放记录 placements.json 里标了贴墙的）只查有没有伸出墙的另一面。
 14. 室内：`work/L<nn>/interior-review.json` 由 `kit blind collect` 写出，`kit verify` 按这一轮的 `plan.json` 和 `answers.json` 重算（R4）：每一间都要认得出（`accept`、`basis: see`）而且比对项全部 `same`，进门机位读不到字，canary 一对 `same` / `diff` 答对。记录里的画面必须是当前画面（快速档和最终几何各一次；画面没变就沿用）。没过的已在拍板消息里单列，交负责人定。
+15. 场地外围：最终 BSP 上 N1–N7 全过（[verify.md](../verify.md) 的“场地外围与远景”）。这一项在 G6/G7 各跑过一次，G9 在最终地图上再跑一遍：设计写的每件远景/景物/地面都在画面里、每个方向都有出处、没有未声明的虚空、地面有 detail 和 overlay、天空盒和远景按设计建。`kit scene audit` 的扇区表没有空账，`L<nn>/site` 已拍板且拍板后没改；`scene-audit.md` 和 `delivered/parts.json` 一起交负责人看。
 
 kit verify 不需要启动游戏。容差和阈值都在待决定列表里（见 [G0](G0-art-standard.md) 第 7 条），正文不写死数值。
 
