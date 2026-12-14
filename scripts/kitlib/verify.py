@@ -480,7 +480,7 @@ def check_compile(c, md, log, design=None):
             # 地面、detail、overlay、天空盒、远景这些在快速档上就能查，留到编完一小时之后才知道，每改一次就多编一次。
             import scenery
             outdoor = scenery.outdoor_area(design)
-            if outdoor >= 200 and not scenery.missing_site(design) \
+            if outdoor >= float(c.dec("outdoor_site_min_m2")) and not scenery.missing_site(design) \
                     and steps.index(q.get("step", "G3")) < steps.index("G7"):
                 rep.add("C7", f"室外地面 {outdoor:.0f} m²，但快速档只跑到 {q.get('step')}（要到 G7）",
                         "完整编译一小时以上；地面 detail、overlay、天空盒、远景这些在快速档就能查，留到完整档之后每改一次就多编一次。",
@@ -491,19 +491,27 @@ def check_compile(c, md, log, design=None):
 
 
 def _quick_passed(q):
-    """快速档记录过没过：不信顶层的 passed，按逐项结果重算（顶层一个布尔值谁都能改）。"""
+    """快速档记录过没过：不信顶层的 passed，按逐项结果重算（顶层一个布尔值谁都能改）。
+
+    "未覆盖"不算错——它表示这一项在快速档上还判不了，C7 要的是"除待完整编译以外全过"。
+    但顶层 `passed` 不再是依据：一项 FAIL、一条 FAIL finding、或者 checks 全空，都算没过。
+    """
     checks = q.get("checks")
     if not isinstance(checks, list) or not checks:
         return False
     pending = set(q.get("pending_full") or [])
+    seen = set()
     for ch in checks:
+        seen.add(ch.get("id"))
         if ch.get("id") in pending:
             continue
         if (ch.get("fail") or 0) > 0 or ch.get("state") == "fail":
             return False
+        if ch.get("state") == "pending_runtime":
+            continue
     if any(f.get("severity") == "FAIL" for f in q.get("findings") or []):
         return False
-    return bool(q.get("passed"))
+    return bool(seen)
 
 
 def parse_prt(prt_path: Path):

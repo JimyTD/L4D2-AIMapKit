@@ -153,9 +153,20 @@ def units() -> dict:
                 parts = [f] + [ld / kind / p for p in rd(f).get("parts", [])]
                 u[f"{L}/{kind}/{f.stem}"] = parts
         u[f"{L}/D6"] = [ld / "spec.json"]
-        site = [f for f in sorted((ld / "areas").glob("*.json")) if not f.name.endswith((".build.json", ".check.json"))]
+        site = [f for f in sorted((ld / "areas").glob("*.json"))
+                if not f.name.endswith((".build.json", ".check.json")) and "." not in f.stem]
         if (ld / "grades.json").exists():
             site.insert(0, ld / "grades.json")
+            # 远景楼、只有外立面的楼，场地账要的 place/facade/color 写在它们自己的结构体文件里：
+            # 不纳入的话改了远景立面，场地账的拍板照样有效。
+            try:
+                for g in rd(ld / "grades.json").get("structures", []):
+                    if g.get("grade") in ("外立面", "远景"):
+                        f = ld / "structures" / f"{g.get('id')}.json"
+                        if f.exists() and f not in site:
+                            site.append(f)
+            except (OSError, ValueError):
+                pass
         if site:
             u[f"{L}/site"] = site
         if (ld / "spec.json").exists():
@@ -301,8 +312,9 @@ def site_blockers(ld: Path) -> list:
         return ["spec.json / elements.json 读不了"]
     design = vdesign.Design(spec, els)
     out = scenery.approve_ready(design, int(ld.name.lstrip("L") or 0) if ld.name.startswith("L") else 0)
-    if (ld / "areas").exists() and bool(ld.glob("areas/*.json")):
-        out += _untracked([ld / "grades.json"] + sorted((ld / "areas").glob("*.json")))
+    files = units().get(f"{ld.name}/site") or []
+    if files:
+        out += _untracked(files)
     return out
 
 

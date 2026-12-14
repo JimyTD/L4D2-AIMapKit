@@ -43,7 +43,7 @@ def run_design() -> int:
             design_chain(proj)   # 先在没改坏的样例上跑通一遍，再改坏、再跑同一个命令
             setup(proj)
             code, out = run(proj) if run else (kit(proj, "detail", "area", AREA) if step == "area" else kit(proj, "spec", "1"))
-            hit = [ln for ln in out.splitlines() if ln.startswith(("FAIL", "WARN")) and text in ln]
+            hit = [ln for ln in out.splitlines() if ln.startswith(("FAIL", "WARN", "错误", "- ")) and text in ln]
             good = "Traceback" not in out and (code != 0 if want_fail else code == 0) and bool(hit) == bool(text)
             res.append((what, good, out[-700:]))
         finally:
@@ -105,6 +105,24 @@ def run_design() -> int:
     case("坏样本：没写场地账时 scene audit 拒绝出表、点出缺什么",
          lambda p: edit(p, f"{L}/spec.json", lambda d: [d["areas"][0]["data"].pop(k, None) for k in ("visible_extent", "views")]),
          "audit", True, "还没写场地账", run=lambda p: kit(p, "scene", "audit", "1"))
+    case("坏样本：横幅挂 boundary_kind: tree_line 冒充树带",
+         lambda p: edit(p, AREA, lambda d: d["scenery"].append({
+             "id": "banner", "type": "sign", "tier": "near", "line": [[0, 20], [40, 20]], "width_m": 0.3,
+             "size_m": [40, 0.3, 3], "material": "signs/construction", "color": "蓝白",
+             "boundary_kind": "tree_line", "src": "@made"})),
+         "area", True, "冒充边界")
+    case("坏样本：退化的铺装多边形（所有点共线）不崩、报错",
+         lambda p: edit(p, AREA, lambda d: d["ground"].append({
+             "id": "G9", "surface": "road", "material": "concrete/road_asphalt", "elev_m": 0,
+             "polys": [[[0, 30], [10, 30], [20, 30]]], "src": "@made"})),
+         "area", True, "G9")
+    case("坏样本：开阔声明缺 from_deg 不崩、报错",
+         lambda p: edit(p, AREA, lambda d: d["vista_sectors"].append({
+             "id": "half", "to_deg": 200, "why": "缺字段", "photo": {"ref": "S0002", "bearing_deg": 96, "fov_deg": 40}})),
+         "area", True, "half")
+    case("坏样本：kit approve L01/site 在没出扇区账表时拒绝登记",
+         lambda p: None, "approve", True, "扇区账表",
+         run=lambda p: kit(p, "approve", "L01/site", "--note", "自测"))
     for row in res:
         what, good = row[0], row[1]
         print(("OK   " if good else "FAIL ") + "场地账：" + what + ("" if good or len(row) < 3 else "\n" + row[2]))
@@ -214,9 +232,13 @@ def run_map() -> int:
         def nothing(m):
             """院子地面、天空盒、贴花都在，但设计登记的北侧树带一棵没种：只查“图上的面有出处”会全过。"""
 
+        def brush_trees(m):
+            """设计写了 24 棵树，生成线用一整块绿色笔刷捏了个“树带”：面有、出处有，件数是 0。"""
+            m.box((40, 560, 0), (1400, 760, 354), mat="nature/hedge_01")
+
         for name, mutate, want in (("wall", wall_ring, ["N2"]), ("stray", stray_slab, ["N1"]),
                                    ("nosky", no_sky, ["N6"]), ("nodetail", no_detail, ["N6"]),
-                                   ("unbuilt", nothing, ["N8"])):
+                                   ("unbuilt", nothing, ["N8"]), ("brushtrees", brush_trees, ["N8"])):
             for p in list(bd.glob("*")):
                 p.unlink()
             m = _site_map(mutate)
@@ -235,8 +257,13 @@ def run_map() -> int:
                 js = json.loads((proj / "work" / "L01" / "verify.json").read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 js = {}
-            got = {f["check"] for f in js.get("findings", []) if f["severity"] == "FAIL"}
-            good = all(w in got for w in want) and "Traceback" not in out
+            fails = [f for f in js.get("findings", []) if f["severity"] == "FAIL"]
+            got = {f["check"] for f in fails}
+            # 反向断言：单位错（Hammer 当米）会把每栋楼报成高几十倍；这类假报不许出现。
+            bogus = [f["what"] for f in fails if f["check"] == "N4" and "地图里量到" in f.get("what", "")]
+            good = all(w in got for w in want) and "Traceback" not in out and not bogus
+            if bogus:
+                out += "\n假报：" + "；".join(bogus[:3])
             res.append((f"地图侧 {name}：报 {'、'.join(want)}" + ("" if good else f"（实际 {sorted(got) or '无'}）"),
                         good, out[-1200:]))
     finally:

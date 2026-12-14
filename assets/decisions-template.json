@@ -975,6 +975,78 @@
    "hint": "每 100 m 边界上 far 组总量上限"
   },
   {
+   "id": "fence_blocked_max",
+   "value": null,
+   "unit": "比例",
+   "status": "暂定",
+   "step": "G6",
+   "start": 0.8,
+   "hint": "写了“视线能看穿”的栅栏：沿段每 1 m、两种眼高平视穿过去，被实心面挡住的视线比例上限。超过就是拿墙当栅栏"
+  },
+  {
+   "id": "scene_view_reach_m",
+   "value": null,
+   "unit": "米",
+   "status": "暂定",
+   "step": "G6",
+   "start": 400,
+   "hint": "N3 视点往外看的最远距离（views[].sees 在这个范围里找）"
+  },
+  {
+   "id": "scene_view_hit_share_min",
+   "value": null,
+   "unit": "比例",
+   "status": "暂定",
+   "step": "G6",
+   "start": 0.4,
+   "hint": "N3：views[].sees 的每一件在它应占的方位里，至少这么多方位的第一命中是它"
+  },
+  {
+   "id": "scene_vertical_reach_m",
+   "value": null,
+   "unit": "米",
+   "status": "暂定",
+   "step": "G6",
+   "start": 150,
+   "hint": "N2：撑住视线的登记高物体最远算到多少米（更远的只算远景，不算“这个方向有东西”）"
+  },
+  {
+   "id": "outdoor_site_min_m2",
+   "value": null,
+   "unit": "平方米",
+   "status": "暂定",
+   "step": "G6",
+   "start": 200,
+   "hint": "室外地面达到这么多就要求 sky_camera，且 C7 要求快速档先到 G7"
+  },
+  {
+   "id": "overlay_min_count",
+   "value": null,
+   "unit": "张",
+   "status": "暂定",
+   "step": "G7",
+   "start": 20,
+   "hint": "overlay 数量下限的地板值（实际下限取它和 室外面积 / overlay_area_div_m2 的较大者）"
+  },
+  {
+   "id": "overlay_material_min",
+   "value": null,
+   "unit": "种",
+   "status": "暂定",
+   "step": "G7",
+   "start": 3,
+   "hint": "overlay 至少几种材质"
+  },
+  {
+   "id": "ground_material_mismatch_max",
+   "value": null,
+   "unit": "比例",
+   "status": "暂定",
+   "step": "G7",
+   "start": 0.2,
+   "hint": "地面分区里顶面材质和设计 material 不符的面数比例上限"
+  },
+  {
    "id": "object_materials_max",
    "value": null,
    "unit": "种",
