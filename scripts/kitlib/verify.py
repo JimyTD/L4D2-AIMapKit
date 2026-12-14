@@ -43,14 +43,15 @@ EPS_W = 0.05
 STEP_GROUPS = [("G3", ["fresh", "compile", "geometry", "walk", "doors"]),
                ("G4", ["logic", "level", "interact", "entities", "supply", "hazard"]),
                ("G5", ["resources", "text", "models", "looks"]),
-               ("G6", ["placement", "dressing"]),
-               ("G7", ["light", "vis"]),
+               ("G6", ["placement", "dressing", "scenery_plan", "scenery_geo", "scenery_view"]),
+               ("G7", ["light", "vis", "scenery_visual"]),
                ("G9", [])]
 
 # checks only a full compile can judge (vvis without -fast, vrad without -fast): on a quick compile they are
 # marked "待完整编译", neither failed nor passed (references/verify.md, "快速档和完整编译")
 FULL_ONLY = {"C6": "快速档本来就用 -fast", "C7": "只在完整编译上查", "G1": "vrad -fast 不细分补丁，补丁数要完整编译才准",
-             "X1": "vvis -fast 的可见性是粗估，可见比例要完整编译才准"}
+             "X1": "vvis -fast 的可见性是粗估，可见比例要完整编译才准",
+             "N5": "三角面、场景档位的总量在完整编译后才有最终值"}
 PROGRESS = re.compile(r"0\.\.\.1\.\.\.2\.\.\.3\.\.\.4\.\.\.5\.\.\.6\.\.\.7\.\.\.8\.\.\.9\.\.\.10")
 
 # design object kind -> map classes that really do the job (moving things move, solid things collide)
@@ -122,6 +123,14 @@ for _cid, _g, _t in [
     ("G1", "light", "跑过 vrad，补丁数在上限内"), ("G2", "light", "路线上光源间距不超标，事件触发物附近有光"),
     ("G3", "light", "光源附近有灯具（没有有光没灯）"), ("G4", "light", "有音景"),
     ("X1", "vis", "跑过 vvis，可见比例在上限内"),
+    ("N1", "scenery_geo", "看得见的面都有出处（设计登记过的结构体、景物、地面）"),
+    ("N2", "scenery_view", "没有未声明的虚空，纵深每一段都有内容"),
+    ("N3", "scenery_view", "设计写的视点真的看得到它写的东西"),
+    ("N4", "scenery_geo", "档位和距离对得上，单对象和整关的面数在上限内"),
+    ("N8", "scenery_geo", "设计登记的每一件都建出来了，件数对得上；写“能看穿”的栅栏不是实心墙"),
+    ("N5", "scenery_visual", "全关模型、位移、静态道具的三角面在预算内"),
+    ("N6", "scenery_visual", "地面有 detail、overlay、植被，材质和天空盒对得上设计"),
+    ("N7", "scenery_plan", "场地账拍过板，拍板后没改过"),
 ]:
     CHECKS[_cid] = (_g, _t)
 
@@ -462,12 +471,39 @@ def check_compile(c, md, log, design=None):
             rep.add("C7", "这份 VMF 没有在快速档上过 kit verify 就做了完整编译" + ("（快速档的记录是另一份 VMF 的）" if q else "（没有快速档的记录）"),
                     "完整编译要一个小时以上；快速档就能查出的摆件、路线、外观问题拖到完整编译以后才发现，每发现一批就再编一次。",
                     "同一份 VMF 先快速编译（vvis、vrad 都 -fast，带外观和摆件），跑 kit verify --build quick 到除“待完整编译”以外全过，再做完整编译。")
-        elif not q.get("passed") or q.get("only") or steps.index(q.get("step", "G3")) < steps.index(c.step):
+        elif not _quick_passed(q) or q.get("only") or steps.index(q.get("step", "G3")) < steps.index(c.step):
             rep.add("C7", f"这份 VMF 的快速档 kit verify 没有全过（到 {q.get('step')}，错 {q.get('fail')} 条" + ("，只跑了部分组" if q.get("only") else "") + "）",
                     "快速档没过就完整编译，问题要在完整编译以后再查一遍、再编一次。",
                     f"先让快速档的 kit verify 跑到 {c.step}、不加 --only，除“待完整编译”以外全过，再完整编译。")
+        elif design is not None:
+            # 设计写了场地账（有室外场地）时，快速档必须先到 G7 再做任何完整编译：
+            # 地面、detail、overlay、天空盒、远景这些在快速档上就能查，留到编完一小时之后才知道，每改一次就多编一次。
+            import scenery
+            outdoor = scenery.outdoor_area(design)
+            if outdoor >= 200 and not scenery.missing_site(design) \
+                    and steps.index(q.get("step", "G3")) < steps.index("G7"):
+                rep.add("C7", f"室外地面 {outdoor:.0f} m²，但快速档只跑到 {q.get('step')}（要到 G7）",
+                        "完整编译一小时以上；地面 detail、overlay、天空盒、远景这些在快速档就能查，留到完整档之后每改一次就多编一次。",
+                        "同一份 VMF 先在快速档跑到 G7（含 scenery_visual），除“待完整编译”以外全过，再做完整编译。",
+                        extra={"outdoor_area_m2": round(outdoor)})
     check_prt(c, design)
     return runs
+
+
+def _quick_passed(q):
+    """快速档记录过没过：不信顶层的 passed，按逐项结果重算（顶层一个布尔值谁都能改）。"""
+    checks = q.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return False
+    pending = set(q.get("pending_full") or [])
+    for ch in checks:
+        if ch.get("id") in pending:
+            continue
+        if (ch.get("fail") or 0) > 0 or ch.get("state") == "fail":
+            return False
+    if any(f.get("severity") == "FAIL" for f in q.get("findings") or []):
+        return False
+    return bool(q.get("passed"))
 
 
 def parse_prt(prt_path: Path):
@@ -4313,6 +4349,13 @@ def _run_checks(c, md, log_text, groups, design):
     if "dressing" in groups:
         check_dressing(c, md, design)
         check_interior_review(c, design)
+    if {"scenery_plan", "scenery_geo", "scenery_view", "scenery_visual"} & set(groups):
+        import scenery
+        want = set()
+        for g in ("scenery_plan", "scenery_geo", "scenery_view", "scenery_visual"):
+            if g in groups:
+                want |= set(scenery.GROUPS[g])
+        scenery.check(c, md, design, want)
     if "light" in groups:
         check_light(c, md, design, runs)
     if "vis" in groups:

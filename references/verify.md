@@ -24,7 +24,7 @@ kit verify <关号> [--step G3|G4|G5|G6|G7|G9] [--build quick|full] [--only 组,
 ```
 
 - 默认找 `build/L<nn>/` 里唯一的 BSP，VMF、日志和它同名（`.vmf`、`.log`；日志是 vbsp、vvis、vrad 的输出按顺序追加的那一份）。
-- `--step` 跑到哪一步为止的全部检查（每一步都把前面步骤的检查重跑一遍）：G3 新旧、编译、`.prt` 可见性代价预警、设计几何一致性、走路、门；G4 加接线、补给、致死地面、换关、互动、玩法实体；G5 加资源、要素表、文字、模型和贴图、外观；G6 加摆放、摆件；G7 加光照、音景、可见性；G9 全部。
+- `--step` 跑到哪一步为止的全部检查（每一步都把前面步骤的检查重跑一遍）：G3 新旧、编译、`.prt` 可见性代价预警、设计几何一致性、走路、门；G4 加接线、补给、致死地面、换关、互动、玩法实体；G5 加资源、要素表、文字、模型和贴图、外观；G6 加摆放、摆件、场地归属/虚空/视点；G7 加光照、音景、可见性、地面密度和远景；G9 全部。
 - `--build` 说明这张图是快速编译还是完整编译，不写时按日志判断（见下面“快速档和完整编译”）。
 - 结果写进固定文件 `work/L<nn>/verify.json`（机器读）和 `work/L<nn>/VERIFY.md`（人读），每次覆盖。退出码 0 是通过，1 是有错误。
 - 生成器在哪写在 `kit.local.json`，公共部分和每关自己的部分分开写：`"verify": {"generator": {"common": ["<公共部分的目录或文件>"], "levels": {"L01": ["<只给 L01 用的文件>"], "L02": […]}}}`（路径相对项目根）。只写一个列表的，整份算公共部分。
@@ -194,6 +194,27 @@ P1、P2 量碰撞体（.phy），P3 一般量碰撞底。实际来源为游戏�
 
 - **X1 跑过 vvis，平均可见比例不超 vis_ratio_max**（待完整编译：-fast 的可见性是粗估）。
 - **X2 完整 `vvis` 前 `.prt` 膨胀预警（G3 起，`compile` 组即可触发，`--build quick` 就查，提醒）**：读取地图同名的 `.prt` 文件（解析 cluster 数、portal 数、每个 portal 多边形面积与中心坐标、每簇相邻度），把摘要保存/对比于 `work/L<nn>/prt-baseline.json`。对比上一版基线若 `numportals`、最大 portal 面积或高连接度簇数明显上涨，或发现局部空间网格内聚集大量小/碎 world portal 时，发出 `WARN` 并在报告列出异常 portal 最集中的 Hammer 坐标和对应的设计结构体/元素，提示检查是否误切了 world brush 或漏转 `func_detail`。
+
+### 场地外围与远景（scenery_plan / scenery_geo / scenery_view / scenery_visual，G6/G7 起）
+
+要堵的是“往外是空的、设计里没写、也没人报”。四条账：**有出处**（画面上每个面都能归到设计登记的对象）、**建齐了**（设计登记的每一件都建出来了）、**不空**（没有未声明的虚空，地面有 detail 和 overlay）、**分级计量**（档位和距离对得上，面数在预算内）。全部只在 BSP 上量，不读生成线的中间数据，也不判断“像不像”（查不了的见下）。
+
+几何来源：世界面（brush entity 按自身 origin/angles 搬到世界坐标）、位移（位移基面不重复算）、模型外包盒。天空面单独算“看到天”；3D 天空盒里的几何（`SKY_3D` 叶）既不挡视线也不算场地内容；`tools/` 工具面不算（`toolsblack`、`toolswhite` 是看得见的色块，照常算）。
+
+设计侧的门在 `kit detail area`（开放区）和 `kit spec`（整关）；`kit scene audit <关号>` 出每个视点 12 个扇区的“这里应该看到什么”，给负责人看。
+
+- **N1 看得见的面都有出处**：室外 12.5 m 网格采样点（多了均匀抽 600 个，不截前段）、眼高 1.6 m、方位 1° 打射线，命中面按设计登记体归属（结构体外轮廓 × 高度、`scenery` 占地 × 高度、`ground` 多边形 × 地面标高 −0.5～+3 m，0.6 m 容差，取最小包含对象）。画面里有设计里没有的面就报，报最差的视点；采样点少于 `scene_outdoor_min_samples` 或每 `scene_outdoor_sample_area_m2` 不到一个也报。设计还没写场地账的开放区记“未覆盖”，G9 的覆盖完整性拦住。
+- **N2 不许未声明虚空，纵深每一段都有内容**：命中天空面或无命中的方位，只有在 `vista_sectors` 里才放过（扇区不加容差，开阔声明按并集算总量）；打在设计写的边界段（墙、围挡）上的视线**穿过去再看一次**：墙后面是天空、虚空或设计里没有的东西，照样算虚空，所以一圈墙后面到天边一片黄平地会报。每个采样点还要求 `scene_sector_cover_min` 的方位由 ≥`scene_near_band_min_h_m`、150 m 内的登记高物体撑住，最大连续缺口 ≤ `scene_sector_gap_max_deg`；纵深按 `scene_depth_bands_m`（默认 25/60/120/150 m）逐段要求有高物体，近两段只认楼、建筑列、树带，单件角宽不够 `scene_segment_min_deg` 的不算，这条不因 vista 豁免。
+- **N3 设计写的视点真的看得到它写的东西**：每个 `views[].sees` 在 fov 内、角宽 ≥1°、至少 40% 的方位第一命中是它；找不到报“账上有、几何里没有”；被更近的登记对象挡住报设计侧（不能靠删前面的东西解决，删了 N1 会报），被未登记的几何挡住报生成线。`sees` 少于 3 件、少于 2 种类型在 `kit detail area` 就拦。
+- **N4 档位与体量**：`tier` 与对象到主路线的距离对得上（近/中/远按 `scene_depth_bands_m`）；单对象笔刷面（按面中心归属，不按笔刷中心）不超过 `play/near/mid/far/sky_object_brushsides_max`——每一档都有上限，分级只管做法和面数，不豁免；`far` 组合计每 100 m 不超过 `far_group_brushsides_max`；材质种数不超过 `object_materials_max`；结构体实测高度、占地与设计偏差不超过 `scene_size_tol`、`scene_footprint_tol`；远景楼没写 `place`/`facade`/`color` 报错。
+- **N5 全关三角面在预算内**（待完整编译）：可见模型三角面 ≤ `model_tris_total_max`、位移三角面 ≤ `displacement_tris_max`、静态道具三角面（按模型逐个累加，读不出模型的记未覆盖）≤ `static_prop_tris_max`。起始值按官方 24 张图实测定（静态道具 0.82–3.94 M、位移 ≤55 k）。
+- **N6 地面有 detail、overlay、植被，材质和天空盒对得上设计**：`planting`/`bare` 的格子 detail 覆盖 ≥ `detail_coverage_min`、`paved` ≥ `detail_grid_cover_paved`（每 `detail_grid_m2` 一格、每格 ≥ `detail_per_cell_min` 个）；整关一个 detail prop 都没有报错；overlay 数量 ≥ max(20, 室外面积 / `overlay_area_div_m2`)、材质 ≥3 种、路线 25 m 外的比例 ≥ `overlay_beyond_25m`；地面顶面（朝上、落在该分区标高带里的面）材质与设计写的 `material` 不符超过 20% 报错；室外（含水面）≥200 m² 必须有 `sky_camera`，缩放 ≥ `sky_camera_min_scale`（官方全是 32），天空盒覆盖半径（`SKY_3D` 叶离相机最远距离 × 缩放）≥ `sky_camera_min_extent_m`；`planting` 区树冠覆盖 ≥ `planting_coverage_min`。
+- **N8 设计写的都建出来了**（反向账）：每个结构体、景物（`sky` 档除外，它在天空盒里）在自己的占地范围内要有面或模型；写了 `count` 的景物，模型件数不能比设计少超过 `scene_instances_tol`（一棵巨型树盖满种植区也过不了）；`boundary_kind: fence` 且 `cross.sight: through` 的边界段，沿段五个点平视穿过去全被实心面挡住就报“拿墙当栅栏”；结构体没写占地报错；远景楼写 `place: main` 却在主图里找不到报错。
+- **N7 场地账拍过板**：`L<nn>/site` 单元（`grades.json` + 全部开放区文件）的指纹与 `design/approvals.json` 一致才算；拍板后改过、没拍板都记未覆盖，G9 的 `coverage_complete` 拦住。`kit approve L<nn>/site` 之前要求场地账写齐、`kit scene audit` 没有空扇区、文件都在版本控制里。
+
+C7 的场地分支：设计写了场地账、室外 ≥200 m² 时，任何完整编译之前同一份 VMF 的快速档必须到 G7；快速档过没过按记录里逐项结果重算，不信顶层的 `passed`。
+
+**查不了（单列，不硬写）**：材质、颜色“像不像”；真实帧率、draw call、PVS 可见叶；从每个机位都不露虚空（N2 是采样，过检不等于一个洞都没有）；3D 天空盒里的远景内容是不是设计写的那些（只查有没有、缩放、覆盖半径，天空盒本身要负责人看）；登记对象占地里建的东西是不是设计写的那种东西（一棵树的位置上放一个灰盒子，N8 会认为“建了”，只有材质对账和人看能抓）；采样间隙。
 
 ## 机器查不了、留给试走的
 
