@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 from shapely.geometry import LineString, Polygon
 
-from selftest import edit, fresh, game_dir, kit
+from selftest import edit, fresh, game_dir, kit, with_items
 
 UNIT_M = 0.0254
 
@@ -251,7 +251,7 @@ def _setup_open_single_project(proj: Path):
             "must_reach": [],
             "must_not_reach": [[1, "east_1f"], [2, "west_2f"]],
         },
-        "interiors": [
+        "interiors": with_items([
             {"id": "i_l1", "space": [1, "lower_1f"], "is": "1F 西南厅", "now": "通畅", "src": "@made"},
             {"id": "i_s1", "space": [1, "south_1f"], "is": "1F 南廊", "now": "通畅", "src": "@made"},
             {"id": "i_w1", "space": [1, "west_1f"], "is": "1F 西出口廊", "now": "通畅", "src": "@made"},
@@ -261,7 +261,7 @@ def _setup_open_single_project(proj: Path):
             {"id": "i_w2", "space": [2, "west_2f"], "is": "2F 西看台", "now": "只看得到", "src": "@made"},
             {"id": "i_t3", "space": [3, "top_3f"], "is": "3F 顶台", "now": "起点平台", "src": "@made"},
             {"id": "i_st", "space": ["core", "stair_main"], "is": "中庭敞开斜梯", "now": "三段串联三层", "src": "@made"},
-        ],
+        ]),
         "atmosphere": [
             {"id": "at_all", "scope": ["shell", [1, "lower_1f"], [1, "south_1f"], [1, "west_1f"], [1, "east_1f"], [1, "court"],
                                        [2, "upper_2f"], [2, "west_2f"], [3, "top_3f"]],

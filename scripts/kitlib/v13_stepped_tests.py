@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import shutil
 
-from selftest import L, edit, fresh, kit
+from selftest import L, edit, fresh, kit, with_items
 
 FENCE_FIVE = {"挡什么": "2 m 围栏", "玩家翻越": "不能", "感染者翻越": "不能", "视线": "能看穿", "理由": "平台边缘"}
 FENCE_CROSS = {"survivor": False, "infected": False, "sight": "through", "method": "fence"}
@@ -34,7 +34,9 @@ def _test_extension_pruning() -> int:
             d["shell"]["entrances"].append({"id": "east_out", "edge": 1, "level": 1, "s": 2.4, "w_m": 1.4, "h_m": 2.4,
                                             "steps": {"count": 3, "riser_m": 0.15}, "door": "d_east_out", "to": "yard", "src": "@made"})
             d["shell"]["facades"][1]["runs"] = [{"s": [0, 12], "unit": "blank", "count": 1, "levels": [1, 2]}]
-            d["interiors"].append({"id": "i_re", "space": [1, "r_extra"], "is": "门房", "now": "空置", "must": "", "src": "@made"})
+            d["interiors"].append(with_items([{"id": "i_re", "space": [1, "r_extra"], "is": "门房", "now": "空置", "must": "",
+                                               "src": "@made"}])[0])
+            d["interiors"][-1]["items"][0]["expect"] = 31
             d["atmosphere"].append({"id": "at_re", "scope": [[1, "r_extra"]], "text": "门房", "src": "@made"})
             d["route"]["must_reach"].append([1, "r_extra"])
 
@@ -163,12 +165,12 @@ def _setup_stepped_project(proj):
         ],
         "fixtures": [],
         "atmosphere": [{"id": "at_all", "scope": ["shell", [1, "st"], [2, "st"], [1, "h1"], [2, "r_start"], [2, "c2"]], "text": "退台建筑", "src": "@made"}],
-        "interiors": [
+        "interiors": with_items([
             {"id": "i_st", "space": ["core", "st"], "is": "楼梯间", "now": "可通行", "must": "", "src": "@made"},
             {"id": "i_h1", "space": [1, "h1"], "is": "大厅", "now": "空旷", "must": "", "src": "@made"},
             {"id": "i_r0", "space": [2, "r_start"], "is": "起点安全屋", "now": "有补给", "must": "", "src": "@made"},
             {"id": "i_c2", "space": [2, "c2"], "is": "二层走廊", "now": "通向平台", "must": "", "src": "@made"},
-        ],
+        ]),
         "route": {"path": [[2, "r_start"], [2, "c2"], ["core", "st"], [1, "h1"], ["core", "st"], [2, "c2"], "outside"],
                   "must_reach": [], "must_not_reach": []},
         "plan_refs": [{"ref": "room:R0", "at": "o_med"}, {"ref": "section:A", "at": "c2"},

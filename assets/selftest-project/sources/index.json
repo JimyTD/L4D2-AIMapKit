@@ -6,9 +6,23 @@
   "subject": "block-a",
   "grade": "确认",
   "use": [
-   "structure"
+   "structure",
+   "look"
   ],
   "date": "2026-01-01",
   "note": "虚构：A 楼两层，楼梯在东端"
+ },
+ {
+  "id": "S0002",
+  "type": "photo",
+  "path": "look/S0002.png",
+  "subject": "block-a",
+  "grade": "确认",
+  "use": [
+   "look"
+  ],
+  "origin": "自测：生成的纯色图，只用来跑盲审链路",
+  "date": "2026-01-01",
+  "note": "虚构：楼梯间台阶照片"
  }
 ]

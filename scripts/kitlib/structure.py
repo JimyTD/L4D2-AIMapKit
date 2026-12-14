@@ -1278,6 +1278,70 @@ def check_interiors(ok, spec, m, srcs, qids, used_q):
     for key in targets:
         where = f"楼梯间 {key[1]}" if key[0] == "core" else f"{key[0]}F {key[1]}"
         ok("室内", f"{where} 有室内意图", key in seen, "建出来的空间都要写，没有互动物也一样")
+    check_interior_items(ok, spec, targets, seen, m, srcs)
+
+
+def check_interior_items(ok, spec, targets, seen, m, srcs=None):
+    """尺子 B 的比对项：设计写“这里应该看到什么”，每项带照片框和期望值；Kit 只校格式，判不出“像不像”。
+
+    范围：每个房间类型（`space.kind`）首次出现的空间；地标结构体里的每个空间；写了 `must` 的空间。
+    其余房间可以不写，不逼设计给储物间凑三项。"""
+    import ident
+    srcs = srcs or {}
+    first = {}
+    for key, (kind, space) in targets.items():
+        first.setdefault(space.get("kind"), key)
+    marks = set(interior_targets(m)) if _landmark(spec) else set()
+    by_key = {tuple(e.get("space")): e for e in spec.get("interiors", []) if isinstance(e.get("space"), list)}
+    asked = {}  # (ask, expect, ref, box) -> interior id
+    for key, eid in seen.items():
+        e = by_key.get(tuple(key))
+        if e is None:
+            continue
+        kind = targets[key][1].get("kind")
+        need = first.get(kind) == key or key in marks or e.get("must")
+        why = "首次出现的房间类型" if first.get(kind) == key else ("地标" if key in marks else ("must" if e.get("must") else "可选"))
+        acc = [w for w in e.get("accept") or [] if isinstance(w, str) and w.strip()] if isinstance(e.get("accept"), list) else []
+        ok("室内比对项", f"{eid}：accept 写了 1–4 个可接受的用途说法（盲审拿它判认不认得出）", 1 <= len(acc) <= 4, f"{len(acc)} 个")
+        superclass = [w for w in acc if w.strip() in ident.SUPER]
+        ok("室内比对项", f"{eid}：accept 不是“房间”这类超类词", not superclass, "、".join(superclass))
+        items = e.get("items") or []
+        if not items:
+            if need:
+                ok("室内比对项", f"{eid}（{why}）有比对项 items", False,
+                   '写 items：{"id", "ask", "type", "photo": {"ref", "box"}, "expect", "tolerance"}')
+            continue
+        floor = 2 if key in marks else 1
+        ok("室内比对项", f"{eid}（{why}）的比对项不少于 {floor} 项", len(items) >= floor, f"{len(items)} 项")
+        ids = set()
+        numeric = 0
+        for it in items:
+            iid = it.get("id")
+            ok("室内比对项", f"{eid}/{iid}：id 有、且本房间内唯一", ident.text(iid) and iid not in ids, f"重复 {iid}" if iid in ids else "")
+            ids.add(iid)
+            ok("室内比对项", f"{eid}/{iid}：type 取固定词表（{'、'.join(ident.ROOM_TYPES)}）",
+               it.get("type") in ident.ROOM_TYPES, str(it.get("type")))
+            ask = it.get("ask")
+            ok("室内比对项", f"{eid}/{iid}：ask 是中性的，不带期望值也不让人读字",
+               ident.text(ask) and not any(ch.isdigit() for ch in ask) and not ident.READS.search(ask), str(ask))
+            ph = it.get("photo") or {}
+            ref = ph.get("ref")
+            ok("室内比对项", f"{eid}/{iid}：照片在资料库里且用途含 look", ident.is_look_source(srcs, ref), str(ref))
+            box = ph.get("box")
+            ok("室内比对项", f"{eid}/{iid}：照片框是 0–1 的 [x0, y0, x1, y1]",
+               isinstance(box, list) and len(box) == 4 and all(ident._num(x) and 0 <= x <= 1 for x in box)
+               and box[0] < box[2] and box[1] < box[3], str(box))
+            exp, tol = it.get("expect"), it.get("tolerance", 0)
+            ok("室内比对项", f"{eid}/{iid}：写了 expect 和 tolerance", exp is not None and ident._num(tol), f"{exp} / {tol}")
+            if ident._num(exp) and exp != 0 and ident._num(tol) and it.get("type") != "数量" and tol >= 0.3 * abs(exp):
+                ok("室内比对项", f"{eid}/{iid}：数值项容差小于期望值的 30%", False, f"expect {exp}，tolerance {tol}")
+            if ident._num(exp) and exp != 0:
+                numeric += 1
+            sameness = (str(ask), json.dumps(exp, ensure_ascii=False), str(ref), json.dumps(box))
+            ok("室内比对项", f"{eid}/{iid}：同一组问题不在两个房间重复",
+               sameness not in asked, f"和 {asked[sameness]} 一模一样" if sameness in asked else "")
+            asked.setdefault(sameness, eid)
+        ok("室内比对项", f"{eid}：至少 1 个数值型比对项", numeric >= 1, "全是“有没有”式的项，换个房间也照样成立")
 
 
 def route_points(spec, m):

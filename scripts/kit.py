@@ -140,6 +140,32 @@ def cmd(a) -> int:
     if c == "ident":
         import ident
         return ident.run_check(a.level, _path(a.vmf), a.step)
+    if c == "blind":
+        import blind
+        import vdesign
+        import vmap
+        from project import level_dir, rd
+        lv = level_dir(a.level)
+        spec_p, el_p = lv / "spec.json", lv / "elements.json"
+        if not spec_p.exists():
+            raise SystemExit(f"没有 {lv.name}/spec.json：先跑 kit spec {a.level}")
+        design = vdesign.Design(rd(spec_p), rd(el_p)["elements"] if el_p.exists() else [])
+        bsp = Path(a.bsp).resolve() if a.bsp else None
+        if bsp is None:
+            from project import root as get_root
+            cands = sorted((get_root() / "build" / f"L{a.level:02d}").glob("*.bsp"))
+            named = [p for p in cands if p.stem.endswith(f"m{a.level}")]
+            cands = named or cands
+            if len(cands) != 1:
+                raise SystemExit(f"build/L{a.level:02d}/ 里没有唯一的一张 BSP：用 --bsp 指定")
+            bsp = cands[0]
+        md = vmap.MapData(bsp)
+        visual = vmap.visual_sha(md)
+        if a.sub == "poses":
+            return blind.print_poses(design, visual)
+        if a.sub == "plan":
+            return blind.plan(a.level, _path(a.shots), a.round, design, md, visual)
+        return blind.collect(a.level, a.round, design, md, visual)
     if c == "nav":
         import nav
         if a.sub == "stage":
@@ -257,6 +283,20 @@ def parser():
     x.add_argument("level", type=int)
     x.add_argument("--vmf", required=True, help="要编译的 VMF")
     x.add_argument("--step", default="G5", help="G3、G4 只查 geometry 为 true 的条目；G5 起查全部（默认 G5）")
+    x = s.add_parser("blind", help="室内盲审：Kit 出机位、匿名交题、收回原始答案、自己判（G6 第 9 条）")
+    ss = x.add_subparsers(dest="sub", required=True)
+    y = ss.add_parser("poses", help="按设计算出这一关每一间要审的进门机位（交给会话去渲染）")
+    y.add_argument("level", type=int)
+    y.add_argument("--bsp", help="默认 build/L<nn>/ 里唯一的那张")
+    y = ss.add_parser("plan", help="核对 shots.json 的机位，重编码成匿名图，写 task.json（映射只在 plan.json）")
+    y.add_argument("level", type=int)
+    y.add_argument("--shots", required=True, help="会话渲染的 [{\"room_key\", \"pose\", \"file\"}] 清单")
+    y.add_argument("--round", required=True, help="这一轮的编号（同时是打乱顺序的种子）")
+    y.add_argument("--bsp", help="默认 build/L<nn>/ 里唯一的那张")
+    y = ss.add_parser("collect", help="读 answers.json，由 Kit 算出 each room 的判定，写 interior-review.json")
+    y.add_argument("level", type=int)
+    y.add_argument("--round", required=True)
+    y.add_argument("--bsp", help="默认 build/L<nn>/ 里唯一的那张")
     x = s.add_parser("nav", help="导航网格流转：stage 放散装图进游戏生成/修补，collect 收回 nav/ 并清理散装，clean 清理残留")
     ss = x.add_subparsers(dest="sub", required=True)
     y = ss.add_parser("stage", help="把这一关的 .bsp（本地 build 或 VPK 解出）和已有 .nav 放到游戏 left4dead2/maps/")

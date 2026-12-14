@@ -1141,7 +1141,9 @@ def check_ident_table(c, summary):
     work = root() / "work" / f"L{c.level:02d}"
     review_p, done_p = work / "ident-review.json", work / "ident.done.json"
     c.rule_input_paths = getattr(c, "rule_input_paths", set()) | {level_dir(c.level) / "ident.json", review_p, done_p}
-    map_hash = file_hash(c.bsp_path)
+    # R3 和 R4 用同一个“画面”指纹：快速档和完整编译几何、可见材质不变时是同一张画面，不用重拍。
+    import vmap
+    map_hash = vmap.visual_sha(c.md)["visual_sha"] if getattr(c, "md", None) is not None else file_hash(c.bsp_path)
     reviews = ident_mod._reviews(c.level)
     done = {r.get("id"): r for r in (rd(done_p) if done_p.exists() else []) if isinstance(r, dict)}
     must, complete, dropped, stopped = 0, 0, [], []
@@ -1157,11 +1159,12 @@ def check_ident_table(c, summary):
                         "在 ident.done.json 写 reason 和 approval（负责人原话）。", key=key)
             continue
         rounds = ident_mod.failed_rounds(reviews, key, compare)
-        current = [r for r in reviews if r.get("id") == key and r.get("bsp_sha256") == map_hash]
+        current = [r for r in reviews if r.get("id") == key and (r.get("visual_sha") or r.get("bsp_sha256")) == map_hash]
         if not current:
-            rep.add("R3", f"{key}（{e.get('what', '')}）没有当前 BSP 的眼高比对记录",
+            rep.add("R3", f"{key}（{e.get('what', '')}）没有当前画面的眼高比对记录",
                     "要素表每条要和实景照片并排比过，比的是这张地图。",
-                    "按 G9 拍这一条的眼高画面和照片并排，交看不到设计的子 agent 按 compare 逐项答，写进 ident-review.json。", key=key)
+                    "按 G9 拍这一条的眼高画面和照片并排，交看不到设计的子 agent 按 compare 逐项答，写进 ident-review.json"
+                    "（写 visual_sha，旧记录只写 bsp_sha256 的不算当前画面）。", key=key)
             continue
         last = current[-1]
         if ident_mod.review_failed(last, compare):
@@ -3929,11 +3932,14 @@ def _work_image(work, name):
 
 
 def check_interior_review(c, design):
-    """R4: 每一间建出来的空间都有一条室内盲审记录，且这条记录是这张 BSP、这几张画面。
+    """R4: 每一间建出来的空间都在当前画面上盲审过，而且这个结论是 Kit 自己从原始答案里算的。
 
-    记录格式 work/L<nn>/interior-review.json：{"bsp_sha256": "...", "rooms": [{"key", "images",
-    "image_sha256": {"img001.png": "..."}, "answer"}]}；也收老的数组写法，指纹按条目或 answers[].image_sha256。
-    缺文件、缺房间、bsp_sha256 不是当前 BSP、画面没有指纹或指纹和磁盘上的图不一致，都报错。"""
+    `work/L<nn>/interior-review.json` 由 `kit blind collect` 写出，只记 round、visual_sha、geom_sha；判定不在记录里。
+    这里按记录里的 round 重读 `blind/<round>/plan.json` 和 `handed/answers.json`，重算每一间的 use_ok / form_ok /
+    view_ok 和 canary，不对的地方逐条报。记录里出现 `match` / `match_count` / `result` / `passed`，或者不是这一版
+    的格式（没有原始答案，重算不了），直接失败——会话写死一个结论不再算数。"""
+    import blind
+    import vmap
     from checkcontract import file_hash
     rep = c.rep
     spaces = design.spaces() if design else []
@@ -3942,72 +3948,72 @@ def check_interior_review(c, design):
         return
     work = root() / "work" / f"L{c.level:02d}"
     path = work / "interior-review.json"
-    c.rule_input_paths = getattr(c, "rule_input_paths", set()) | {path}
+    c.rule_input_paths = getattr(c, "rule_input_paths", set()) | {path, work / "blind"}
     rep.ran("R4", len(spaces) + 1)
-    targets = {key for key, *_ in spaces}
+    targets = set(blind.targets(design))
     if not path.exists():
         rep.add("R4", "缺 interior-review.json：这一关没有室内盲审记录",
                 "没有记录，就证明不了每一间都在这张图上盲审过；上一轮的记录换个图也照样能交。",
-                "按 G6 第 9 条出机位、匿名交给看不到设计的子 agent，把每一间的答案和指纹写回这个文件。")
+                "按 G6 第 9 条：kit blind poses 出机位，渲染后 kit blind plan 匿名出题，收回答案跑 kit blind collect。")
         return
     try:
         data = rd(path)
     except (OSError, ValueError) as e:
-        rep.add("R4", f"interior-review.json 读不出来：{e}", "记录坏了等于没有。", "按 G6 第 9 条重写这个文件。")
+        rep.add("R4", f"interior-review.json 读不出来：{e}", "记录坏了等于没有。", "重跑 kit blind collect。")
         return
-    rows, top_sha = _interior_rows(data)
-    if not rows:
-        rep.add("R4", "interior-review.json 里没有 rooms", "空记录不算审过。", "每间一条，写 key、images、image_sha256、answer。")
+    def typed(x):
+        found = []
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if k in ("match", "match_count", "result", "passed"):
+                    found.append(k)
+                found += typed(v)
+        elif isinstance(x, list):
+            for v in x:
+                found += typed(v)
+        return found
+    written = sorted(set(typed(data)))
+    if written:
+        rep.add("R4", f"interior-review.json 里写了判定字段（{', '.join(written)}）",
+                "记录里只许有原始回答和指纹；判定由 Kit 从答案和设计算，会话写死也不作数。",
+                "删掉这些字段，重新跑 kit blind collect。")
         return
-    map_hash = file_hash(c.bsp_path)
-    seen = {}
-    for row in rows:
-        if not isinstance(row, dict):
-            rep.add("R4", "interior-review.json 里有不是对象的条目", "格式不对，判不了。", "每间一条对象。")
-            continue
-        key = row.get("key")
-        if not (isinstance(key, str) and key.strip()):
-            rep.add("R4", "interior-review.json 有条目缺 key", "对不上是哪一间。", "补上 key。")
-            continue
-        if key in seen:
-            rep.add("R4", f"{key} 有两条盲审记录", "一间只能有一条。", "删掉重复的那条。", key=key)
-            continue
-        seen[key] = row
-        if key not in targets:
-            rep.add("R4", f"{key} 不是这一关建出来的空间", "记录和设计对不上。", "按设计里的空间 key 改。", key=key)
+    if not isinstance(data, dict) or data.get("schema") != blind.SCHEMA_RECORD:
+        old = "、".join(sorted(data)) if isinstance(data, dict) else type(data).__name__
+        rep.add("R4", f"interior-review.json 不是这一版的记录（有 {old}）",
+                "旧记录只有结论没有原始答案，Kit 重算不了，也就证明不了这轮审的是这张图。",
+                "按 G6 第 9 条重新出题、收回答案，跑 kit blind collect 写新记录。")
+        return
+    rnd = data.get("round")
+    if not isinstance(rnd, str) or not rnd.strip():
+        rep.add("R4", "interior-review.json 没写 round", "不知道审的是哪一轮，重算不了。", "重跑 kit blind collect。")
+        return
+    visual = vmap.visual_sha(c.md) if getattr(c, "md", None) is not None else {
+        "visual_sha": file_hash(c.bsp_path), "geom_sha": "", "unresolved": []}
+    if data.get("visual_sha") != visual["visual_sha"]:
+        rep.add("R4", f"室内盲审不是这张画面（记录 {str(data.get('visual_sha') or '没写')[:8]}，当前 {visual['visual_sha'][:8]}）",
+                "几何或可见材质变了，旧答案不作数。",
+                "在当前地图上 kit blind poses 重出机位、重审一轮，再 kit blind collect。")
+        return
+    ev = blind.evaluate(c.level, rnd, design, visual)
+    for s in ev["stale"]:
+        rep.add("R4", f"这一轮过期了：{s}", "过期的一轮不能代表现在的图或现在的设计。", "重出机位重审一轮。")
+    for p in ev["problems"][:20]:
+        rep.add("R4", p, "这一轮的题目和答案对不上，Kit 判不了谁对谁错。", "按 G6 第 9 条重新出题、收回答案。")
+    rooms = ev.get("rooms") or {}
+    for key in sorted(targets):
+        r = rooms.get(key)
+        if r is None:
+            rep.add("R4", f"{key} 这一轮没有审到", "建出来的空间都要审，空着不算过。",
+                    "按 G6 第 9 条重新出机位，这一间也要交。", key=key)
             continue
         rep.object_checked("R4", key)
-        sha = row.get("bsp_sha256") or top_sha
-        if sha != map_hash:
-            rep.add("R4", f"{key} 的盲审不是这张 BSP（记录 {str(sha or '没写')[:8]}，当前 {map_hash[:8]}）",
-                    "换了图没重审，旧答案不作数。", "在当前 BSP 上重出机位重审，写新记录。", key=key)
-            continue
-        imgs = row.get("images") or []
-        shas = dict(row.get("image_sha256") or {}) if isinstance(row.get("image_sha256"), dict) else {}
-        for a in row.get("answers") or []:
-            if isinstance(a, dict) and a.get("image") and a.get("image_sha256"):
-                shas.setdefault(a["image"], a["image_sha256"])
-        if not imgs:
-            rep.add("R4", f"{key} 没有盲审画面", "没有画面就不是盲审。", "每间至少一张眼高画面。", key=key)
-            continue
-        for im in imgs:
-            name = im if isinstance(im, str) else (im.get("file") or im.get("path") if isinstance(im, dict) else None)
-            rec = shas.get(name) or (shas.get(Path(str(name)).name) if name else None)
-            pic = _work_image(work, name)
-            if pic is None:
-                rep.add("R4", f"{key} 的画面 {name} 找不到", "记录指向的图不在项目里。", "把图画回记录写的位置。", key=key)
-                continue
-            actual = file_hash(pic)
-            if not rec:
-                rep.add("R4", f"{key} 的画面 {name} 没有指纹", "没有指纹就分不清记录和图上的是不是同一次审。",
-                        "在这间的 image_sha256 里写这张图的 sha256。", key=key)
-            elif rec != actual:
-                rep.add("R4", f"{key} 的画面被换过（{name}）", "记录和磁盘上的图不一致，等于没审这张。",
-                        "用当前画面重审并更新记录。", key=key)
-            else:
-                c.rule_input_paths.add(pic)
-    for key in sorted(targets - seen.keys()):
-        rep.add("R4", f"{key} 没有室内盲审记录", "建出来的空间都要审，空着不算过。", "补这一间的机位、答案和指纹。", key=key)
+        if not blind.room_ok(r):
+            rep.add("R4", f"{key} 室内盲审没过：" + "；".join(r.get("reasons") or ["没写出理由"]),
+                    "认不出这间是什么房间、像不像对不上、或进门机位读得到字，都说明玩家看到的不是设计的那间。",
+                    "按 G6 第 9 条改布景或改设计里的 accept / 比对项，再重审这一间。", key=key)
+    for key in sorted(set(rooms) - targets):
+        rep.add("R4", f"{key} 审了，但设计里没有这个空间", "记录和设计对不上。", "按设计里的空间 key 重审。", key=key)
 
 
 def check_dressing(c, md, design):

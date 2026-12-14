@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 
 from shapely import affinity
@@ -24,6 +25,9 @@ from project import KIT, KitError, decision_items, level_dir, rd, rel, root, wr
 
 SINGLE = ("颜色", "图案", "比例", "文字", "相对位置")  # a single thing
 PATCH = ("疏密", "高低", "范围")  # a patch of many things (trees, lawn, paving)
+ROOM_TYPES = SINGLE + PATCH + ("数量",)  # 室内比对项还能数：窗洞几列、几级台阶
+READS = re.compile(r"写|读|念|文字|名字|是什么|房间身份|牌子|门牌|招牌")  # an ask that gives itself away
+SUPER = ("房间", "空间", "室内", "场所", "建筑", "地方", "屋子", "区域", "地点")  # accept 写成这些等于没写
 INSIDE = ("core", "space", "fixture", "object", "interior")  # parts a facade-only structure does not have
 LANDMARK_GRADES = ("官方", "确认")
 MADE_WITH = ("material", "model", "entity")
@@ -199,6 +203,20 @@ def landmarks(level, lvl):
                 ref = s.get("outline") or s.get("id")
                 if not any(r == ref or r == s.get("id") for _, k, r in out if k == "structure"):
                     out.append((s.get("id") or ref, "structure", ref))
+    return out
+
+
+def landmarks_of(spec) -> set:
+    """地标结构体的 id 集合（grades.json 的 `landmark`，没有 grades.json 时看 spec 自己的 `landmark`）。
+
+    比对项要覆盖地标里的每一个空间，所以这里只回答“哪些结构体是地标”，不关心它长什么样。"""
+    out = {s["id"] for s in spec.get("structures") or [] if isinstance(s, dict) and s.get("landmark")}
+    lv = spec.get("level")
+    gp = level_dir(lv) / "grades.json" if type(lv) is int else None
+    if gp is not None and gp.exists():
+        for s in rd(gp).get("structures") or []:
+            if isinstance(s, dict) and s.get("landmark") and s.get("id"):
+                out.add(s["id"])
     return out
 
 
@@ -512,8 +530,11 @@ def review_failed(row, compare):
 
 
 def failed_rounds(rows, key, compare):
-    """BSPs on which this entry's eye-level comparison came out different (one round per BSP)."""
-    return {r.get("bsp_sha256") for r in rows if r.get("id") == key and review_failed(r, compare)}
+    """Pictures on which this entry's eye-level comparison came out different (one round per picture).
+
+    Keyed by `visual_sha` (geometry plus visible material content), so the quick and the full compile of the same
+    map count as one picture; old rows that only recorded a BSP file hash still count as one round each."""
+    return {r.get("visual_sha") or r.get("bsp_sha256") for r in rows if r.get("id") == key and review_failed(r, compare)}
 
 
 def run_check(level_no, vmf, step):

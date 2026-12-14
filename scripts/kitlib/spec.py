@@ -413,6 +413,20 @@ def run(level_dir: Path):
         ok("交接", "设计元素的 key 整关唯一（elements.json）", True)
     except KitError as e:
         ok("交接", "设计元素的 key 整关唯一（elements.json）", False, str(e))
+
+    # ---- interior likeness items: required set is computed after the merge, across every piece (G6 item 9)
+    import blind as blind_mod
+    import vdesign
+    els_p = level_dir / "elements.json"
+    design = vdesign.Design(spec, (rd(els_p).get("elements") if els_p.exists() else []) or [])
+    ints = blind_mod.interiors(design)
+    marks = ident.landmarks_of(spec)
+    for key in sorted(blind_mod.required(design, ints)):
+        e, sid = ints[key]
+        n = len([it for it in e.get("items") or [] if isinstance(it, dict)])
+        floor = 2 if sid in marks else 1
+        ok("室内比对项", f"{key}（{e.get('id')}）有比对项 items，不少于 {floor} 项", n >= floor,
+           f"{n} 项" if n else "首次出现的房间类型 / 地标 / must 都要写")
     text = json.dumps(spec, ensure_ascii=False, indent=1)
     sp = level_dir / "spec.json"
     if not sp.exists() or sp.read_text(encoding="utf-8") != text:  # unchanged content keeps its time, readers see no change

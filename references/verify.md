@@ -140,7 +140,7 @@ kit verify <关号> [--step G3|G4|G5|G6|G7|G9] [--build quick|full] [--only 组,
 
 - **R1 没有缺失或 0 字节的资源**：地图用到的模型、材质（笔刷面、覆盖、贴花、模型自带的）在 BSP 打包或游戏里都找得到；打包里没有 0 字节的文件。
 - **R2 打包的贴图是 VTF 7.4、尺寸是 2 的幂**。
-- **R3 要素表的东西做像了**：设计侧有要素表的，每条在当前 BSP 上有眼高比对记录（`ident-review.json`，见 [G9](steps/G9-delivery.md)），`compare` 每一项都答“一样”；放弃的要有理由和负责人同意记录；三轮仍不一样的停止重试，单列交负责人。没有设计侧要素表的关按 `work/L<nn>/ident.json` 旧台账查：必做项 `done: true`，附当前 BSP 的近景或几何复算证据。
+- **R3 要素表的东西做像了**：设计侧有要素表的，每条在当前**画面**上有眼高比对记录（`ident-review.json`，见 [G9](steps/G9-delivery.md)），`compare` 每一项都答“一样”；放弃的要有理由和负责人同意记录；三轮仍不一样的停止重试，单列交负责人。“当前画面”和 R4 是同一个 `visual_sha`（几何加可见材质内容），快速档和完整编译画面一样就都认，不用重拍；旧记录只写 `bsp_sha256` 的算不出当前画面，不算过。没有设计侧要素表的关按 `work/L<nn>/ident.json` 旧台账查：必做项 `done: true`，附当前画面的近景或几何复算证据。
 
 ### 文字（text，G5 起）
 
@@ -181,7 +181,7 @@ P1、P2 量碰撞体（.phy），P3 一般量碰撞底。实际来源为游戏�
 
 - **Q2 设计里的空间有模型**：地图里至少有模型；设计里 kind 为 room、hall、service 的空间（void、visible_only 除外），每个里面至少有一个模型（按看得见的网格中心落在空间里算）。快速编译也要带摆件：没有摆件就查不出悬空、陷进、穿插。设计本来就空的写进 verify_bare_keys 并在 manual-checks 写理由。
 
-- **R4 室内盲审记录对得上这张图**：`work/L<nn>/interior-review.json` 每个建出来的空间一条，`bsp_sha256` 必须是当前 BSP，`images` 里每张图要能在项目里找到、`image_sha256` 和磁盘上的图一致。缺文件、缺房间、旧 BSP、换过画面都报错。记录里没有“通过/不通过”、没有 `match_count`：判定由 Kit 从答案和设计算，不由会话写。旧格式（`match`、`match_count`）不算过。
+- **R4 室内盲审由 Kit 出题、Kit 判、Kit 重算**：`work/L<nn>/interior-review.json` 只记 `schema`、`level`、`round`、`visual_sha`、`geom_sha`。`kit verify` 按记录里的轮次重读 `work/L<nn>/blind/<轮次>/plan.json` 和 `handed/answers.json`，从设计重算每一间的 `use_ok`（答得出、落在 `accept` 里、不是读字或猜的）、`form_ok`（比对项全部 `same`）、`view_ok`（进门机位读不到字），以及 canary（一组正确照片和一组错配照片，必须一张 `same`、一张 `diff`）。`visual_sha` 是几何加可见材质内容的指纹，不是 BSP 文件的 sha：快速档和完整编译画面一样就都认，换了图就要重审。缺记录、缺 `plan.json`、缺 `answers.json`、机位和设计对不上、`handed/` 出题后被改过、`answers` 的组或项 id 对不上、记录里的画面不是当前画面，都报错。记录里出现 `match` / `match_count` / `result` / `passed`，或者不是这一版的格式（没有原始答案，重算不了），直接失败：判定只由 Kit 写，会话写死不算。
 
 ### 光照与音景（light，G7 起）
 

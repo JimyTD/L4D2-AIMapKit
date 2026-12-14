@@ -39,6 +39,18 @@ def byid(lst, i):
     return next(x for x in lst if x["id"] == i)
 
 
+def with_items(interiors, ref="S0002"):
+    """给测试样例的室内条目补 accept 和比对项：每间期望值、照片框都不同，满足“不跨房间复用”。"""
+    for n, e in enumerate(interiors):
+        e.setdefault("accept", [e["is"]])
+        e.setdefault("items", [
+            {"id": "cols", "ask": "这面墙上有几列窗", "type": "数量",
+             "photo": {"ref": ref, "box": [0.05, 0.05, 0.5 + 0.02 * n, 0.5]}, "expect": 3 + n, "tolerance": 0},
+            {"id": "steps", "ask": "门口台阶有几级", "type": "数量",
+             "photo": {"ref": ref, "box": [0.4, 0.4, 0.9, 0.7 + 0.01 * n]}, "expect": 20 + n, "tolerance": 1}])
+    return interiors
+
+
 def floor(d, lv):
     return next(f for f in d["floors"] if f["level"] == lv)
 
@@ -101,6 +113,15 @@ CASES = [
     ("建出来的空间没写室内意图", S, lambda d: d.__setitem__("interiors", [x for x in d["interiors"] if x["id"] != "i_c2"]), "structure"),
     ("室内意图没写出事后怎样", S, lambda d: byid(d["interiors"], "i_start").pop("now"), "structure"),
     ("室内意图引用了不存在的照片", S, lambda d: byid(d["interiors"], "i_h1").__setitem__("refs", ["S9999"]), "structure"),
+    ("首次出现的房间类型没写比对项", S, lambda d: byid(d["interiors"], "i_c1").__setitem__("items", []), "structure"),
+    ("比对项的 type 不在固定词表里", S, lambda d: byid(d["interiors"], "i_h1")["items"][0].__setitem__("type", "像不像"), "structure"),
+    ("比对项的 ask 直接问牌子写什么", S, lambda d: byid(d["interiors"], "i_h1")["items"][0].__setitem__("ask", "牌子上写的是什么"), "structure"),
+    ("比对项的照片不在资料库", S, lambda d: byid(d["interiors"], "i_h1")["items"][0]["photo"].__setitem__("ref", "S9999"), "structure"),
+    ("比对项的照片框越界", S, lambda d: byid(d["interiors"], "i_h1")["items"][0]["photo"].__setitem__("box", [0.2, 0.2, 1.4, 0.6]), "structure"),
+    ("比对项的容差大过期望值的三成", S, lambda d: byid(d["interiors"], "i_c1")["items"][0].__setitem__("tolerance", 4.0), "structure"),
+    ("两个房间用同一组比对项", S, lambda d: byid(d["interiors"], "i_c2").__setitem__(
+        "items", [dict(byid(d["interiors"], "i_h1")["items"][0])]), "structure"),
+    ("accept 写成超类词", S, lambda d: byid(d["interiors"], "i_h1").__setitem__("accept", ["房间"]), "structure"),
     ("待决定项没定值就被脚本用到", "standards/decisions.json", lambda d: byid(d["items"], "corridor_min").__setitem__("value", None), "structure"),
 ]
 
@@ -143,7 +164,11 @@ EXPECT = {"走廊窄于标准": "游戏尺度", "门没落在两个空间的交�
           "载具没写车速": "车速", "载具停车点不在路线上": "在路线上", "载具路线穿进楼里": "不碰楼",
           "载具停车点的继续条件写错": "继续条件写法", "载具终点还写了继续条件": "终点", "载具停车等的事件不在事件表里": "停车等的事件",
           "能打坏写在了不能打的物件上": "breakable",
-          "建出来的空间没写室内意图": "有室内意图", "室内意图没写出事后怎样": "出事后怎样", "室内意图引用了不存在的照片": "引用的照片存在"}
+          "建出来的空间没写室内意图": "有室内意图", "室内意图没写出事后怎样": "出事后怎样", "室内意图引用了不存在的照片": "引用的照片存在",
+          "首次出现的房间类型没写比对项": "有比对项 items", "比对项的 type 不在固定词表里": "type 取固定词表",
+          "比对项的 ask 直接问牌子写什么": "ask 是中性的", "比对项的照片不在资料库": "照片在资料库里",
+          "比对项的照片框越界": "照片框是 0–1", "比对项的容差大过期望值的三成": "容差小于期望值",
+          "两个房间用同一组比对项": "不在两个房间重复", "accept 写成超类词": "不是“房间”这类超类词"}
 
 
 def run() -> int:
@@ -998,26 +1023,67 @@ def write_interior_review(proj, bsp, mutate=None):
                 (pics / name).write_bytes(png)
                 rooms.append({"key": f"{st['id']}/space/{fl['level']}/{sp['id']}", "images": [name],
                               "image_sha256": {name: hashlib.sha256(png).hexdigest()}, "answer": "（样例）"})
-    data = {"bsp_sha256": hashlib.sha256(bsp.read_bytes()).hexdigest(), "rooms": rooms}
+    import vmap
+    data = {"visual_sha": vmap.visual_sha(vmap.MapData(bsp))["visual_sha"], "rooms": rooms}
     if mutate:
         mutate(data)
     (work / "interior-review.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     return data
 
 
+def blind_round(proj, bsp, room_answers=None):
+    """跑一轮完整的室内盲审：kit blind poses → 交画面 → kit blind plan → 写 answers.json。
+
+    `room_answers` 是 {(room_key, item_id): result}，只用来造坏样本；没写的项一律答 same。
+    返回 plan.json、task.json 的路径和这一轮的 layout。"""
+    import blind as _blind
+    import vdesign
+    code, out = kit(proj, "blind", "poses", "1", "--bsp", str(bsp))
+    assert code == 0, out
+    got = json.loads(out[out.index("{"):])
+    shots_dir = proj / "work" / "L01" / "shots"
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    from PIL import Image
+    shots = []
+    for i, s in enumerate(got["shots"], 1):
+        f = shots_dir / f"s{i:03d}.png"
+        Image.new("RGB", (64, 48), (16 * i % 256, 32 * i % 256, 64 * i % 256)).save(f)
+        shots.append({**s, "file": str(f)})
+    (shots_dir / "shots.json").write_text(json.dumps({"visual_sha": got["visual_sha"], "shots": shots},
+                                                     ensure_ascii=False), encoding="utf-8")
+    code, out = kit(proj, "blind", "plan", "1", "--shots", str(shots_dir / "shots.json"), "--round", "r1",
+                    "--bsp", str(bsp))
+    assert code == 0, out
+    rd_ = proj / "design" / "detail" / "L01"
+    design = vdesign.Design(json.loads((rd_ / "spec.json").read_text(encoding="utf-8")),
+                            json.loads((rd_ / "elements.json").read_text(encoding="utf-8"))["elements"])
+    rdir = proj / "work" / "L01" / "blind" / "r1"
+    plan = json.loads((rdir / "plan.json").read_text(encoding="utf-8"))
+    lay = _blind.layout(design, plan["seed"])
+    groups = []
+    for g in lay["groups"]:
+        if g["key"] is None:
+            items = [{"id": q["id"], "result": q["correct"], "note": "canary"} for q in g["questions"]]
+            groups.append({"group": g["group"], "identified_as": "", "basis": "see", "items": items})
+            continue
+        acc = _blind.review_projection(design)[g["key"]]["accept"]
+        items = []
+        for q in g["questions"]:
+            res = (room_answers or {}).get((g["key"], q["item"]), "same")
+            items.append({"id": q["id"], "result": res, "note": "" if res == "same" else "差在窗洞"})
+        groups.append({"group": g["group"], "identified_as": acc[0], "basis": "see", "items": items})
+    ans = {"round": "r1", "groups": groups}
+    (rdir / "handed" / "answers.json").write_text(json.dumps(ans, ensure_ascii=False), encoding="utf-8")
+    return rdir, design, lay
+
+
 def interior_review_checks() -> int:
-    """R4: 室内盲审记录必须对得上当前 BSP 和当前画面。缺文件、缺房间、旧 BSP、换图各一条。"""
+    """R4：室内盲审记录必须由 Kit 从这一轮的 plan.json + answers.json 重算出来，且对得上当前画面。"""
     import vsamples
     g = game_dir()
     vbsp = Path(g, "bin", "vbsp.exe") if g else None
     if not g or not vbsp.exists():
         print("NOTE 本机没找到游戏或 vbsp：R4 的样本没跑")
-        return 0
-    try:
-        import srctools  # noqa: F401
-        import scipy  # noqa: F401
-    except ImportError:
-        print("NOTE 当前 python 没装 srctools 或 scipy：R4 的样本没跑")
         return 0
     bad = 0
     tmp, proj = fresh()
@@ -1028,13 +1094,23 @@ def interior_review_checks() -> int:
         import time as _t
         _t.sleep(1.1)
         vsamples.design(ld)
+
         def add_room(spec):
             vsamples.sample_design("good", spec)
             spec["structures"][0]["data"]["floors"][0]["spaces"] = [
-                {"id": "s1", "kind": "room", "poly_m": [[1, 1], [3, 1], [3, 3], [1, 3]],
+                {"id": "s1", "kind": "corridor", "poly_m": [[30, 5], [32, 5], [32, 9], [30, 9]],
                  "use": "样本房间", "is": "样本房间", "now": "还在"},
-                {"id": "s2", "kind": "room", "poly_m": [[5, 1], [7, 1], [7, 3], [5, 3]],
+                {"id": "s2", "kind": "corridor", "poly_m": [[34, 5], [36, 5], [36, 9], [34, 9]],
                  "use": "样本房间二", "is": "样本房间二", "now": "还在"}]
+            # 盲审要有 accept 词和比对项：两间同 type，比对项的期望值不同，正好能做 canary
+            spec["structures"][0]["data"]["interiors"] = [
+                {"id": "i_s1", "space": [1, "s1"], "is": "样本房间", "now": "还在", "accept": ["样本房间"],
+                 "items": [{"id": "cols", "ask": "这面墙上有几列窗", "type": "数量",
+                            "photo": {"ref": "S0002", "box": [0.1, 0.1, 0.6, 0.6]}, "expect": 4, "tolerance": 0}]},
+                {"id": "i_s2", "space": [1, "s2"], "is": "样本房间二", "now": "还在", "accept": ["样本房间二"],
+                 "items": [{"id": "cols", "ask": "这面墙上有几列窗", "type": "数量",
+                            "photo": {"ref": "S0002", "box": [0.2, 0.2, 0.7, 0.7]}, "expect": 7, "tolerance": 0}]}]
+
         edit(proj, f"{L}/spec.json", add_room)
         vsamples.sample_work("good", proj)
         (proj / "generator" / "gen.py").write_text("# sample generator\n", encoding="utf-8")
@@ -1042,62 +1118,134 @@ def interior_review_checks() -> int:
         os.utime(ld / "elements.json")
         _t.sleep(1.1)
         bsp = vsamples.build(proj, "good", None, vbsp, Path(g))
+        rdir, _design, _lay = blind_round(proj, bsp)
+        code, out = kit(proj, "blind", "collect", "1", "--round", "r1", "--bsp", str(bsp))
+        print(("OK   " if code == 0 else "FAIL ") + "blind：这一轮可以收" + ("" if code == 0 else f"\n{out[-1500:]}"))
+        bad += 0 if code == 0 else 1
 
-        def once(label, expect, mutate=None, remove=False):
+        def once(label, expect, mutate_record=None, answers=None, drop=None):
             nonlocal bad
-            path = proj / "work" / "L01" / "interior-review.json"
-            path.unlink(missing_ok=True)
-            if not remove:
-                write_interior_review(proj, bsp, mutate)
+            rec = proj / "work" / "L01" / "interior-review.json"
+            rec.unlink(missing_ok=True)
+            write_record(proj, rdir, rec)
+            if mutate_record:
+                d = json.loads(rec.read_text(encoding="utf-8"))
+                mutate_record(d)
+                rec.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+            if drop:
+                drop()
             code, out = kit(proj, "verify", "1", "--step", "G6", "--only", "dressing")
             try:
                 res = json.loads((proj / "work" / "L01" / "verify.json").read_text(encoding="utf-8"))
                 hit = [f for f in res.get("findings", []) if f.get("check") == "R4"]
             except (OSError, ValueError):
-                res, hit = None, []
+                hit = []
             if expect is None:
                 ok = not hit and "Traceback" not in out
             else:
                 ok = code != 0 and any(expect in f.get("what", "") for f in hit) and "Traceback" not in out
-            print(("OK   " if ok else "FAIL ") + "R4 " + label + ("" if ok else f"\n{out[-600:]}"))
+            print(("OK   " if ok else "FAIL ") + "R4 " + label + ("" if ok else f"\n{out[-800:]}"
+                                                                  + f"\n{json.dumps(hit, ensure_ascii=False)[:800]}"))
             bad += 0 if ok else 1
 
-        once("当前 BSP + 当前画面：不报", None)
-        once("缺 interior-review.json：报", "缺 interior-review.json", remove=True)
-        once("记录里是旧 BSP：报", "不是这张 BSP",
-             lambda d: d.__setitem__("bsp_sha256", "0" * 64))
-        once("画面被换过：报", "被换过",
-             lambda d: d["rooms"][0]["image_sha256"].__setitem__(
-                 d["rooms"][0]["images"][0], "1" * 64))
-        once("少一间：报", "没有室内盲审记录",
-             lambda d: d["rooms"].pop())
-        # S6：G 单元登记前要在当前地图上重跑过 kit verify，而且是完整编译、全过
-        write_interior_review(proj, bsp)
-        wd = proj / "work" / "L01"
-        (wd / "gaps.json").write_text("[]", encoding="utf-8")
-        (wd / "verify.json").unlink(missing_ok=True)
-        code, out = kit(proj, "approve", "L01/G4", "--note", "selftest")
-        ok = code != 0 and "kit verify 没在当前地图上跑过" in out
-        print(("OK   " if ok else "FAIL ") + "approve：没跑过 kit verify 时拒绝登记 G4" + ("" if ok else f"\n{out[-600:]}"))
-        bad += 0 if ok else 1
-        (wd / "verify.json").write_text(json.dumps({"passed": True, "coverage_complete": True, "technical_passed": True}),
-                                        encoding="utf-8")
-        code, out = kit(proj, "approve", "L01/G4", "--note", "selftest")
-        ok = code != 0 and "快速档" in out and "已记录拍板" not in out
-        print(("OK   " if ok else "FAIL ") + "approve：verify.json 被改成全过也不认，按重跑结果拒绝快速档地图的 G4"
-              + ("" if ok else f"\n{out[-600:]}"))
-        bad += 0 if ok else 1
-        code, out = kit(proj, "approve", "L01/G9", "--note", "selftest")
-        ok = code != 0 and "parts.json" in out
-        print(("OK   " if ok else "FAIL ") + "approve：缺交付构件记录时拒绝登记 G9" + ("" if ok else f"\n{out[-600:]}"))
-        bad += 0 if ok else 1
-        _, out = kit(proj, "status")
-        ok = "L01 G9 拍板" in out and "parts.json" in out
-        print(("OK   " if ok else "FAIL ") + "status：G9 行列出缺的交付记录" + ("" if ok else f"\n{out[-800:]}"))
-        bad += 0 if ok else 1
+        once("当前画面、Kit 重算全过：不报", None)
+        once("缺 interior-review.json：报", "缺 interior-review.json",
+             drop=lambda: (proj / "work" / "L01" / "interior-review.json").unlink(missing_ok=True))
+        once("记录里写了 match_count：直接失败", "写了判定字段", lambda d: d.__setitem__("match_count", 62))
+        once("记录里写了 match：直接失败", "写了判定字段", lambda d: d.__setitem__("match", True))
+        once("记录是旧格式（没有原始答案）：报", "不是这一版的记录",
+             lambda d: (d.pop("schema"), d.__setitem__("rooms", [{"key": "A/space/1/s1"}])))
+        once("记录里没写 round：报", "没写 round", lambda d: d.pop("round"))
+        once("记录里的画面不是当前这张：报", "不是这张画面", lambda d: d.__setitem__("visual_sha", "0" * 64))
+        once("answers.json 没了：报", "答案还没收回",
+             drop=lambda: (rdir / "handed" / "answers.json").unlink(missing_ok=True))
+        once("handed/ 里的图被改过：报", "出题后被改过",
+             drop=lambda: _touched(rdir / "handed" / "img"))
+        once("handed/ 里多了一个文件：报", "多了题目以外的文件",
+             drop=lambda: (rdir / "handed" / "img" / "extra.png").write_bytes(b"x"))
+        once("handed/ 里的文件名带房间 key：报", "名字里有房间名",
+             drop=lambda: _rename_leak(rdir / "handed" / "img", "s1.png"))
+
+        # 坏答案：出场时重出一轮干净的，只改 answers.json
+        def bad_answers(label, expect, mutate):
+            nonlocal bad
+            r = _restore(proj, bsp, rdir)
+            write_record(proj, r, proj / "work" / "L01" / "interior-review.json")
+            p = r / "handed" / "answers.json"
+            d = json.loads(p.read_text(encoding="utf-8"))
+            mutate(d)
+            p.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+            code, out = kit(proj, "verify", "1", "--step", "G6", "--only", "dressing")
+            try:
+                res = json.loads((proj / "work" / "L01" / "verify.json").read_text(encoding="utf-8"))
+                hit = [f for f in res.get("findings", []) if f.get("check") == "R4"]
+            except (OSError, ValueError):
+                hit = []
+            ok = code != 0 and any(expect in f.get("what", "") for f in hit) and "Traceback" not in out
+            print(("OK   " if ok else "FAIL ") + "R4 " + label + ("" if ok else
+                                                                  f"\n{out[-800:]}\n{json.dumps(hit, ensure_ascii=False)[:800]}"))
+            bad += 0 if ok else 1
+
+        def room_of(d, key):
+            return next(g for g in d["groups"] if g["identified_as"] == key)
+
+        bad_answers("答案说“读出来的”：判不过", "室内盲审没过",
+                    lambda d: room_of(d, "样本房间").__setitem__("basis", "read"))
+        bad_answers("答成超类词“房间”：判不过", "室内盲审没过",
+                    lambda d: room_of(d, "样本房间").__setitem__("identified_as", "房间"))
+        bad_answers("像不像答 diff：判不过", "室内盲审没过",
+                    lambda d: room_of(d, "样本房间").__setitem__(
+                        "items", [{"id": q["id"], "result": "diff", "note": "少两列"}
+                                  for q in room_of(d, "样本房间")["items"]]))
+        bad_answers("canary 答错：这一轮不算", "canary 答错", lambda d: _break_canary(d))
+        bad_answers("canary 两组都答 same：不算", "canary", lambda d: _canary_all(d, "same"))
+        bad_answers("少答一组：报", "没有答案", lambda d: d["groups"].pop())
+        bad_answers("组 id 对不上：报", "题目里没有的组", lambda d: d["groups"].append(
+            {"group": "g99", "identified_as": "x", "basis": "see", "items": []}))
+        bad_answers("answers 里出现房间编号：报", "房间编号",
+                    lambda d: room_of(d, "样本房间").__setitem__("identified_as", "s1 样本房间"))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return bad
+
+
+def _touched(img_dir):
+    p = sorted(img_dir.glob("*.png"))[0]
+    p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 20)
+
+
+def _rename_leak(img_dir, name):
+    p = sorted(img_dir.glob("*.png"))[0]
+    p.rename(img_dir / name)
+
+
+def _restore(proj, bsp, rdir):
+    """整轮重出：删掉这一轮（plan.json 拒绝覆盖），按同一份设计重新出题、重新写一份全 same 的答案。"""
+    shutil.rmtree(rdir, ignore_errors=True)
+    (proj / "work" / "L01" / "interior-review.json").unlink(missing_ok=True)
+    return blind_round(proj, bsp)[0]
+
+
+def write_record(proj, rdir, rec):
+    """按 plan.json 写一份合法的 interior-review.json（Kit 自己写的那种：只有 round 和两个指纹）。"""
+    plan = json.loads((rdir / "plan.json").read_text(encoding="utf-8"))
+    rec.write_text(json.dumps({"schema": "kit.interior-review/2", "level": 1, "round": plan["round"],
+                               "visual_sha": plan["visual_sha"], "geom_sha": plan["geom_sha"]}, ensure_ascii=False),
+                   encoding="utf-8")
+
+
+def _break_canary(d):
+    for g in d["groups"]:
+        if g["identified_as"] == "":
+            g["items"][0]["result"] = "same" if g["items"][0]["result"] == "diff" else "diff"
+            return
+
+
+def _canary_all(d, res):
+    for g in d["groups"]:
+        if g["identified_as"] == "":
+            for it in g["items"]:
+                it["result"] = res
 
 
 def verify_project(proj):

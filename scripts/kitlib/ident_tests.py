@@ -159,7 +159,7 @@ def run() -> int:
             "print('OK', run(ok))\n"
             f"bad = [{{'id': '{KEY_GRASS}', 'bsp_sha256': s, 'result': {{'颜色': '不一样：发黄', '范围': '一样'}}}} for s in ('a', 'b', sha)] + ok[1:]\n"
             "print('STOP', run(bad))\n"))
-        res.append(("R3 新口径：没有当前 BSP 的比对记录就报", "没有当前 BSP 的眼高比对记录" in r3, r3[-600:]))
+        res.append(("R3 新口径：没有当前画面的比对记录就报", "没有当前画面的眼高比对记录" in r3, r3[-600:]))
         res.append(("R3 新口径：每项都一样才算完成", "OK ([], {'must': 2, 'complete': 2" in r3, r3[-600:]))
         res.append(("R3 新口径：三轮仍不一样就停止重试、单列", "已停止重试" in r3 and "'stopped': [{" in r3, r3[-600:]))
         (proj / L / "preview.json").write_text(json.dumps({"views": [{"id": "v1", "at": [20, 18], "yaw_deg": 90, "photo": "S0002"}]}),

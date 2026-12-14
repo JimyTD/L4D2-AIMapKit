@@ -1,0 +1,682 @@
+"""Interior blind review (G6 item 9, check R4): Kit picks the camera, the session renders, the answers come back
+raw, Kit judges.
+
+    kit blind plan <level> --shots shots.json --round <name>
+        checks every shot against the pose Kit computes from the design, re-encodes the pictures under random
+        names, crops the design's reference photos, and writes work/L<nn>/blind/<round>/handed/ (task.json + img/,
+        the only thing the sub-agent gets) and plan.json (seed, poses, picture fingerprints; no room names).
+    kit blind collect <level> --round <name>
+        reads handed/answers.json, recomputes which group was which room from the seed and the design, judges,
+        and writes work/L<nn>/interior-review.json.
+
+Nothing a session writes is taken as a conclusion: `kit verify` (R4) recomputes the whole judgement from
+plan.json, answers.json and the design every time, and the record only says which round and which picture
+(`visual_sha`) it was. A round stays valid while the map's visual_sha and the design's review projection stay
+the same: a full compile of the VMF that passed the quick one does not need a new review.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import random
+import re
+import secrets
+from pathlib import Path
+
+import numpy as np
+
+from project import KitError, rd, rel, root, wr
+
+U = 1 / 0.0254
+EYE_U = 64.0
+POS_TOL_U = 1.0
+ANG_TOL_DEG = 1.0
+HEDGE = ("像", "差不多", "类似", "大概", "可能", "似乎", "好像", "风格接近", "看起来")
+SUPER = ("房间", "空间", "室内", "场所", "建筑", "地方", "屋子", "区域", "地点", "房子", "大楼")
+BASIS = ("see", "read", "guess")
+RESULTS = ("same", "diff", "unsure")
+PHOTO_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+SCHEMA_PLAN = "kit.blind-plan/2"
+SCHEMA_RECORD = "kit.interior-review/2"
+STOP_ROUNDS = 3  # a room that failed on this many different pictures stops retrying and goes to G9
+
+PROMPT = """每组是一个房间：`image` 那张是游戏画面；`questions` 里每项另有 `photo` 一张，是实景照片里框出的一块。
+按给出的顺序逐组做，不要跳组，不要猜组与组之间的关系。
+
+第一问（只看 `image`）：这是什么房间、平时做什么用？一句普通话，不超过 20 字，写进 identified_as。
+  再写 basis：see（靠形状、布局、家具、材料、比例看出来）/ read（唯一依据是画面上可读的字）/ guess（没有可靠依据）。
+  不许写“看起来像”“可能是”。
+第二问（`questions` 里每一项）：`image` 和这一项的 `photo` 在题目问的那一项上一样吗？三选一写进 result：
+  same / diff（note 里写差在哪，不超过 15 字）/ unsure（看不出、没有、被挡）。
+  不许用“像”“差不多”“风格接近”作答。判断不了就是 unsure。
+不要读图里的文字回答第二问。不要根据文件名、编号、顺序推断任何东西。
+
+交回 answers.json：
+{"round": "<task.json 里的 round>", "groups": [
+  {"group": "g01", "identified_as": "…", "basis": "see|read|guess",
+   "items": [{"id": "<questions[].id>", "result": "same|diff|unsure", "note": "…"}]}]}"""
+
+
+def _sha(p: Path) -> str:
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def _sha_json(v) -> str:
+    return hashlib.sha256(json.dumps(v, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def _normalise(deg) -> float:
+    return (float(deg) + 180.0) % 360.0 - 180.0
+
+
+def _norm(s) -> str:
+    return re.sub(r"[\s，。、！？,.!?“”\"']+", "", str(s or "")).lower()
+
+
+# ---------------------------------------------------------------- what is reviewed
+
+def interiors(design) -> dict:
+    """{target key: (interior entry, structure id)}. A stair seen on several floors is reviewed once, on its lowest
+    floor; void and look-only spaces cannot be stood in and are not reviewed."""
+    keys = {}
+    for key, poly, z0, z1, sid, lv, sp in design.spaces():
+        if sp.get("kind") == "void" or sp.get("void") or sp.get("visible_only"):
+            continue
+        keys.setdefault((sid, lv, sp.get("id")), key)
+    out = {}
+    for sid, st in design.structs.items():
+        for e in st["data"].get("interiors") or []:
+            sp = e.get("space")
+            if not (isinstance(sp, list) and len(sp) == 2):
+                continue
+            if sp[0] == "core":
+                cands = sorted((lv, k) for (s, lv, i), k in keys.items() if s == sid and i == sp[1])
+                if cands:
+                    out[cands[0][1]] = (e, sid)
+            elif (sid, sp[0], sp[1]) in keys:
+                out[keys[(sid, sp[0], sp[1])]] = (e, sid)
+    return out
+
+
+def targets(design) -> list:
+    """Every space that must have a review: each standable built space, stairs once."""
+    seen, out = set(), []
+    for key, poly, z0, z1, sid, lv, sp in sorted(design.spaces(), key=lambda s: (s[4], str(s[5]), s[0])):
+        if sp.get("kind") == "void" or sp.get("void") or sp.get("visible_only"):
+            continue
+        ident = (sid, sp.get("id")) if sp.get("core") else (sid, lv, sp.get("id"))
+        if ident in seen:
+            continue
+        seen.add(ident)
+        out.append(key)
+    return out
+
+
+def review_projection(design) -> dict:
+    """{key: what the reviewer is asked about this room}: accept words and the items. A changed item makes the
+    round stale exactly as a changed picture does."""
+    ints = interiors(design)
+    out = {}
+    for key in targets(design):
+        e = (ints.get(key) or ({}, None))[0]
+        out[key] = {"accept": e.get("accept") or [], "items": [
+            {k: it.get(k) for k in ("id", "ask", "type", "photo", "expect", "tolerance")}
+            for it in e.get("items") or [] if isinstance(it, dict)]}
+    return out
+
+
+# ---------------------------------------------------------------- poses from the design
+
+def poses(design) -> dict:
+    """{key: pose}: one entry camera per reviewed space, computed from the design, so a shots.json that does not
+    match is a moved camera, not a new round.
+
+    1 m inside a door of the space (a door to a route space first), eye height 64 u, looking at the space's
+    representative point, level, fov 90. A space with no door: its representative point, looking along the long
+    side of its bounding rectangle."""
+    route = {}
+    for sid, st in design.structs.items():
+        path = (st["data"].get("route") or {}).get("path") or []
+        route[sid] = {p[1] for p in path if isinstance(p, list) and len(p) == 2}
+    out = {}
+    spaces = {s[0]: s for s in design.spaces()}
+    for key in targets(design):
+        _, poly, z0, z1, sid, lv, sp = spaces[key]
+        st = design.structs[sid]
+        c = poly.representative_point()
+        cx, cy = c.x, c.y
+        best = None
+        for fl in st["data"].get("floors", []):
+            if fl.get("level") != lv:
+                continue
+            for dr in fl.get("doors", []):
+                btw = dr.get("between") or []
+                if sp.get("id") not in btw or not dr.get("segment_m"):
+                    continue
+                other = next((b for b in btw if b != sp.get("id")), None)
+                rank = 0 if other in route.get(sid, set()) or other == "outside" else 1
+                a = np.array(design.s_xy(st, *dr["segment_m"][0]))
+                b = np.array(design.s_xy(st, *dr["segment_m"][-1]))
+                m = (a + b) / 2
+                n = np.array([-(b - a)[1], (b - a)[0]])
+                ln = float(np.linalg.norm(n))
+                if ln < 1e-6:
+                    continue
+                n /= ln
+                if n @ (np.array([cx, cy]) - m) < 0:
+                    n = -n
+                cand = (rank, str(dr.get("id")), m + n * U)
+                if best is None or cand[:2] < best[:2]:
+                    best = cand
+        if best is not None:
+            px, py = float(best[2][0]), float(best[2][1])
+            yaw = math.degrees(math.atan2(cy - py, cx - px))
+        else:
+            px, py = cx, cy
+            mrr = list(poly.minimum_rotated_rectangle.exterior.coords)
+            e1 = np.subtract(mrr[1], mrr[0])
+            e2 = np.subtract(mrr[2], mrr[1])
+            e = e1 if np.linalg.norm(e1) >= np.linalg.norm(e2) else e2
+            yaw = math.degrees(math.atan2(e[1], e[0]))
+        out[key] = {"pos": [round(px, 2), round(py, 2), round(z0 + EYE_U, 2)], "yaw": round(_normalise(yaw), 2),
+                    "pitch": 0.0, "fov": 90.0}
+    return out
+
+
+# ---------------------------------------------------------------- readable text in view
+
+def _translucent(md, mat, cache):
+    if mat not in cache:
+        data = md.content.read(f"materials/{mat}.vmt") or b""
+        cache[mat] = bool(re.search(rb'\$(translucent|alphatest)"?\s+"?1', data, re.I))
+    return cache[mat]
+
+
+def scene_tris(md, patterns):
+    """(text triangles, occluding triangles) as Nx3x3 arrays: faces, overlays and models whose material matches
+    the text patterns (decisions.json text_materials), and every other opaque, drawn face. Built once per map."""
+    import fnmatch
+    pats = [p.lower() for p in patterns]
+    is_text = lambda m: any(fnmatch.fnmatch(m, p) for p in pats)  # noqa: E731
+    text, occ, cache = [], [], {}
+    for f, pts, nout, ti in md.faces():
+        m = ti.mat.lower()
+        tris = [(pts[0], pts[i], pts[i + 1]) for i in range(1, len(pts) - 1)]
+        if is_text(m):
+            text += tris
+        elif not m.startswith("tools/") and not _translucent(md, m, cache):
+            occ += tris
+    for o in md.bsp.overlays:
+        m = o.texture.mat.lower() if o.texture else ""
+        if not is_text(m):
+            continue
+        org = np.array([o.origin.x, o.origin.y, o.origin.z])
+        bu = np.array([o.basis_u.x, o.basis_u.y, o.basis_u.z])
+        bv = np.array([o.basis_v.x, o.basis_v.y, o.basis_v.z])
+        q = [org + p.x * bu + p.y * bv for p in (o.uv1, o.uv2, o.uv3, o.uv4)]
+        text += [(q[0], q[1], q[2]), (q[0], q[2], q[3])]
+    for e in md.ents:
+        if e["classname"] == "infodecal" and is_text(str(e["texture"]).lower()):
+            p = np.array([float(x) for x in str(e["origin"]).split()])
+            for ax in range(3):  # a decal sticks to the nearest surface: a small cross stands in for it
+                d = np.zeros(3)
+                d[ax] = 16
+                d2 = np.roll(d, 1)
+                text += [(p - d - d2, p + d - d2, p + d + d2), (p - d - d2, p + d + d2, p - d + d2)]
+    for vm in md.visible_models():
+        mi = md.content.model(vm["src"].get("model") or "") or {}
+        if any(is_text(str(m)) for m in mi.get("materials") or []):
+            V, T = vm["verts"], vm["tris"]
+            text += [tuple(V[t]) for t in T]
+    as_arr = lambda x: np.array(x, float).reshape(-1, 3, 3)  # noqa: E731
+    return as_arr(text), as_arr(occ)
+
+
+def _hits(a, D, tris):
+    """Nearest hit distance per ray (rows of D) against Nx3x3 triangles; inf where none."""
+    if not len(tris) or not len(D):
+        return np.full(len(D), np.inf)
+    p0, e1, e2 = tris[:, 0], tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]
+    out = np.full(len(D), np.inf)
+    s = a - p0
+    q = np.cross(s, e1)
+    for i, d in enumerate(D):
+        h = np.cross(d, e2)
+        det = np.einsum("ij,ij->i", e1, h)
+        ok = np.abs(det) > 1e-9
+        inv = np.where(ok, 1.0 / np.where(ok, det, 1.0), 0.0)
+        u = np.einsum("ij,ij->i", s, h) * inv
+        v = (q @ d) * inv
+        t = np.einsum("ij,ij->i", e2, q) * inv
+        good = ok & (u >= 0) & (u <= 1) & (v >= 0) & (u + v <= 1) & (t > 1e-3)
+        if good.any():
+            out[i] = t[good].min()
+    return out
+
+
+def text_rays(pose, text, occ) -> int:
+    """How many sample rays from this camera reach readable text before anything opaque: horizontal ±60°,
+    vertical ±30°, 5° apart, over the whole sight distance. An entry camera that can read a sign is not a blind
+    review: the answer would be the sign."""
+    if not len(text):
+        return 0
+    a = np.asarray(pose["pos"], float)
+    yaw, pitch = math.radians(pose["yaw"]), math.radians(pose.get("pitch", 0))
+    D = []
+    for dy in range(-60, 61, 5):
+        for dp in range(-30, 31, 5):
+            y, p = yaw + math.radians(dy), pitch + math.radians(dp)
+            D.append([math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), math.sin(p)])
+    D = np.array(D)
+    t_text = _hits(a, D, text)
+    see = np.isfinite(t_text)
+    if not see.any():
+        return 0
+    idx = np.nonzero(see)[0]
+    t_occ = _hits(a, D[idx], occ)
+    return int((t_occ >= t_text[idx] - 0.5).sum())
+
+
+# ---------------------------------------------------------------- anonymity
+
+def words(design) -> set:
+    """What gives a room away: room keys, space / structure / interior ids, and the accept words."""
+    out = set()
+    ints = interiors(design)
+    for key, _poly, _z0, _z1, sid, lv, sp in design.spaces():
+        out.add(key.lower())
+        out |= {w.lower() for w in re.split(r"[/_\-\s.]+", key) if len(w) >= 3 and not w.isdigit()}
+        if isinstance(sp.get("id"), str) and len(sp["id"]) >= 2:  # "s1" in a file name reads as this room
+            out.add(sp["id"].lower())
+    for key, (e, sid) in ints.items():
+        if len(str(sid)) >= 2:  # a one-letter id is a letter in every other word; it cannot be searched for
+            out.add(str(sid).lower())
+        if isinstance(e.get("id"), str) and len(e["id"]) >= 3:
+            out.add(e["id"].lower())
+        out |= {str(w).lower() for w in e.get("accept") or [] if str(w).strip()}
+    return {w for w in out if w and w not in {"space", "core"}}
+
+
+def leaks(text, ws) -> list:
+    low = str(text).lower()
+    hit = []
+    for w in ws:
+        if re.fullmatch(r"[\x00-\x7f]+", w):
+            if re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", low):
+                hit.append(w)
+        elif w in low:
+            hit.append(w)
+    return sorted(hit)
+
+
+def _dhash(path) -> int:
+    from PIL import Image
+    im = Image.open(path).convert("L").resize((9, 8))
+    px = list(im.getdata())
+    return sum(1 << i for i in range(64) if px[(i // 8) * 9 + i % 8] > px[(i // 8) * 9 + i % 8 + 1])
+
+
+def _reencode(src: Path, dst: Path, box=None) -> None:
+    """PNG re-saved from pixels only: no original name, path, metadata or chunks survive."""
+    from PIL import Image
+    im = Image.open(src).convert("RGB")
+    if box:
+        w, h = im.size
+        im = im.crop((int(box[0] * w), int(box[1] * h), max(int(box[2] * w), int(box[0] * w) + 1),
+                      max(int(box[3] * h), int(box[1] * h) + 1)))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    im.save(dst, "PNG")
+
+
+# ---------------------------------------------------------------- the round layout (recomputed, never stored)
+
+def layout(design, seed: str) -> dict:
+    """Everything about a round that would give the answers away, recomputed from the seed and the design:
+    group order, which group is which room, which question is which item, and the canary.
+
+    {"groups": [{"group", "key" | None, "image", "questions": [{"id", "item" | None, "photo", "box", "correct"}]}],
+     "canary": [group ids] | "unavailable"}"""
+    rng = random.Random(seed)
+    proj = review_projection(design)
+    keys = sorted(proj)
+    rng.shuffle(keys)
+    token = lambda: "".join(rng.choice("0123456789abcdef") for _ in range(12))  # noqa: E731
+    groups = []
+    for key in keys:
+        qs = []
+        for i, it in enumerate(proj[key]["items"], 1):
+            ph = it.get("photo") or {}
+            qs.append({"id": f"q{i}", "item": it.get("id"), "ask": it.get("ask"), "photo": ph.get("ref"),
+                       "box": ph.get("box"), "file": f"{token()}.png"})
+        groups.append({"key": key, "image": f"{token()}.png", "questions": qs})
+    # canary (2AFC): a room's picture against its own photo for one item and a photo of the same type
+    # with a different expected value from another room. Both "same" or both "unsure" means nobody looked.
+    pool = []
+    for key in sorted(proj):
+        for it in proj[key]["items"]:
+            if (it.get("photo") or {}).get("ref") and it.get("type"):
+                pool.append((key, it))
+    pairs = [(a, b) for a in pool for b in pool if a[0] != b[0] and a[1]["type"] == b[1]["type"]
+             and json.dumps(a[1].get("expect")) != json.dumps(b[1].get("expect"))]
+    canary = "unavailable"
+    if pairs:
+        (ka, ia), (kb, ib) = pairs[rng.randrange(len(pairs))]
+        right, wrong = [{"item": ia["id"], "ask": ia.get("ask"), "photo": ia["photo"]["ref"], "box": ia["photo"].get("box"),
+                         "correct": "same"},
+                        {"item": ib["id"], "ask": ia.get("ask"), "photo": ib["photo"]["ref"], "box": ib["photo"].get("box"),
+                         "correct": "diff"}]
+        if rng.random() < 0.5:
+            right, wrong = wrong, right
+        qs = [{"id": f"q{i}", **q, "file": f"{token()}.png"} for i, q in enumerate((right, wrong), 1)]
+        groups.insert(rng.randrange(len(groups) + 1), {"key": None, "canary_of": ka, "image": f"{token()}.png", "questions": qs})
+        canary = []
+    for i, g in enumerate(groups, 1):
+        g["group"] = f"g{i:02d}"
+        if g["key"] is None:
+            canary.append(g["group"])
+    return {"groups": groups, "canary": canary}
+
+
+def _source_file(ref):
+    idx = root() / "sources" / "index.json"
+    for s in (rd(idx) if idx.exists() else []):
+        if s.get("id") == ref:
+            p = root() / "sources" / str(s.get("path") or "")
+            if p.is_file() and p.suffix.lower() in PHOTO_EXT and "look" in (s.get("use") or []) and s.get("grade") != "无关":
+                return p
+            return None
+    return None
+
+
+def round_dir(level: int, name: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name or ""):
+        raise KitError("--round 只用字母、数字、点、横线、下划线")
+    return root() / "work" / f"L{level:02d}" / "blind" / name
+
+
+def text_patterns():
+    from ident import dec
+    return dec("text_materials")
+
+
+def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict) -> int:
+    out = round_dir(level, round_name)
+    if (out / "plan.json").exists():
+        raise KitError(f"{rel(out)} 已经出过题：换一个 --round，不覆盖已经交出去的一轮")
+    if visual["unresolved"]:
+        raise KitError("这些材质读不出来，画面指纹不完整，不能出题：" + "、".join(visual["unresolved"][:12]))
+    try:
+        shots = rd(shots_path)
+    except (OSError, ValueError) as e:
+        raise KitError(f"{shots_path} 读不出来：{e}")
+    if not isinstance(shots, dict) or not isinstance(shots.get("shots"), list):
+        raise KitError('shots.json 应为 {"visual_sha": "<渲染时 kit blind poses 给的>", "shots": [{"room_key", "pose", "file"}]}')
+    if shots.get("visual_sha") != visual["visual_sha"]:
+        raise KitError("shots.json 不是在当前地图上渲染的（visual_sha 不同）：按 kit blind poses 重新渲染")
+    want = poses(design)
+    got, bad = {}, []
+    for s in shots["shots"]:
+        key, pose = s.get("room_key"), s.get("pose") or {}
+        if key not in want:
+            bad.append(f"{key}：不是要审的空间")
+            continue
+        if key in got:
+            bad.append(f"{key}：交了两张")
+            continue
+        w = want[key]
+        try:
+            dpos = float(np.linalg.norm(np.subtract(pose["pos"], w["pos"])))
+            dang = max(abs(_normalise(float(pose["yaw"]) - w["yaw"])), abs(float(pose.get("pitch", 0)) - w["pitch"]),
+                       abs(float(pose.get("fov", 90)) - w["fov"]))
+        except (KeyError, TypeError, ValueError):
+            bad.append(f"{key}：pose 要写 pos、yaw、pitch、fov")
+            continue
+        if dpos > POS_TOL_U or dang > ANG_TOL_DEG:
+            bad.append(f"{key}：机位和 Kit 算的差 {dpos:.1f} u / {dang:.1f}°（上限 {POS_TOL_U} u / {ANG_TOL_DEG}°）")
+            continue
+        f = Path(str(s.get("file") or ""))
+        f = f if f.is_absolute() else root() / f
+        if not f.is_file():
+            bad.append(f"{key}：{s.get('file')} 不存在")
+            continue
+        got[key] = f
+    miss = sorted(set(want) - set(got))
+    if miss:
+        bad.append("没有画面：" + "、".join(miss))
+    if bad:
+        raise KitError("shots.json 和 Kit 算的机位对不上：\n- " + "\n- ".join(bad[:30]))
+    seed = secrets.token_hex(16)
+    lay = layout(design, seed)
+    handed = out / "handed"
+    task = {"round": round_name, "instructions": PROMPT, "groups": []}
+    shots_rec = {}
+    text, occ = scene_tris(md, text_patterns())
+    photos_bad = []
+    for g in lay["groups"]:
+        src_key = g["key"] or g["canary_of"]
+        _reencode(got[src_key], handed / "img" / g["image"])
+        tg = {"group": g["group"], "image": f"img/{g['image']}", "questions": []}
+        for q in g["questions"]:
+            pf = _source_file(q["photo"])
+            if pf is None:
+                photos_bad.append(f"{q['photo']}（资料库里没有这张照片，或不是 look 用途的图片文件）")
+                continue
+            _reencode(pf, handed / "img" / q["file"], q.get("box"))
+            if bin(_dhash(handed / "img" / q["file"]) ^ _dhash(handed / "img" / g["image"])).count("1") < 6:
+                photos_bad.append(f"{src_key} 的画面和参考照片 {q['photo']} 几乎一样：交的是照片，不是游戏画面")
+            tg["questions"].append({"id": q["id"], "ask": q["ask"], "photo": f"img/{q['file']}"})
+        task["groups"].append(tg)
+        if g["key"]:
+            shots_rec[g["key"]] = {"pose": want[g["key"]], "source_sha256": _sha(got[g["key"]]),
+                                   "text_rays": text_rays(want[g["key"]], text, occ)}
+    if photos_bad:
+        raise KitError("参考照片不能用：\n- " + "\n- ".join(sorted(set(photos_bad))[:20]))
+    leak = leaks(json.dumps(task, ensure_ascii=False), words(design))
+    if leak:
+        raise KitError("题目里出现了房间名、编号或用途词（" + "、".join(leak) + "）：改设计里的 ask，再出题")
+    wr(handed / "task.json", task)
+    files = sorted(p.relative_to(handed).as_posix() for p in handed.rglob("*") if p.is_file())
+    wr(out / "plan.json", {"schema": SCHEMA_PLAN, "level": level, "round": round_name, "seed": seed,
+                           "visual_sha": visual["visual_sha"], "geom_sha": visual["geom_sha"],
+                           "design_sha": _sha_json(review_projection(design)), "shots": shots_rec,
+                           "handed": {f: _sha(handed / f) for f in files}})
+    print(f"出题 {len(lay['groups'])} 组（含 canary {len(lay['canary']) if isinstance(lay['canary'], list) else 0} 组）：{rel(handed)}")
+    if lay["canary"] == "unavailable":
+        print("注意：设计里没有能做 canary 的比对项（同一个 type 要有两条期望不同的），这一轮收回后判“不可判”")
+    print("只把 handed/ 交给看不到设计的主模型档子 agent；答案存成 handed/answers.json，再跑 kit blind collect")
+    return 0
+
+
+def print_poses(design, visual) -> int:
+    print(json.dumps({"visual_sha": visual["visual_sha"],
+                      "shots": [{"room_key": k, "pose": p, "file": ""} for k, p in poses(design).items()]},
+                     ensure_ascii=False, indent=1))
+    return 0
+
+
+# ---------------------------------------------------------------- judge
+
+def judge(design, seed: str, answers) -> tuple[dict, list]:
+    """({key: {"use_ok", "form_ok", "reasons"}}, round-level problems) from the raw answers. The only inputs are
+    what was asked (recomputed from the seed) and what the sub-agent said."""
+    lay = layout(design, seed)
+    proj = review_projection(design)
+    ints = interiors(design)
+    problems = []
+    if not isinstance(answers, dict) or not isinstance(answers.get("groups"), list):
+        return {}, ['answers.json 应为 {"round", "groups": [...]}']
+    by = {}
+    for g in answers["groups"]:
+        gid = g.get("group") if isinstance(g, dict) else None
+        if gid in by:
+            problems.append(f"answers.json 里 {gid} 答了两次")
+        by[gid] = g
+    want_ids = {g["group"] for g in lay["groups"]}
+    extra = sorted(str(x) for x in set(by) - want_ids)
+    if extra:
+        problems.append("answers.json 里有题目里没有的组：" + "、".join(extra))
+    out = {}
+    canary = []
+    for g in lay["groups"]:
+        a = by.get(g["group"])
+        if a is None:
+            problems.append(f"{g['group']} 没有答案")
+            continue
+        res = {}
+        for it in a.get("items") or []:
+            if not isinstance(it, dict) or it.get("result") not in RESULTS:
+                problems.append(f"{g['group']} 有一项的 result 不是 same / diff / unsure")
+                continue
+            res[it.get("id")] = it["result"]
+        qids = {q["id"] for q in g["questions"]}
+        if set(res) != qids:
+            problems.append(f"{g['group']} 的逐项答案和题目对不上（要 {sorted(qids)}，答了 {sorted(map(str, res))}）")
+        if g["key"] is None:
+            canary.append([res.get(q["id"]) == q["correct"] for q in g["questions"]])
+            continue
+        key = g["key"]
+        said = _norm(a.get("identified_as"))
+        basis = a.get("basis")
+        accept = [_norm(x) for x in proj[key]["accept"] if _norm(x)]
+        reasons = []
+        if basis not in BASIS:
+            problems.append(f"{g['group']} 的 basis 不是 see / read / guess")
+        if basis != "see":
+            reasons.append(f"依据是 {basis or '没写'}：读字或猜出来的不算认得出")
+        if not said:
+            reasons.append("没写这是什么房间")
+        elif any(h in str(a.get("identified_as")) for h in HEDGE):
+            reasons.append(f"答成“{a.get('identified_as')}”：带了含糊词")
+        elif said in {_norm(s) for s in SUPER}:
+            reasons.append(f"答成“{a.get('identified_as')}”：只说了是个房间")
+        elif not accept:
+            reasons.append("设计没写 accept：判不了用途对不对")
+        elif not any(w in said for w in accept):
+            reasons.append(f"答成“{a.get('identified_as')}”，设计是 {'、'.join(proj[key]['accept'])}")
+        use_ok = not reasons
+        items = proj[key]["items"]
+        form_ok = None
+        if items:
+            notsame = [f"{q['item']}：{res.get(q['id']) or '没答'}" for q in g["questions"] if res.get(q["id"]) != "same"]
+            form_ok = not notsame and set(res) == qids
+            if notsame:
+                reasons.append("像不像：" + "；".join(notsame))
+        elif key in required(design, ints):
+            form_ok = False
+            reasons.append("这间要比像不像，设计没写比对项")
+        out[key] = {"use_ok": use_ok, "form_ok": form_ok, "reasons": reasons}
+    if lay["canary"] == "unavailable":
+        problems.append("这一轮没有 canary（设计里没有同一 type、期望不同的两条比对项）：不可判")
+    elif any(not all(c) for c in canary):
+        problems.append("canary 答错（正确照片没答 same，或错配照片没答 diff）：这一轮的答案不是看图答的")
+    return out, problems
+
+
+def required(design, ints=None) -> set:
+    """Rooms that must carry likeness items: the first space of each room type in the level's piece order, every
+    space of a landmark structure, and every entry that says `must`."""
+    from ident import landmarks_of
+    ints = interiors(design) if ints is None else ints
+    order = list(design.spec.get("piece_order") or [])
+    marks = landmarks_of(design.spec)
+    seen, out = set(), set()
+    rank = {sid: i for i, sid in enumerate(order)}
+    spaces = {s[0]: s for s in design.spaces()}
+    for key in sorted(ints, key=lambda k: (rank.get(ints[k][1], 1e9), k)):
+        e, sid = ints[key]
+        kind = e.get("use_type") or spaces[key][6].get("kind")
+        if kind not in seen or sid in marks or e.get("must"):
+            out.add(key)
+        seen.add(kind)
+    return out
+
+
+def evaluate(level: int, round_name: str, design, visual) -> dict:
+    out = round_dir(level, round_name)
+    plan_p, handed = out / "plan.json", out / "handed"
+    ans_p = handed / "answers.json"
+    problems, stale = [], []
+    if not plan_p.exists():
+        return {"problems": [f"缺 {rel(plan_p)}：这一轮没出过题"], "stale": [], "rooms": {}}
+    pl = rd(plan_p)
+    if pl.get("schema") != SCHEMA_PLAN:
+        problems.append("plan.json 不是这一版的格式：重新出题")
+    if pl.get("visual_sha") != visual["visual_sha"]:
+        stale.append("画面变了（visual_sha 不同）：几何或可见材质改过")
+    if pl.get("design_sha") != _sha_json(review_projection(design)):
+        stale.append("设计里的 accept 或比对项改过")
+    want = poses(design)
+    for key, s in (pl.get("shots") or {}).items():
+        w = want.get(key)
+        if w is None or float(np.linalg.norm(np.subtract(s["pose"]["pos"], w["pos"]))) > POS_TOL_U \
+                or abs(_normalise(s["pose"]["yaw"] - w["yaw"])) > ANG_TOL_DEG:
+            stale.append(f"{key} 的机位和现在的设计对不上")
+    for key in set(want) - set(pl.get("shots") or {}):
+        stale.append(f"{key} 这一轮没审（新加的空间）")
+    files = sorted(p.relative_to(handed).as_posix() for p in handed.rglob("*") if p.is_file()) if handed.exists() else []
+    listed = pl.get("handed") or {}
+    for f in files:
+        if f == "answers.json":
+            continue
+        if f not in listed:
+            problems.append(f"handed/ 里多了题目以外的文件 {f}")
+        elif _sha(handed / f) != listed[f]:
+            problems.append(f"handed/{f} 出题后被改过")
+    for f in listed:
+        if f not in files:
+            problems.append(f"handed/{f} 不见了")
+    ws = words(design)
+    for f in files:
+        hit = leaks(f, ws)
+        if hit:
+            problems.append(f"handed/{f} 的名字里有房间名或用途词（{'、'.join(hit)}）")
+    if not ans_p.exists():
+        problems.append(f"缺 {rel(ans_p)}：答案还没收回")
+        return {"problems": problems, "stale": stale, "rooms": {}, "plan": pl}
+    try:
+        answers = rd(ans_p)
+    except (OSError, ValueError) as e:
+        problems.append(f"answers.json 读不出来：{e}")
+        return {"problems": problems, "stale": stale, "rooms": {}, "plan": pl}
+    if isinstance(answers, dict) and answers.get("round") != pl.get("round"):
+        problems.append("answers.json 的 round 不是这一轮")
+    hit = leaks(json.dumps(answers, ensure_ascii=False), {w for w in ws if re.fullmatch(r"[\x00-\x7f]+", w)})
+    if hit:
+        problems.append("answers.json 里出现了房间编号（" + "、".join(hit) + "）：答题的人知道这是哪一间")
+    rooms, p2 = judge(design, pl["seed"], answers)
+    problems += p2
+    for key, r in rooms.items():
+        tr = (pl.get("shots") or {}).get(key, {}).get("text_rays", 0)
+        r["view_ok"] = not tr
+        if tr:
+            r["reasons"].append(f"进门机位有 {tr} 条视线读得到字：认出来也可能是读出来的")
+    return {"problems": problems, "stale": stale, "rooms": rooms, "plan": pl}
+
+
+def room_ok(r) -> bool:
+    return bool(r.get("use_ok")) and r.get("form_ok") is not False and bool(r.get("view_ok"))
+
+
+def collect(level: int, round_name: str, design, md, visual: dict) -> int:
+    ev = evaluate(level, round_name, design, visual)
+    if ev["problems"] or ev["stale"]:
+        raise KitError("这一轮不能收：\n- " + "\n- ".join((ev["stale"] + ev["problems"])[:30]))
+    work = root() / "work" / f"L{level:02d}"
+    hist_p = work / "blind" / "history.json"
+    hist = rd(hist_p) if hist_p.exists() else {}
+    for key, r in ev["rooms"].items():
+        if not room_ok(r):
+            rows = hist.setdefault(key, [])
+            if visual["visual_sha"] not in rows:
+                rows.append(visual["visual_sha"])
+    wr(hist_p, hist)
+    wr(work / "interior-review.json", {"schema": SCHEMA_RECORD, "level": level, "round": round_name,
+                                       "visual_sha": visual["visual_sha"], "geom_sha": visual["geom_sha"]})
+    good = sum(1 for r in ev["rooms"].values() if room_ok(r))
+    print(f"室内盲审 {good}/{len(ev['rooms'])} 间过（Kit 从原始答案算的；kit verify 的 R4 每次重算）")
+    for key, r in sorted(ev["rooms"].items()):
+        if not room_ok(r):
+            print(f"  {key}：" + "；".join(r["reasons"][:4]))
+    return 0

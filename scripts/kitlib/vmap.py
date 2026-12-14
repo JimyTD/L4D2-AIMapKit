@@ -21,6 +21,7 @@ Geometry facts used here (checked on the installed game, 2026-11):
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import struct
@@ -798,6 +799,137 @@ def read_vmf_entities(path, issues, source):
     vmf = VMF.parse(tree)
     normalize_entities(vmf, issues, source)
     return vmf
+
+
+# ---------------------------------------------------------------- what a reviewer sees
+
+# entities whose keys change the picture (not the lighting lump: vrad rewrites that on every compile)
+VISUAL_CLASSES = ("prop_dynamic", "prop_dynamic_override", "prop_physics", "prop_physics_override", "prop_physics_multiplayer",
+                  "prop_door_rotating", "prop_door_rotating_checkpoint", "prop_static", "func_brush", "func_illusionary",
+                  "func_door", "func_door_rotating", "func_movelinear", "func_breakable", "func_wall", "func_wall_toggle",
+                  "infodecal", "env_sprite", "env_fog_controller", "env_sun", "shadow_control", "color_correction",
+                  "env_tonemap_controller", "light", "light_spot", "light_environment", "sky_camera", "point_spotlight")
+VISUAL_KEYS = ("model", "origin", "angles", "modelscale", "skin", "body", "rendercolor", "renderamt", "rendermode",
+               "renderfx", "fademindist", "fademaxdist", "fadescale", "disablereceiveshadows", "parentname", "sequence",
+               "defaultanim", "texture", "lowpriority", "startdisabled", "spawnflags", "fogenable", "fogstart", "fogend",
+               "fogcolor", "fogcolor2", "fogmaxdensity", "farz", "_light", "_lighthdr", "_ambient", "_inner_cone", "_cone",
+               "pitch", "style", "brightness", "scale", "filename", "maxweight", "fadeinduration", "rendercolor",
+               "suncolor", "material", "size", "color", "angle", "use_angles", "targetname")
+
+
+def _r(v, n=3):
+    """A value as plain JSON: vectors, angles, colours and flags too (srctools gives all of these)."""
+    if v is None or isinstance(v, (bool, str)):
+        return v
+    if isinstance(v, (int, float)):
+        return round(float(v), n)
+    if hasattr(v, "value") and isinstance(getattr(v, "value"), (int, float)):
+        return int(v.value)
+    try:
+        return [_r(x, n) for x in v]
+    except TypeError:
+        return str(v)
+
+
+def _vec(v):
+    return _r(v)
+
+
+def review_projection(bsp) -> dict:
+    """The parts of a compiled map that change what a screenshot shows, without what vrad and vvis rewrite.
+
+    Faces by plane, orientation, material and corners (no lightmap fields); static props by model, place, skin,
+    tint and scale (no lighting, leaves or lightmap coords); detail props; overlays; displacement vertices (the
+    DISPINFO / DISP_VERTS lumps read directly, srctools does not parse them); and the keys of the entities that
+    draw something or set fog, sun, lights or colour correction. A quick and a full compile of one VMF project the
+    same."""
+    import struct as st_
+    from srctools.bsp import BSP_LUMPS
+    faces = []
+    for f in bsp.faces:
+        ti = f.texinfo
+        pts = [_vec(e.a) for e in f.edges]
+        faces.append([_vec(f.plane.normal), _r(f.plane.dist), bool(f.same_dir_as_plane), int(f._dispinfo_ind),
+                      _r(f.vitamin_flags), ti.mat.lower() if ti is not None else "",
+                      [_vec(ti.s_off), _r(ti.s_shift), _vec(ti.t_off), _r(ti.t_shift)] if ti is not None else None, pts])
+    faces.sort(key=repr)
+    props = sorted([[p.model.lower(), _vec(p.origin), _vec(p.angles), int(p.skin), _r(p.tint),
+                     _r(p.scaling), _r(p.renderfx), _r(p.flags), _r(p.solidity)]
+                    for p in bsp.props], key=repr)
+    detail = []
+    for d in bsp.detail_props:
+        row = [type(d).__name__, _vec(d.origin), _vec(d.angles), _r(d.orientation)]
+        if hasattr(d, "model"):
+            row.append(str(d.model).lower())
+        if hasattr(d, "sprite_scale"):
+            row += [_r(d.sprite_scale), _r(d.dims_upper_left), _r(d.dims_lower_right),
+                    _r(d.texcoord_upper_left), _r(d.texcoord_lower_right)]
+        detail.append(row)
+    detail.sort(key=repr)
+    overlays = sorted([[o.texture.mat.lower() if o.texture else "", _vec(o.origin), _vec(o.normal), _vec(o.basis_u),
+                        _vec(o.basis_v_flipped) if hasattr(o, "basis_v_flipped") else None,
+                        [_r(o.u_min), _r(o.u_max), _r(o.v_min), _r(o.v_max)], [_vec(o.uv1), _vec(o.uv2), _vec(o.uv3), _vec(o.uv4)],
+                        int(o.render_order)] for o in bsp.overlays], key=repr)
+    di = bsp.lumps[BSP_LUMPS.DISPINFO].data
+    dv = bsp.lumps[BSP_LUMPS.DISP_VERTS].data
+    disp = []
+    for i in range(len(di) // 176):
+        sx, sy, sz, vs, _, pw = st_.unpack_from("<3fiii", di, i * 176)
+        n = (2 ** pw + 1) ** 2 if 0 <= pw <= 4 else 0
+        raw = dv[vs * 20:(vs + n) * 20]
+        disp.append([[_r(sx), _r(sy), _r(sz)], pw, hashlib.sha256(raw).hexdigest()])
+    disp.sort(key=repr)
+    ents = []
+    for e in bsp.ents.entities:
+        cls = e["classname"].lower()
+        if cls in VISUAL_CLASSES or cls.startswith("prop_"):
+            ents.append([cls] + [[k, str(e[k]).strip().lower()] for k in VISUAL_KEYS if e[k] not in ("", None)])
+    ents.sort(key=repr)
+    return {"faces": faces, "props": props, "detail": detail, "overlays": overlays, "disp": disp, "entities": ents}
+
+
+def _sha_json(v) -> str:
+    import json as _json
+    return hashlib.sha256(_json.dumps(v, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def material_shas(materials, read) -> tuple[dict, list]:
+    """{material: sha256 of its VMT text plus the VTF headers it names} and the materials that could not be read.
+
+    Only the first 1 KB of each VTF (size, format, version) and its last 64 KB (the top mip) go in: changing a
+    texture changes these, hashing whole files of hundreds of MB does not buy more."""
+    out, bad = {}, []
+    for m in sorted(set(materials)):
+        if not m or m.startswith("tools/"):
+            continue
+        vmt = read(f"materials/{m}.vmt")
+        if vmt is None:
+            bad.append(m)
+            continue
+        h = hashlib.sha256(vmt.replace(b"\r\n", b"\n"))
+        for tex in re.findall(rb'\$(?:basetexture2?|bumpmap|detail|envmapmask|blendmodulatetexture)"?\s+"?([^"\s]+)', vmt, re.I):
+            vtf = read(f"materials/{tex.decode('utf-8', 'ignore').lower().replace(chr(92), '/')}.vtf")
+            if vtf is None:
+                bad.append(f"{m} → {tex.decode('utf-8', 'ignore')}")
+                continue
+            h.update(vtf[:1024])
+            h.update(vtf[-65536:])
+        out[m] = h.hexdigest()
+    return out, bad
+
+
+def visual_sha(md) -> dict:
+    """{"geom_sha", "visual_sha", "unresolved"}: geom_sha is review_projection alone; visual_sha adds what the
+    materials it uses look like (VMT text, the textures' headers and top mips). A reviewed picture stays valid while
+    visual_sha stays the same: a full compile of the VMF that passed the quick one does not need a new review."""
+    proj = review_projection(md.bsp)
+    geom = _sha_json(proj)
+    mats = {f[5] for f in proj["faces"]} | {o[0] for o in proj["overlays"]}
+    for row in proj["entities"]:
+        if row[0] == "infodecal":
+            mats |= {v for k, v in row[1:] if k == "texture"}
+    shas, bad = material_shas(mats, md.content.read)
+    return {"geom_sha": geom, "visual_sha": _sha_json({"geom": geom, "materials": shas}), "unresolved": sorted(bad)}
 
 
 class MapData:
