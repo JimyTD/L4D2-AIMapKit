@@ -582,6 +582,40 @@ def status_checks(proj) -> int:
     expect("approve：前置齐时登记 D6", code == 0 and "已记录拍板" in out, out)
     _, out = kit(proj, "status")
     expect("status：D6 前置齐时显示齐", "D6 前置" in out and "齐" in out, out)
+    # S6：G10 要人工任务全验过、G9 已登记；G0 要 G0 的待决定项都定了
+    wd = proj / "work" / "L01"
+    wd.mkdir(parents=True, exist_ok=True)
+    todo = wd / "human-todo.json"
+    code, out = kit(proj, "approve", "L01/G10", "--note", "selftest")
+    expect("approve：缺人工任务清单时拒绝登记 G10", code != 0 and "human-todo.json" in out, out)
+    todo.write_text(json.dumps([{"id": "t1", "result": None}, {"id": "t2", "result": "PASS"}]), encoding="utf-8")
+    code, out = kit(proj, "approve", "L01/G10", "--note", "selftest")
+    expect("approve：还有没验的人工任务时拒绝登记 G10", code != 0 and "result 为 null" in out and "t1" in out, out)
+    todo.write_text(json.dumps([{"id": "t1", "result": "PASS"}]), encoding="utf-8")
+    code, out = kit(proj, "approve", "L01/G10", "--note", "selftest")
+    expect("approve：G9 没登记时拒绝登记 G10", code != 0 and "L01/G9 还没登记" in out, out)
+    import manage as manage_mod
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        os.environ["KIT_PROJECT"] = str(proj)
+        g9 = manage_mod._sha(manage_mod.units()["L01/G9"])
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+    edit(proj, "design/approvals.json", lambda d: d.__setitem__("L01/G9", {"sha": g9, "date": "2026-01-01", "note": "selftest"}))
+    code, out = kit(proj, "approve", "L01/G10", "--note", "selftest")
+    expect("approve：人工任务全验过、G9 已登记时登记 G10", code == 0 and "已记录拍板：L01/G10" in out, out)
+    art = proj / "standards" / "art.md"
+    art.write_text("# 美术规范（样例）\n", encoding="utf-8")
+    edit(proj, "standards/decisions.json", lambda d: d["items"].append({"id": "zz_g0_open", "value": None, "step": "G0"}))
+    code, out = kit(proj, "approve", "G0", "--note", "selftest")
+    expect("approve：G0 的待决定项没定时拒绝登记 G0", code != 0 and "zz_g0_open" in out, out)
+    edit(proj, "standards/decisions.json", lambda d: d.__setitem__("items", [i for i in d["items"] if i["id"] != "zz_g0_open"]))
+    code, out = kit(proj, "approve", "G0", "--note", "selftest")
+    expect("approve：G0 待决定项都定了时登记 G0", code == 0 and "已记录拍板：G0" in out, out)
+    art.unlink()
     return bad
 
 
@@ -1037,6 +1071,30 @@ def interior_review_checks() -> int:
                  d["rooms"][0]["images"][0], "1" * 64))
         once("少一间：报", "没有室内盲审记录",
              lambda d: d["rooms"].pop())
+        # S6：G 单元登记前要在当前地图上重跑过 kit verify，而且是完整编译、全过
+        write_interior_review(proj, bsp)
+        wd = proj / "work" / "L01"
+        (wd / "gaps.json").write_text("[]", encoding="utf-8")
+        (wd / "verify.json").unlink(missing_ok=True)
+        code, out = kit(proj, "approve", "L01/G4", "--note", "selftest")
+        ok = code != 0 and "kit verify 没在当前地图上跑过" in out
+        print(("OK   " if ok else "FAIL ") + "approve：没跑过 kit verify 时拒绝登记 G4" + ("" if ok else f"\n{out[-600:]}"))
+        bad += 0 if ok else 1
+        (wd / "verify.json").write_text(json.dumps({"passed": True, "coverage_complete": True, "technical_passed": True}),
+                                        encoding="utf-8")
+        code, out = kit(proj, "approve", "L01/G4", "--note", "selftest")
+        ok = code != 0 and "快速档" in out and "已记录拍板" not in out
+        print(("OK   " if ok else "FAIL ") + "approve：verify.json 被改成全过也不认，按重跑结果拒绝快速档地图的 G4"
+              + ("" if ok else f"\n{out[-600:]}"))
+        bad += 0 if ok else 1
+        code, out = kit(proj, "approve", "L01/G9", "--note", "selftest")
+        ok = code != 0 and "parts.json" in out
+        print(("OK   " if ok else "FAIL ") + "approve：缺交付构件记录时拒绝登记 G9" + ("" if ok else f"\n{out[-600:]}"))
+        bad += 0 if ok else 1
+        _, out = kit(proj, "status")
+        ok = "L01 G9 拍板" in out and "parts.json" in out
+        print(("OK   " if ok else "FAIL ") + "status：G9 行列出缺的交付记录" + ("" if ok else f"\n{out[-800:]}"))
+        bad += 0 if ok else 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return bad

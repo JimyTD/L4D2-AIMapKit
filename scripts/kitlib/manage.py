@@ -153,7 +153,23 @@ def units() -> dict:
                 parts = [f] + [ld / kind / p for p in rd(f).get("parts", [])]
                 u[f"{L}/{kind}/{f.stem}"] = parts
         u[f"{L}/D6"] = [ld / "spec.json"]
+        if (ld / "spec.json").exists():
+            wd = r / "work" / L
+            bsp = _level_bsp(L)
+            u[f"{L}/G4"] = [wd / "gaps.json"] + bsp
+            u[f"{L}/G9"] = [wd / "delivered" / "parts.json"] + bsp
+            u[f"{L}/G10"] = [wd / "human-todo.json"]
+    if (r / "standards" / "art.md").exists():
+        u["G0"] = [r / "standards" / "art.md"]
     return u
+
+
+def _level_bsp(L: str) -> list:
+    """The level's one map under build/L<nn>/ (same pick as kit verify); [] when there is none or several."""
+    cands = sorted((root() / "build" / L).glob("*.bsp"))
+    named = [p for p in cands if re.search(rf"c\d+m{_level_no(L)}$", p.stem)]
+    cands = named or cands
+    return cands if len(cands) == 1 else []
 
 
 def approvals() -> dict:
@@ -208,6 +224,62 @@ def d6_blockers(ld: Path) -> list:
     return out
 
 
+def g_blockers(unit: str, deep: bool = True) -> list:
+    """G 单元能不能登记，返回没过的理由。deep=True 时在内存里重跑 kit verify（不读可改的 verify.json）；
+    kit status 用 deep=False，只看文件在不在、新不新。"""
+    r = root()
+    if unit == "G0":
+        open_ = [i["id"] for i in rd(r / "standards" / "decisions.json")["items"] if i.get("value") is None and i.get("step") == "G0"]
+        return [f"待决定项还没定：{', '.join(open_)}"] if open_ else []
+    L, step = unit.split("/")
+    wd = r / "work" / L
+    bsp = _level_bsp(L)
+    out = []
+    if step == "G10":
+        p = wd / "human-todo.json"
+        if not p.exists():
+            return ["缺 work/" + L + "/human-todo.json：人工任务清单没写"]
+        try:
+            todo = rd(p)
+        except (OSError, ValueError):
+            return ["human-todo.json 读不了"]
+        items = todo.get("items", []) if isinstance(todo, dict) else todo
+        if not isinstance(items, list) or not items:
+            out.append("human-todo.json 里没有任务")
+        else:
+            open_ = [str(x.get("id", "?")) for x in items if isinstance(x, dict) and x.get("result") is None]
+            if open_:
+                out.append(f"human-todo.json 还有 {len(open_)} 项没验（result 为 null）：{', '.join(open_[:8])}")
+        if approval_state(f"{L}/G9", units().get(f"{L}/G9", [])) != "已拍板":
+            out.append(f"{L}/G9 还没登记，或登记后地图又改过")
+        return out
+    if not bsp:
+        return [f"build/{L}/ 里没有唯一的一张 BSP"]
+    if step == "G4" and not (wd / "gaps.json").exists():
+        out.append(f"缺 work/{L}/gaps.json（没有缺口也写空表 []）")
+    if step == "G9" and not (wd / "delivered" / "parts.json").exists():
+        out.append(f"缺 work/{L}/delivered/parts.json：交付构件记录没写")
+    vj = wd / "verify.json"
+    if not vj.exists() or vj.stat().st_mtime < bsp[0].stat().st_mtime:
+        out.append(f"kit verify 没在当前地图上跑过：跑 kit verify {_level_no(L)} --step {step} --build full")
+    if out or not deep:
+        return out
+    import verify
+    res = verify.recompute(_level_no(L), step, bsp[0])
+    if res.get("ident_gate"):
+        return ["要素表没做齐：" + "；".join(res["ident_gate"][:5])]
+    if res["build"]["mode"] != "full":
+        out.append("这张地图是快速档编译的：完整编译后再登记")
+    if not res["passed"]:
+        out.append(f"kit verify 到 {step} 有 {res['fail']} 条错误：" + "；".join(f"{f['check']} {f['what'][:60]}" for f in res["findings"]
+                                                                     if f["severity"] == "FAIL")[:400])
+    if res["pending_full"]:
+        out.append("还有待完整编译的项：" + "、".join(res["pending_full"]))
+    if step == "G9" and not res["coverage_complete"]:
+        out.append("静态覆盖没完成：" + "、".join(res["static_uncovered"]))
+    return out
+
+
 def approve(names, note: str) -> int:
     u = units()
     names = [names] if isinstance(names, str) else list(names)
@@ -231,6 +303,10 @@ def approve(names, note: str) -> int:
         if re.fullmatch(r"L\d+/D6", unit):
             ld = root() / "design" / "detail" / unit.split("/")[0]
             why = d6_blockers(ld)
+            if why:
+                blocked.append((unit, why))
+        elif re.fullmatch(r"G0|L\d+/G(4|9|10)", unit):
+            why = g_blockers(unit)
             if why:
                 blocked.append((unit, why))
     if blocked:
@@ -733,6 +809,20 @@ def status() -> int:
         gaps_msg = _gaps_state(ld)
         if gaps_msg:
             rows.append((f"    {L} 生成线缺口", gaps_msg))
+        for step in ("G4", "G9", "G10"):
+            unit = f"{L}/{step}"
+            if unit not in u:
+                continue
+            st = approval_state(unit, u[unit])
+            if st == "已拍板":
+                rows.append((f"{L} {step} 拍板", st))
+                continue
+            blk = g_blockers(unit, deep=False)
+            rows.append((f"{L} {step} 拍板", st + ("；前置齐（登记时重跑 kit verify）" if not blk else "；缺：" + "；".join(blk))))
+    if "G0" in units():
+        st = approval_state("G0", units()["G0"])
+        blk = [] if st == "已拍板" else g_blockers("G0")
+        rows.append(("G0 美术规范", st + ("；缺：" + "；".join(blk) if blk else "")))
     pm = r / "PROJECT.md"
     for step, state in rows:
         print(f"{step:<22} {state}")

@@ -22,7 +22,7 @@ G3–G7 的产物；美术规范、G5 的外观规则 `work/style.json`；gaps.j
 
 ## 拍板登记
 
-负责人说可以后，只问一句“要不要发布这一版”（发布是负责人主动要的独立流程，见 [release.md](../release.md)；负责人不说发布就不打包）。然后在 `design/REVIEW-LOG.md` 末尾追加一行固定格式：`- [拍板] <单元> <日期> sha:<指纹>：<原话摘要>`。单元写 G0、L<nn>/G4、L<nn>/G9、L<nn>/G10；指纹取这次拍板对象内容的 sha256 前 16 位：G0 取 standards/art.md，G4 取 work/L<nn>/gaps.json，G9 取 work/L<nn>/delivered/parts.json，G10 取 work/L<nn>/human-todo.json。生成线日志引用这一行；stamps 读最后一条同名的行，指纹对不上就当作拍板后又改过。`kit approve` 支持 G 单元之后，改为跑 `kit approve`。
+负责人说可以后，只问一句“要不要发布这一版”（发布是负责人主动要的独立流程，见 [release.md](../release.md)；负责人不说发布就不打包）。然后在 `design/REVIEW-LOG.md` 末尾追加一行固定格式：`- [拍板] <单元> <日期> sha:<指纹>：<原话摘要>`。单元写 G0、L<nn>/G4、L<nn>/G9、L<nn>/G10；指纹取这次拍板对象内容的 sha256 前 16 位：G0 取 standards/art.md，G4 取 work/L<nn>/gaps.json，G9 取 work/L<nn>/delivered/parts.json，G10 取 work/L<nn>/human-todo.json。生成线日志引用这一行；stamps 读最后一条同名的行，指纹对不上就当作拍板后又改过。写完再跑 `kit approve <单元>`：它在内存里对当前地图重跑 kit verify（不读 verify.json），不过就拒绝登记——G4 要完整编译、到 G4 全过、没有待完整编译项，并有 gaps.json；G9 另要静态覆盖完成并有 delivered/parts.json；G10 要 human-todo.json 没有 result 为 null 的项且 G9 已登记；G0 要 step 为 G0 的待决定项都定了。`kit status` 逐关列出这几个单元缺什么。
 
 ## 产物
 
