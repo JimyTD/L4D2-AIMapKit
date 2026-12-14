@@ -4159,8 +4159,31 @@ def find_files(level, a):
 
 
 def run(level, a) -> int:
+    c, ctx = _prepare(level, a)
+    if c is None:
+        return ctx
+    _run_checks(c, *ctx)
+    return write(c, level, c.step, ctx[2], c.bsp_p, c.vmf_p, c.log_p, a, time.time() - c.t0)
+
+
+def recompute(level, step="G9", bsp=None, build=None):
+    """Re-run verify in memory and return the result dict; nothing on disk changes.
+
+    approve() uses this instead of reading verify.json, which anyone can edit."""
+    from types import SimpleNamespace
+    a = SimpleNamespace(bsp=str(bsp) if bsp else None, vmf=None, log=None, generator=None, set=None, step=step,
+                        out=None, only=None, build=build)
+    c, ctx = _prepare(level, a, quiet=True)
+    if c is None:
+        return ctx
+    _run_checks(c, *ctx)
+    return report(c, level, c.step, ctx[2], c.bsp_p, c.vmf_p, c.log_p, a, time.time() - c.t0)
+
+
+def _prepare(level, a, quiet=False):
+    """Shared set-up of run() and recompute(): (ctx, (md, log_text, groups, design)), or (None, result) when the
+    element gate stops it (run gets an exit code, recompute the gate dict)."""
     import vdesign
-    import vlogic
     import vmap
     vmap.need_srctools()
     t0 = time.time()
@@ -4181,6 +4204,8 @@ def run(level, a) -> int:
         except ValueError:
             over[k] = v
     c = Ctx(level, bsp, vmf, log, over, gen)
+    c.spec, c.spec_p, c.el_p = spec, spec_p, el_p
+    c.bsp_p, c.vmf_p, c.log_p, c.t0 = bsp, vmf, log, t0
     step = (a.step or "G9").upper()
     c.step = step
     c.out_dir = Path(a.out).resolve() if a.out else root() / "work" / f"L{level:02d}"
@@ -4198,11 +4223,13 @@ def run(level, a) -> int:
     import ident as ident_mod
     short = ident_mod.gate(level, vmf, step)
     if short:
-        c.out_dir.mkdir(parents=True, exist_ok=True)
         out = {"schema": "kit.verify/2.0", "level": level, "step": step, "groups": groups,
                "map": {"bsp": rel(bsp), "vmf": rel(vmf)}, "kit": kit_version(), "passed": False, "coverage_complete": False,
                "technical_passed": False, "fail": len(short), "warn": 0, "checks": [], "findings": [],
                "static_uncovered": [], "pending_full": [], "ident_gate": short}
+        if quiet:
+            return None, out
+        c.out_dir.mkdir(parents=True, exist_ok=True)
         wr(c.out_dir / "verify.json", out)
         (c.out_dir / "VERIFY.md").write_text("\n".join([f"# kit verify L{level:02d}（到 {step}）", "",
                                                         "没跑技术检查：要素表还没做齐。先补完、跑 kit ident 通过，再编译、再跑 kit verify。", ""]
@@ -4210,7 +4237,7 @@ def run(level, a) -> int:
         print(f"kit verify L{level:02d}：要素表还没做齐，技术检查没跑")
         for x in short:
             print("  " + x)
-        return 1
+        return None, 1
     md = vmap.MapData(bsp)
     c.md = md
     log_text = log.read_text(encoding="utf-8", errors="ignore") if log.exists() else ""
@@ -4221,8 +4248,15 @@ def run(level, a) -> int:
         c.build, c.build_from = a.build, "--build"
     else:
         c.build, c.build_from = mode, "日志"
+    return c, (md, log_text, groups, design)
+
+
+def _run_checks(c, md, log_text, groups, design):
+    """Every check for these groups, in order. Nothing is written here: run() and recompute() share it."""
+    import vlogic
+    import vmap
     if "fresh" in groups:
-        check_fresh(c, md, [spec_p, el_p, root() / "standards" / "decisions.json"], spec)
+        check_fresh(c, md, [c.spec_p, c.el_p, root() / "standards" / "decisions.json"], c.spec)
     runs = check_compile(c, md, log_text, design) if "compile" in groups else vmap.last_runs(log_text)
     if "geometry" in groups:
         check_geometry(c, md, design)
@@ -4277,7 +4311,6 @@ def run(level, a) -> int:
         check_light(c, md, design, runs)
     if "vis" in groups:
         check_vis(c, md, runs)
-    return write(c, level, step, groups, bsp, vmf, log, a, time.time() - t0)
 
 
 def plain(x):
@@ -4301,7 +4334,8 @@ def kit_version():
         return ""
 
 
-def write(c, level, step, groups, bsp, vmf, log, a, secs):
+def report(c, level, step, groups, bsp, vmf, log, a, secs):
+    """The verify result for these groups, as one dict. Writes nothing: run() persists it, approve() reads it."""
     import checkcontract
     rep = c.rep
     encoding = getattr(getattr(c, "md", None), "entity_encoding", [])
@@ -4347,6 +4381,14 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
         **({"ident": c.ident} if hasattr(c, "ident") else {}),
         "entity_encoding": encoding,
     })
+    return out
+
+
+def write(c, level, step, groups, bsp, vmf, log, a, secs):
+    out = report(c, level, step, groups, bsp, vmf, log, a, secs)
+    passed, uncovered = out["passed"], out["static_uncovered"]
+    n_fail, n_warn, pending, checks = out["fail"], out["warn"], out["pending_full"], out["checks"]
+    encoding = out["entity_encoding"]
     od = c.out_dir
     if hasattr(c, "object_facts"):
         import capabilities
@@ -4357,9 +4399,9 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
     if c.build == "quick":
         wr(od / "verify-quick.json", out)
     (od / "VERIFY.md").write_text(markdown(out), encoding="utf-8")
-    print(f"kit verify L{level:02d}（到 {step}，{'快速档' if c.build == 'quick' else '完整编译'}）：{'静态核验通过，运行待验' if passed else f'{len(fails)} 条错误'}"
+    print(f"kit verify L{level:02d}（到 {step}，{'快速档' if c.build == 'quick' else '完整编译'}）：{'静态核验通过，运行待验' if passed else f'{n_fail} 条错误'}"
           + (f"，{len(uncovered)} 项静态未覆盖（覆盖未完成）" if uncovered else "")
-          + (f"，{len(warns)} 条提醒" if warns else "") + (f"，待完整编译 {'、'.join(sorted(pending))}" if pending else "")
+          + (f"，{n_warn} 条提醒" if n_warn else "") + (f"，待完整编译 {'、'.join(sorted(pending))}" if pending else "")
           + f"；{rel(od / 'verify.json')}、{rel(od / 'VERIFY.md')}（{secs:.0f} 秒）")
     for ch in checks:
         if ch["id"] in pending:
@@ -4368,8 +4410,8 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
         elif ch["fail"] or ch["warn"] or ch["state"] in ("unsupported", "pending_runtime") or "-v" in sys.argv:
             print(f"  {ch['state'].upper()} {ch['id']} {ch['title']}：查了 {ch['checked']}，错 {ch['fail']}" + (f"，提醒 {ch['warn']}" if ch["warn"] else "")
                   + ("；" + "；".join(r["reason"] for r in ch["reasons"][:3]) if ch["reasons"] else ""))
-    if rep.provisional:
-        print("  待补的待决定项（用了 Kit 起始值）：" + "、".join(sorted(rep.provisional)))
+    if out["provisional"]:
+        print("  待补的待决定项（用了 Kit 起始值）：" + "、".join(sorted(out["provisional"])))
     return 0 if passed else 1
 
 
