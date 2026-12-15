@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 from shapely.geometry import LineString, Point, Polygon
-from shapely.ops import polygonize, unary_union
+from shapely.ops import polygonize, triangulate, unary_union
 
 from project import KitError, geo_conf, root
 
@@ -101,11 +101,11 @@ class World:
         return unary_union(geoms).bounds if geoms else (-100, -100, 100, 100)
 
 
-def _polys(lines):
-    return [p for p in polygonize(unary_union(lines)) if p.area > 1.0]
+def _polys(lines, min_area=1.0):
+    return [p for p in polygonize(unary_union(lines)) if p.area > min_area]
 
 
-def _relation(members, ways, nodes):
+def _relation(members, ways, nodes, min_hole_area=1.0):
     outers, inners = [], []
     for kind, ref, role in members:
         if kind != "way" or ref not in ways:
@@ -120,7 +120,7 @@ def _relation(members, ways, nodes):
         return None
     shape = unary_union(op)
     if inners:
-        ip = _polys(inners)
+        ip = _polys(inners, min_area=min_hole_area)
         if ip:
             shape = shape.difference(unary_union(ip))
     return None if shape.is_empty else shape
@@ -128,6 +128,31 @@ def _relation(members, ways, nodes):
 
 def _green(tags):
     return any(tags.get(k) == v for k, v in GREEN_TAGS)
+
+
+def footprint_fields(poly, outer_key="footprint_m", digits=3):
+    """Project metres. Keep the existing outer-ring field and order for old consumers."""
+    def ring(coords):
+        return [[round(x, digits), round(y, digits)] for x, y in coords]
+
+    result = {outer_key: ring(poly.exterior.coords)}
+    if poly.interiors:
+        result["holes_m"] = [ring(r.coords) for r in poly.interiors]
+    return result
+
+
+def solid_parts(poly):
+    """Yield hole-free polygons for legacy outputs that take a list of filled rings."""
+    if not poly.interiors:
+        yield poly
+        return
+    # All ring vertices participate, so a triangle cannot enclose a hole. Clip triangles
+    # against the solid to retain concave boundaries and discard pieces inside courtyards.
+    for triangle in triangulate(poly):
+        clipped = triangle.intersection(poly)
+        for part in getattr(clipped, "geoms", [clipped]):
+            if part.geom_type == "Polygon" and not part.is_empty:
+                yield part
 
 
 def _load_osm(raw) -> World:
@@ -158,6 +183,7 @@ def _load_osm(raw) -> World:
             w.roads.append(Feature(ref, tags, LineString(pts)))
         if tags.get("barrier") in {"wall", "fence"}:
             w.walls.append(Feature(ref, tags, LineString(pts)))
+    outer_members = set()
     for rid, (members, tags) in rels.items():
         if tags.get("type") != "multipolygon":
             continue
@@ -165,9 +191,12 @@ def _load_osm(raw) -> World:
         kind = ("buildings" if "building" in tags else "water" if tags.get("natural") == "water" else
                 "green" if _green(tags) else "pitches" if tags.get("leisure") in {"pitch", "track", "stadium"} else None)
         if kind:
-            g = _relation(members, ways, nodes)
+            g = _relation(members, ways, nodes, min_hole_area=0.0 if kind == "buildings" else 1.0)
             if g is not None:
                 getattr(w, kind).append(Feature(ref, tags, g))
+                if kind == "buildings":
+                    outer_members.update(f"way/{wid}" for typ, wid, role in members
+                                         if typ == "way" and role in ("", "outer"))
         if ref == bid and kind is None:
             g = _relation(members, ways, nodes)
             if g is not None:
@@ -178,7 +207,7 @@ def _load_osm(raw) -> World:
     # outlines carved from multipolygon relations often also exist as plain unnamed ways
     rel = [b for b in w.buildings if b.id.startswith("relation/")]
     w.buildings = [b for b in w.buildings if not (b.id.startswith("way/") and not b.name
-                                                  and any(r.geom.buffer(0.5).contains(b.geom) for r in rel))]
+                                                  and (b.id in outer_members or any(r.geom.buffer(0.5).contains(b.geom) for r in rel)))]
     return w
 
 
@@ -188,7 +217,9 @@ def _load_world(d) -> World:
         tags = {"name": b.get("name", "")}
         if b.get("levels"):
             tags["building:levels"] = str(b["levels"])
-        w.buildings.append(Feature(b["id"], tags, Polygon(b["poly"]).buffer(0)))
+        part = b["poly"]
+        shape = Polygon(part["shell"], part.get("holes")) if isinstance(part, dict) else Polygon(part)
+        w.buildings.append(Feature(b["id"], tags, shape.buffer(0)))
     for r in d.get("roads", []):
         w.roads.append(Feature(r["id"], {"highway": r.get("highway", "residential"), "name": r.get("name", "")}, LineString(r["line"])))
     for k in ("water", "green", "pitches"):

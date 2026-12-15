@@ -68,7 +68,8 @@ const DC={open:'#22a06b',event_open:'#2b7fd9',locked:'#f08c00',blocked:'#e03131'
 const DN={open:'开着',event_open:'事件后打开',locked:'锁着',blocked:'封死'};
 const f=D.frame,a=f.u_angle_deg*Math.PI/180,ux=[Math.cos(a),Math.sin(a)],vx=[-Math.sin(a),Math.cos(a)];
 const W=(u,v)=>[f.origin[0]+ux[0]*u+vx[0]*v,f.origin[1]+ux[1]*u+vx[1]*v];
-const ext=D.shell.edges.map(s=>W(...s.from_m));
+const shells=[D.shell,...(D.shell.tiers||[])];
+const ext=shells.flatMap(sh=>sh.edges.map(s=>W(...s.from_m)));
 const xs=ext.map(p=>p[0]),ys=ext.map(p=>p[1]);
 const pad=6,minx=Math.min(...xs)-pad,maxx=Math.max(...xs)+pad,miny=Math.min(...ys)-pad,maxy=Math.max(...ys)+pad;
 const P=(x,y)=>[x-minx,maxy-y];
@@ -119,7 +120,10 @@ function draw(){
  svg.innerHTML='';
  const fl=D.floors.find(x=>x.level===level),sat=document.getElementById('tSat').checked;
  if(sat)el('image',{href:SAT,x:0,y:0,width:maxx-minx,height:maxy-miny,preserveAspectRatio:'none'});
- el('polygon',{points:poly(ext),fill:sat?'none':'#f6f8fa',stroke:sat?'#ff4d4f':'#1f2328','stroke-width':.25});
+ const sh=shells.find(s=>(s.levels||[]).includes(level))||D.shell;
+ const rings=[sh.edges.map(e=>e.from_m),...(sh.holes_m||[])];
+ const d=rings.map(r=>'M'+poly(r.map(p=>W(...p)))+'Z').join(' ');
+ el('path',{d,'fill-rule':'evenodd',fill:sat?'none':'#f6f8fa',stroke:sat?'#ff4d4f':'#1f2328','stroke-width':.25});
  const byGrade=document.getElementById('tGrade').checked,coreIds=new Set(D.cores.map(c=>c.id));
  for(const s of fl.spaces)for(const shape of (s.poly_m?[s.poly_m.map(q=>W(...q))]:s.rects_m.map(rectPts))){
    const fill=byGrade?(GC[s.src&&s.src.grade]||'#ccc'):KF[s.kind];
@@ -141,12 +145,12 @@ function draw(){
  for(const c of fl.closed_doors||[]){const [p,q]=c.segment_m.map(x=>P(...W(...x)));
    const e=el('line',{x1:p[0],y1:p[1],x2:q[0],y2:q[1],stroke:'#8c959f','stroke-width':.3,class:'dr'+(sel===c.id?' sel':'')});
    e.onclick=()=>show('closed',c);el('title',{},e).textContent=c.id+' 关着的门（后面不建）';}
- if(document.getElementById('tShell').checked){for(const o of D.shell.openings.filter(o=>o.level===level)){
+ if(document.getElementById('tShell').checked){for(const o of sh.openings.filter(o=>o.level===level)){
    const c=W(...[0,0]);const x=o.center_m,dx=o.dir;const w=(o.type==='balcony'?o.w_m:(o.w_m||1))/2;
    const a=[x[0]-dx[0]*w,x[1]-dx[1]*w],b=[x[0]+dx[0]*w,x[1]+dx[1]*w];
    const [p,q]=[P(...W(...a)),P(...W(...b))];
    el('line',{x1:p[0],y1:p[1],x2:q[0],y2:q[1],stroke:o.type==='balcony'?'#4dabf7':'#adb5bd','stroke-width':.35}).style.pointerEvents='none';}
-  for(const e of D.shell.entrances.filter(e=>e.level===level)){const ed=D.shell.edges[e.edge],L=ed.len_m,d=[(ed.to_m[0]-ed.from_m[0])/L,(ed.to_m[1]-ed.from_m[1])/L];
+  for(const e of sh.entrances.filter(e=>e.level===level)){const ed=sh.edges[e.edge],L=ed.len_m,d=[(ed.to_m[0]-ed.from_m[0])/L,(ed.to_m[1]-ed.from_m[1])/L];
    const m=[ed.from_m[0]+d[0]*e.s,ed.from_m[1]+d[1]*e.s],a=[m[0]-d[0]*e.w_m/2,m[1]-d[1]*e.w_m/2],b=[m[0]+d[0]*e.w_m/2,m[1]+d[1]*e.w_m/2];
    const [p,q]=[P(...W(...a)),P(...W(...b))];el('line',{x1:p[0],y1:p[1],x2:q[0],y2:q[1],stroke:'#e03131','stroke-width':.6}).style.pointerEvents='none';}}
  if(document.getElementById('tFix').checked)for(const f of D.fixtures.filter(f=>f.level===level)){const L=f.size_m[0],Wd=f.size_m[1],a=f.yaw_deg*Math.PI/180,[cx,cy]=f.at_m;

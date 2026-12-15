@@ -481,6 +481,10 @@ def check_level(ok, spec, dec):
 
 # ---------------------------------------------------------------- 扇区账表（A20）
 
+def _building_footprint(st):
+    return Polygon(st["footprint_m"], st.get("holes_m"))
+
+
 def _viewpoints(spec, every):
     """视点：路线每 every 米、每个事件、每个可进入结构体、每个开放区形心。与 N3b 的 Kit 固定视点同一套算法。"""
     out = []
@@ -504,7 +508,7 @@ def _viewpoints(spec, every):
             continue
         fp = st["data"].get("footprint_m")
         if fp:
-            c = Polygon(fp).centroid
+            c = _building_footprint(st["data"]).centroid
             out.append((st["id"], (c.x, c.y)))
     return out
 
@@ -534,7 +538,7 @@ def _expect_rows(spec, at, sectors_n, dec):
             for st in data.get("structures") or []:
                 if not st.get("footprint_m"):
                     continue
-                p = Polygon(st["footprint_m"])
+                p = _building_footprint(st)
                 if p.distance(Point(x, y)) < 2.0:
                     continue  # 站在它门口：它自己就是脚下的东西，不算“这个方向看得到”
                 az = math.degrees(math.atan2(p.centroid.y - y, p.centroid.x - x)) % 360
@@ -880,7 +884,7 @@ def samples(md, design, dec):
 
     def by_design():
         """只按设计坐标取点，不读地图几何。"""
-        holes = [Polygon(st["footprint_m"]).buffer(0.2) for a in design.areas.values()
+        holes = [_building_footprint(st).buffer(0.2) for a in design.areas.values()
                  for st in a["data"].get("structures") or [] if st.get("grade") == "可进入" and st.get("footprint_m")]
         open_site = site.difference(unary_union(holes)) if holes else site
         step = float(val(dec, "scene_ray_step_m"))
@@ -900,7 +904,7 @@ def samples(md, design, dec):
     for a in design.areas.values():
         for st in a["data"].get("structures") or []:
             if st.get("grade") == "可进入" and st.get("footprint_m"):
-                holes.append(Polygon(st["footprint_m"]).buffer(0.2))
+                holes.append(_building_footprint(st).buffer(0.2))
     open_site = site.difference(unary_union(holes)) if holes else site
     cand, minx, miny, maxx, maxy = [], *open_site.bounds
     y = miny + step_m / 2
@@ -984,7 +988,7 @@ def _registry_design(design):
                             "declared_h": None, "declared_area": 0.0, "facade": st.get("facade"),
                             "type": "building", "no_footprint": True})
                 continue
-            p = valid_poly(Polygon(fp))
+            p = valid_poly(_building_footprint(st))
             if p.is_empty:
                 continue
             key = ("structure", st.get("outline") or st.get("name"))

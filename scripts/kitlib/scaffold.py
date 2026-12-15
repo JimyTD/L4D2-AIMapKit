@@ -81,7 +81,7 @@ def boundary_segments(area, world, overrides=(), default=None, tol=0.6):
                 seg = {k: v for k, v in ov.items() if k != "line"}
                 break
         if seg is None:
-            hit = next((bl for bl in blds if ln.difference(bl.geom.exterior.buffer(tol)).length < 0.3), None)
+            hit = next((bl for bl in blds if ln.difference(bl.geom.boundary.buffer(tol)).length < 0.3), None)
             if hit is not None:
                 seg = {"kind": "building", "ref": hit.id, "view": f"{hit.name or hit.id} 的外墙", "src": "@face"}
             else:

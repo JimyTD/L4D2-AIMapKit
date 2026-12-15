@@ -52,6 +52,8 @@
 | `entrances` | 出入口：`{"id", "edge", "level", "s", "w_m", "h_m", "steps": {"count", "riser_m"}, "door": 内部门 id, "to", "src"}`。没有内部的出入口写 `"state": "locked"` |
 | `tiers` | 可选：退台/分段外轮廓列表 `[{"id", "outline", "levels": [...], "parapet_m", "facades", "entrances", "roof_boxes"}]`。`levels` 互不重叠；主 `outline` 与主 `shell` 负责其余楼层，内部空间/外墙门按各自楼层轮廓核验 |
 
+搭建数据的 `shell.edges` 按原外环编号，门窗仍用这些边号。原建筑有内院时，`shell.holes_m` 给出全部闭合内环，坐标与 `edges[].from_m` 同为楼壳局部米。生成墙体、楼板、屋面或判断实体占地时，用外环扣除全部内环。各 `tier` 使用自身的 `edges` 和 `holes_m`。无内环时省略 `holes_m`，旧数据按单环读取。
+
 外壳开口怎么做由脚本推出，写进搭建数据的 `access` 字段：`walk` 表示挖开，后面是能走的阳台；`view` 表示挖开装玻璃，后面有内部空间；`none` 表示画在立面贴图上、不挖。这个字段不手写，要改就改内部空间。
 
 ## 竖向通道 `cores`

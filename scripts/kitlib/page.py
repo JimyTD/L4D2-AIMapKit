@@ -17,7 +17,7 @@ from shapely.affinity import translate
 from shapely.ops import unary_union
 
 import imagery
-from geo import load
+from geo import footprint_fields, load
 from project import KIT, decision_items, plan_level, root
 from structure import layout_shift, level_frame, load_spec
 
@@ -71,7 +71,7 @@ def main(level_dir: Path):
             if shifts[pid] != (0, 0):
                 geo = translate(geo, *shifts[pid])
             buildings.append({"id": pid, "name": spec["name"], "short": short(spec["name"], pre), "grade": spec.get("grade", "可进入"),
-                              "poly": [[round(x, 2), round(y, 2)] for x, y in geo.exterior.coords],
+                              **footprint_fields(geo, "poly", 2),
                               "c": [round(geo.representative_point().x, 2), round(geo.representative_point().y, 2)], "page": True, "check": c})
             graded[spec["outline"]] = True
             for t in spec.get("shell", {}).get("tiers", []):
@@ -83,7 +83,7 @@ def main(level_dir: Path):
                     graded[tout] = True
                     buildings.append({"id": f"{pid}:{t.get('id', tout)}", "name": f"{spec['name']}（{t.get('id', '基座')}）",
                                       "short": short(spec["name"], pre), "grade": spec.get("grade", "可进入"),
-                                      "poly": [[round(x, 2), round(y, 2)] for x, y in tgeo.exterior.coords],
+                                      **footprint_fields(tgeo, "poly", 2),
                                       "c": [round(tgeo.representative_point().x, 2), round(tgeo.representative_point().y, 2)],
                                       "page": True, "check": c})
             for e in spec.get("interiors", []):
@@ -114,7 +114,7 @@ def main(level_dir: Path):
                     continue
                 graded[g["outline"]] = True
                 buildings.append({"id": "far:" + g["outline"], "name": g.get("name", g["outline"]), "short": short(g.get("name", ""), pre), "grade": g["grade"],
-                                  "poly": [[round(x, 2), round(y, 2)] for x, y in geo.exterior.coords],
+                                  **footprint_fields(geo, "poly", 2),
                                   "c": [round(geo.representative_point().x, 2), round(geo.representative_point().y, 2)], "page": False})
             for o in spec.get("objects", []):
                 add_object(objects, items, pid, o, o["at"], f"{spec['title'].split('（')[0]}")
@@ -136,7 +136,7 @@ def main(level_dir: Path):
                 trig.setdefault(ev, []).append({"key": "", "owner": f[0], "label": f"穿过通道 {p['id']}"})
     ev_rows = [{**e, "egg": bool(e.get("easter_egg")), "trig": trig.get(e["id"], [])} for e in events]
 
-    allg = unary_union([Polygon(b["poly"]) for b in buildings if b["grade"] != "远景"] + [Polygon(s["area"]) for s in sites])
+    allg = unary_union([Polygon(b["poly"], b.get("holes_m")) for b in buildings if b["grade"] != "远景"] + [Polygon(s["area"]) for s in sites])
     x0, y0, x1, y1 = allg.buffer(25).bounds
     sat = imagery.data_url(x0, y0, x1, y1, px_per_m=2.0, bright=1.7)
 

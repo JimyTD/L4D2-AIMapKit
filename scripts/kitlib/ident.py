@@ -21,6 +21,7 @@ from shapely import affinity
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import nearest_points, unary_union
 
+from geo import solid_parts
 from project import KIT, KitError, decision_items, level_dir, rd, rel, root, wr
 
 SINGLE = ("颜色", "图案", "比例", "文字", "相对位置")  # a single thing
@@ -322,7 +323,7 @@ def _rings(geom):
         return None
     geom = geom.simplify(0.2)
     polys = [geom] if geom.geom_type == "Polygon" else [g for g in getattr(geom, "geoms", []) if g.geom_type == "Polygon"]
-    return [[[round(x, 2), round(y, 2)] for x, y in p.exterior.coords] for p in polys]
+    return [[[round(x, 2), round(y, 2)] for x, y in part.exterior.coords] for p in polys for part in solid_parts(p)]
 
 
 def _routes(src, kinds):

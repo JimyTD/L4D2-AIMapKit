@@ -14,6 +14,7 @@
 ```
 
 - `buildings` 是所有结构体的轮廓（不只是建筑，山体、洞口也可以）。`id` 就是设计文件里 `outline` 的值。
+- 建筑有内院时，`buildings[].poly` 可写为 `{"shell": 外环, "holes": [内环, ...]}`，各环都用项目米坐标。单环建筑仍可直接写点列。
 - `highway` 决定寻路时路的宽度和代价，取值同 OSM（`footway`、`residential`、`primary` 等）。
 - 有 `boundary` 时，寻路不能穿越边界，只能从 `gates` 过。
 

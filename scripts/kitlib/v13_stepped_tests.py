@@ -277,6 +277,67 @@ def _setup_stepped_project(proj):
     kit(proj, "plan", "build")
 
 
+def _check_courtyards(proj):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from shapely.geometry import Polygon, box
+    from shapely.ops import unary_union
+    import geo
+    import ident
+    from scenery import registry
+
+    ld = proj / L
+    def read(name):
+        return json.loads((ld / name).read_text(encoding="utf-8"))
+
+    before = read("structures/A.build.json")["shell"]
+    courtyard = box(7, 5, 9, 7)
+    small = box(15, 8, 16, 9)
+
+    def add_holes(world):
+        for building in world["buildings"]:
+            if building["id"] in ("A", "A_base"):
+                holes = [list(courtyard.exterior.coords)]
+                if building["id"] == "A_base":
+                    holes.append(list(small.exterior.coords))
+                building["poly"] = {"shell": building["poly"], "holes": holes}
+
+    edit(proj, "sources/geodata/world.json", add_holes)
+    code, output = kit(proj, "detail", "structure", f"{L}/structures/A.json")
+    shell = read("structures/A.build.json")["shell"]
+    area_code, area_output = kit(proj, "detail", "area", f"{L}/areas/yard.json")
+    yard = read("areas/yard.build.json")
+    buildings = {b["outline"]: b for b in yard["structures"]}
+    declared = {r["id"]: r["poly"] for r in registry(SimpleNamespace(areas={"yard": {"data": yard}}))}
+    # An unnamed tagged outer way must not refill its relation's courtyard in the building union.
+    nodes = [(0, 0), (10, 0), (10, 10), (0, 10), (4, 4), (4.5, 4), (4.5, 5), (4, 5)]
+    raw = {"nodes": {str(i): [x, y, {}] for i, (x, y) in enumerate(nodes)},
+           "ways": {"a": [list("01230"), {"building": "yes"}], "b": [list("45674"), {}]},
+           "relations": {"c": [[["way", "a", "outer"], ["way", "b", "inner"]],
+                               {"type": "multipolygon", "building": "yes"}]}}
+    with patch.object(geo, "to_xy", lambda x, y: (x, y)), patch.object(geo, "geo_conf", return_value={}):
+        osm = geo._load_osm(raw)
+    cases = [("穿入庭院的房间触发轮廓检查", code != 0 and "FAIL [轮廓] 1F h1 在外墙内皮以内" in output),
+             ("开放区带孔轮廓正常导出", area_code == 0),
+             ("OSM 外环成员不填回小内院", [b.id for b in osm.buildings] == ["relation/c"]
+              and osm.buildings[0].geom.equals(box(0, 0, 10, 10).difference(box(4, 4, 4.5, 5)))),
+             ("无孔楼沿用单环", "holes_m" not in buildings["G_gate"] and "holes_m" not in before)]
+    for oid, part, old, holes in [("A", shell, before, [courtyard]),
+                                  ("A_base", shell["tiers"][0], before["tiers"][0], [courtyard, small])]:
+        exterior = [e["from_m"] for e in part["edges"]]
+        expected = Polygon(exterior, [p.exterior.coords for p in holes])
+        solid = Polygon(exterior, part.get("holes_m"))
+        cases += [(f"{oid} 楼壳与登记占地扣除每个内环", solid.equals(expected) and declared[f"structure:{oid}"].equals(expected)),
+                  (f"{oid} 内部图斑与楼体仅共边", courtyard.intersection(solid).area == 0),
+                  (f"{oid} 要素核验区域保留内环", unary_union([Polygon(r) for r in ident._rings(solid)]).equals(expected)),
+                  (f"{oid} 外环及门窗边号稳定", all(part[k] == old[k] for k in ("edges", "openings", "entrances")))]
+    for label, ok in cases:
+        print(("OK   " if ok else "FAIL ") + "建筑内环：" + label)
+    if area_code:
+        print(area_output[-800:])
+    return sum(not ok for _, ok in cases)
+
+
 def run() -> int:
     bad = _test_extension_pruning()
 
@@ -301,6 +362,8 @@ def run() -> int:
                 fail_msg += f"\n[{name}] {out[-500:]}"
         print(("OK   " if all_ok else "FAIL ") + "v13 正样本2：退台 + 叠合 + 2F平台开放区全链通过" + fail_msg)
         bad += 0 if all_ok else 1
+        if all_ok:
+            bad += _check_courtyards(proj)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

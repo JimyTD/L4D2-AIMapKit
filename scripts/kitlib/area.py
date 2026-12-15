@@ -29,7 +29,7 @@ import fmt
 import groundz
 import ident
 import imagery
-from geo import load
+from geo import footprint_fields, load
 from project import KIT, decisions, decisions_stamp, level_dir, need, plan_level, root, sources
 from structure import FIVE, GRADES, layout_shift, level_frame, load_spec, m2u, page_sources, plan_refs_valid, root_rel
 
@@ -294,7 +294,7 @@ def check(spec, world, dec, srcs, plan_level):
         if s["kind"] == "building":
             b = bmap.get(s["ref"])
             ok("边界", f"边界段 {s['id']} 贴着 {b.name if b else s['ref']} 的外墙",
-               b is not None and line.difference(b.geom.exterior.buffer(0.6)).length < 0.3)
+               b is not None and line.difference(b.geom.boundary.buffer(0.6)).length < 0.3)
             check_src(f"边界段 {s['id']}", s)
         elif s["kind"] == "blocker":
             ok("边界", f"边界段 {s['id']} 由封路 {s['ref']} 封住",
@@ -538,7 +538,7 @@ def export(spec, world):
     out["units"] = {"length": "米（项目坐标：x 向东、y 向北，原点见 campaign.json geo.origin）；带 _u 后缀的字段是 Hammer 单位"}
     for g in out["structures"]:
         b = bmap[g["outline"]]
-        g["footprint_m"] = [[round(x, 3), round(y, 3)] for x, y in b.geom.exterior.coords]
+        g.update(footprint_fields(b.geom))
         g["levels"] = b.tags.get("building:levels")
         g["src"] = resolve(spec, g.get("src"))
     for s in out["boundary"]:
@@ -582,7 +582,7 @@ def write_page(spec, world, res, exp, out_html):
     area = Polygon(spec["area"]).buffer(30)
     minx, miny, maxx, maxy = area.bounds
     sat = imagery.data_url(minx, miny, maxx, maxy, px_per_m=5.0, bright=1.7)
-    others = [{"name": b.name, "outline": b.id, "pts": [[round(x, 2), round(y, 2)] for x, y in b.geom.exterior.coords]}
+    others = [{"name": b.name, "outline": b.id, **footprint_fields(b.geom, "pts", 2)}
               for b in world.buildings if b.geom.geom_type == "Polygon" and b.geom.intersects(area) and b.id not in {g["outline"] for g in spec["structures"]}]
     sub = page_sources(exp)
     # the level layout is shown on the area page instead of a separate page

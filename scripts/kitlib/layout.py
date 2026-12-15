@@ -31,14 +31,12 @@ def entrance_points(b, shift=(0, 0)):
     """Level-world position of each shell entrance (after the layout shift), and a point 1.2 m outside it."""
     fr = level_frame(b, shift=shift)
     out = []
-    parts = [(b["shell"]["entrances"], b["shell"]["edges"])]
-    for t in b["shell"].get("tiers", []):
-        parts.append((t.get("entrances", []), t.get("edges", [])))
-    for entrances, edges in parts:
+    for part in [b["shell"], *b["shell"].get("tiers", [])]:
+        edges = part.get("edges", [])
         if not edges:
             continue
-        poly = Polygon([(s["from_m"][0], s["from_m"][1]) for s in edges])
-        for e in entrances:
+        poly = Polygon([s["from_m"] for s in edges], part.get("holes_m"))
+        for e in part.get("entrances", []):
             if not e.get("door") and e.get("state") in ("locked", "blocked"):
                 continue
             ed = edges[e["edge"]]

@@ -67,6 +67,7 @@ const svg=document.getElementById('map');svg.setAttribute('viewBox',`0 0 ${maxx-
 const NS='http://www.w3.org/2000/svg';
 const el=(t,a,par)=>{const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);(par||svg).appendChild(e);return e};
 const pts=a=>a.map(p=>P(...p).map(v=>v.toFixed(2)).join(',')).join(' ');
+const ringPath=rings=>rings.map(r=>'M'+pts(r)+'Z').join(' ');
 let sel=null;
 function srcHtml(s){if(!s)return '—';let h=`<span class="pill" style="background:${GC[s.grade]||'#57606a'}">${s.grade}</span> `;if(s.why)h+=s.why+'<br>';
  if(s.refs)h+=s.refs.map(r=>SRC[r]?`<a href="${SRC[r].url||(ROOTREL+SRC[r].path)}" target="_blank" title="${SRC[r].note}">${r}</a>（${SRC[r].grade}）`:r).join('、');
@@ -86,10 +87,10 @@ function show(kind,o){sel=o.id||o.outline;draw();const R=[['编号',o.id||o.outl
 function draw(){svg.innerHTML='';const sat=document.getElementById('tSat').checked,lab=document.getElementById('tLabel').checked;
  if(sat)el('image',{href:SAT,x:0,y:0,width:maxx-minx,height:maxy-miny,preserveAspectRatio:'none',opacity:.85});
  el('polygon',{points:pts(D.area),fill:'#fff','fill-opacity':sat?.12:.6,stroke:'none'});
- if(document.getElementById('tGround').checked)for(const g of D.ground)for(const p of g.polys){const d=ring(p).map(r=>'M'+r.map(q=>P(...q).map(v=>v.toFixed(2)).join(',')).join(' L')+'Z').join(' ');
+ if(document.getElementById('tGround').checked)for(const g of D.ground)for(const p of g.polys){const d=ringPath(ring(p));
    const e=el('path',{d,'fill-rule':'evenodd',fill:GS[g.surface],'fill-opacity':sat?.45:.8,stroke:'none',class:'hit'+(sel===g.id?' sel':'')});e.onclick=()=>show('gnd',g);}
- for(const o of OTH)el('polygon',{points:pts(o.pts),fill:'#dee2e6','fill-opacity':.6,stroke:'#868e96','stroke-width':.3});
- for(const b of D.structures){const e=el('polygon',{points:pts(b.footprint_m),fill:BG[b.grade],'fill-opacity':.75,stroke:'#212529','stroke-width':.4,class:'hit'+(sel===b.outline?' sel':'')});e.onclick=()=>show('bld',b);
+ for(const o of OTH)el('path',{d:ringPath([o.pts,...(o.holes_m||[])]),'fill-rule':'evenodd',fill:'#dee2e6','fill-opacity':.6,stroke:'#868e96','stroke-width':.3});
+ for(const b of D.structures){const e=el('path',{d:ringPath([b.footprint_m,...(b.holes_m||[])]),'fill-rule':'evenodd',fill:BG[b.grade],'fill-opacity':.75,stroke:'#212529','stroke-width':.4,class:'hit'+(sel===b.outline?' sel':'')});e.onclick=()=>show('bld',b);
   if(lab){const c=b.footprint_m.reduce((a,p)=>[a[0]+p[0],a[1]+p[1]],[0,0]).map(v=>v/b.footprint_m.length),q=P(...c);
    const t=el('text',{x:q[0],y:q[1]+1,'font-size':3.2,'text-anchor':'middle',fill:'#212529',stroke:'#fff','stroke-width':.6,'paint-order':'stroke'});t.textContent=b.name+'（'+b.grade+'）';t.style.pointerEvents='none';}}
  for(const s of D.boundary){const [a,c]=[P(...s.from),P(...s.to)];const e=el('line',{x1:a[0],y1:a[1],x2:c[0],y2:c[1],stroke:SK[s.kind],'stroke-width':s.kind==='building'?.8:1.6,'stroke-dasharray':s.kind==='building'?'2 1':'',class:'hit'+(sel===s.id?' sel':'')});e.onclick=()=>show('seg',s);}

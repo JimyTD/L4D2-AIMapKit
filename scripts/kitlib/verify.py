@@ -703,29 +703,37 @@ def check_geometry(c, md, design):
         for sid, st in design.structs.items():
             d = st["data"]
             sh = d.get("shell") or {}
-            shell_ring = None
-            edges = sh.get("edges") or []
-            if edges and sh.get("wall_m"):
-                pts_ex = [design.s_xy(st, *e["from_m"]) for e in edges if e.get("from_m")]
-                if len(pts_ex) >= 3:
-                    try:
-                        fp = Polygon(pts_ex).buffer(0)
-                        wm_u = float(sh["wall_m"]) * U
-                        if fp.is_valid and fp.area > 100 and wm_u > 2.0:
-                            shell_ring = fp.difference(fp.buffer(-wm_u, join_style=2))
-                    except ValueError:
-                        shell_ring = None
-            if shell_ring is not None and not shell_ring.is_empty:
-                for op in sh.get("openings") or []:
+            def wall_ring(part):
+                pts = [design.s_xy(st, *e["from_m"]) for e in part.get("edges", []) if e.get("from_m")]
+                if len(pts) < 3 or not sh.get("wall_m"):
+                    return None
+                try:
+                    holes = [[design.s_xy(st, *p) for p in ring] for ring in part.get("holes_m", [])]
+                    fp = Polygon(pts, holes).buffer(0)
+                except ValueError:
+                    return None
+                wm_u = float(sh["wall_m"]) * U
+                if not fp.is_valid or fp.area <= 100 or wm_u <= 2.0:
+                    return None
+                walls = fp.difference(fp.buffer(-wm_u, join_style=2))
+                for op in part.get("openings") or []:
                     if op.get("access") == "none":
                         continue
                     seg_m = op.get("segment_m")
                     if seg_m and len(seg_m) >= 2:
                         ln = LineString([design.s_xy(st, *seg_m[0]), design.s_xy(st, *seg_m[1])])
-                        shell_ring = shell_ring.difference(ln.buffer(max(float(sh.get("wall_m", 0.24)) * U, 16.0), cap_style=2))
+                        walls = walls.difference(ln.buffer(max(wm_u, 16.0), cap_style=2))
+                return walls
+
+            main_ring = wall_ring(sh)
+            tier_rings = {}
+            for tier in sh.get("tiers", []):
+                tier_ring = wall_ring(tier)
+                tier_rings.update(dict.fromkeys(tier["levels"], tier_ring))
 
             for fl in d.get("floors", []):
                 lv = fl["level"]
+                shell_ring = tier_rings.get(lv, main_ring)
                 z_fl, h_fl = design.s_floor(st, lv)
                 z_mid = z_fl + min(48.0, h_fl * 0.45)
 

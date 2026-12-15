@@ -28,6 +28,8 @@
 | `ground[].detail` | `{"kind": "grass|leaves|gravel|cracks|litter", "density": 正数}`：`planting`/`bare` 必填。detail props 只在带 `%detailtype` 的位移面上生成，所以这一类地面要做成位移面（见 [engine-facts.md](../engine-facts.md)） |
 | `boundary[].boundary_kind` | `barrier`/`exit` 外面是什么撑住视线，取值同上。纯墙挡出来的只是空 |
 
+开放区搭建数据中，`structures[].footprint_m` 是建筑外环，`structures[].holes_m` 是可选的闭合内环列表，均为项目坐标（米）。扣除建筑占地、摆放树木和登记核验时，用外环扣除所有内环。旧单环数据省略 `holes_m`。
+
 ## 地面标高
 
 每个分区保留 `elev_m`（常值），或用以下一项替代，单位都是项目米。

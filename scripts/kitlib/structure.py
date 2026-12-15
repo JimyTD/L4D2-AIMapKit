@@ -25,7 +25,7 @@ from shapely.ops import nearest_points, unary_union
 
 import fmt
 import imagery
-from geo import load
+from geo import load, solid_parts
 from project import KIT, UNIT_M, KitError, decisions, decisions_stamp, plan_level, rel, root, sources
 
 GRADES = {"实测", "确认", "推断", "假设", "改动"}
@@ -171,6 +171,10 @@ class Frame:
     def local(self, x, y):
         dx, dy = x - self.o[0], y - self.o[1]
         return (dx * self.u[0] + dy * self.u[1], dx * self.v[0] + dy * self.v[1])
+
+    def local_polygon(self, poly):
+        return Polygon([self.local(*p) for p in poly.exterior.coords],
+                       [[self.local(*p) for p in ring.coords] for ring in poly.interiors])
 
 
 def layout_shift(entry):
@@ -367,7 +371,8 @@ def opening_access(m):
 def brushside_estimate(spec, m, dec):
     """Design-time face estimate (FORMAT 10.7), coefficients in standards/decisions.json brushside_estimate."""
     k = dec["brushside_estimate"]
-    edges = len(edges_of(m["fp"])) + sum(len(edges_of(t["fp"])) for t in m.get("tiers", []) if t["fp"] is not None)
+    footprints = [m["fp"], *(t["fp"] for t in m.get("tiers", []) if t["fp"] is not None)]
+    edges = sum(len(r.coords) - 1 for fp in footprints for r in [fp.exterior, *fp.interiors])
     spaces = sum(1 for fl in m["floors"].values() for s in fl["spaces"] if not s.get("core"))
     doors = sum(1 for fl in m["floors"].values() for d in fl["doors"] if not d.get("core_door"))
     cores = sum(1 for c in spec.get("cores", []))
@@ -458,7 +463,7 @@ def build(spec):
     world = load()
     bld = world.outline(spec["outline"])
     fr = Frame(tuple(spec["frame"]["origin"]), spec["frame"]["u_angle_deg"])
-    fp = Polygon([fr.local(*p) for p in bld.geom.exterior.coords])
+    fp = fr.local_polygon(bld.geom)
     spec.setdefault("floors", [])
     spec.setdefault("cores", [])
     normalise_frames(spec, fr)
@@ -510,7 +515,7 @@ def build(spec):
         tout = t.get("outline")
         if tout in bmap:
             tbld = world.outline(tout)
-            tfp = Polygon([fr.local(*p) for p in tbld.geom.exterior.coords])
+            tfp = fr.local_polygon(tbld.geom)
             topenings = facade_openings(spec, tfp, t.get("facades", []), tier_id=tid)
         else:
             tbld, tfp, topenings = None, None, []
@@ -711,7 +716,7 @@ def check(spec, m, dec, srcs, plan_level):
             out = s["geom"].difference(fp_lv.buffer(-sh["wall_m"] + 0.05)).area
             ok("轮廓", f"{lv}F {s['id']} 在外墙内皮以内", out < 0.05, f"超出 {out:.2f} m²" if out >= 0.05 else "")
             if s["kind"] == "balcony":
-                ok("轮廓", f"{lv}F 阳台 {s['id']} 贴着外墙", s["geom"].distance(fp_lv.exterior) <= sh["wall_m"] + 0.4)
+                ok("轮廓", f"{lv}F 阳台 {s['id']} 贴着外墙", s["geom"].distance(fp_lv.boundary) <= sh["wall_m"] + 0.4)
                 if s.get("opening"):
                     oo = next((o for o in all_openings if o["id"] == s["opening"]), None)
                     ok("阳台", f"{lv}F 阳台 {s['id']} 对应的外壳开口 {s['opening']} 存在且同层", oo is not None and oo["level"] == lv, s["opening"])
@@ -782,7 +787,7 @@ def check(spec, m, dec, srcs, plan_level):
             segs.append((d["id"], seg))
             on_a = seg.difference(sp[a]["geom"].boundary.buffer(tol)).length < 0.05
             if b == "outside":
-                on_b = seg.difference(fp_lv.exterior.buffer(sh["wall_m"] + tol)).length < 0.05
+                on_b = seg.difference(fp_lv.boundary.buffer(sh["wall_m"] + tol)).length < 0.05
             elif b == "closed":
                 on_b = True
             else:
@@ -1582,6 +1587,13 @@ def export(spec, m, dec):
                     open_door_normals[(lv_ep, md["id"])] = ep_n
     sh = spec["shell"]
     edges = edges_of(m["fp"])
+
+    def courtyard_rings(footprint):
+        # Project geometry is exported on a millimetre grid. Snap shared vertices there once,
+        # before rotation, so a parcel and a courtyard keep the same boundary in either frame.
+        return [[list(m["fr"].local(round(x, 3), round(y, 3))) for x, y in ring.coords]
+                for ring in footprint.interiors]
+
     shell = {
         "wall_m": sh["wall_m"], "parapet_m": sh["parapet_m"],
         "edges": [{"index": i, "from_m": [R(a[0]), R(a[1])], "to_m": [R(b[0]), R(b[1])], "len_m": R(math.dist(a, b)),
@@ -1592,6 +1604,8 @@ def export(spec, m, dec):
         "entrances": [{**e, "src": resolve_src(spec, e.get("src"))} for e in sh.get("entrances", [])],
         "facade_src": {f["edge"]: resolve_src(spec, f.get("src")) for f in sh["facades"]},
     }
+    if m["bld"].geom.interiors:
+        shell["holes_m"] = courtyard_rings(m["bld"].geom)
     if sh.get("tiers"):
         shell["tiers"] = []
         for t in m.get("tiers", []):
@@ -1610,6 +1624,8 @@ def export(spec, m, dec):
                 "entrances": [{**e, "src": resolve_src(spec, e.get("src"))} for e in tr.get("entrances", [])],
                 "facade_src": {f["edge"]: resolve_src(spec, f.get("src")) for f in tr.get("facades", [])},
             })
+            if t["fp"] is not None and t["fp"].interiors:
+                shell["tiers"][-1]["holes_m"] = courtyard_rings(t["bld"].geom)
     floors = []
     void_cols = [(lv, s["void"]["to_level"], s["id"], s["geom"]) for lv, fl in m["floors"].items()
                  for s in fl["spaces"] if s.get("void") and s["void"].get("to_level")]
@@ -1638,7 +1654,12 @@ def export(spec, m, dec):
                     for pts in _trim_void_polyline(ln, g, wall, open_endpoints.get((lv, s["id"]), [])):
                         edges_out.append({"void": sid, "beside": s["id"], "kind": vd["edge"], "rail_h_m": vd.get("rail_h_m"),
                                           "line_m": [[R(x), R(y)] for x, y in pts]})
-        solids = [[[R(x), R(y)] for x, y in g.exterior.coords] for g in getattr(ring, "geoms", [ring]) if not g.is_empty and g.area > 0.01]
+        solids = []
+        for g in getattr(ring, "geoms", [ring]):
+            if g.is_empty or g.area <= 0.01:
+                continue
+            for part in solid_parts(g) if fp_lv.interiors else [g]:
+                solids.append([[R(x), R(y)] for x, y in part.exterior.coords])
         el = stoi[lv]["elevation_m"]
         fl_out = {
             "level": lv, "elevation_m": el, "elevation_u": U(el), "height_m": stoi[lv]["height_m"], "core_only": bool(fl.get("core_only")),
@@ -1825,7 +1846,8 @@ def page_sources(exp):
 
 
 def write_page(spec, m, res, exp, out_html):
-    minx, miny, maxx, maxy = m["bld"].geom.bounds
+    outlines = [m["bld"].geom, *(t["bld"].geom for t in m["tiers"] if t["bld"] is not None)]
+    minx, miny, maxx, maxy = unary_union(outlines).bounds
     sat = imagery.data_url(minx - 6, miny - 6, maxx + 6, maxy + 6, px_per_m=8.0, bright=1.7)
     sub = page_sources(exp)
     tpl = (KIT / "assets" / "review-pages" / "structure.html").read_text(encoding="utf-8")

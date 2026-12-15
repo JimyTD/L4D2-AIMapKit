@@ -66,7 +66,8 @@ function draw(){svg.innerHTML='';const g=k=>document.getElementById(k).checked;
  for(const s of D.sites){const e=el('polygon',{points:pts(s.area),fill:'#fff3bf','fill-opacity':.45,stroke:'#e67700','stroke-width':.6,class:'hit'+(sel===s.id?' sel':'')});
   e.onclick=()=>open(s.id);el('title',{},e).textContent=s.title;
   for(const b of s.blockers)el('polyline',{points:pts(b),fill:'none',stroke:'#e03131','stroke-width':1.6}).style.pointerEvents='none';}
- for(const b of D.buildings){const e=el('polygon',{points:pts(b.poly),fill:BG[b.grade]||'#ccc','fill-opacity':b.grade==='远景'?.35:.6,stroke:'#212529','stroke-width':.4,class:(b.page?'hit':'')+(sel===b.id?' sel':'')});
+ for(const b of D.buildings){const d=[b.poly,...(b.holes_m||[])].map(r=>'M'+pts(r)+'Z').join(' ');
+  const e=el('path',{d,'fill-rule':'evenodd',fill:BG[b.grade]||'#ccc','fill-opacity':b.grade==='远景'?.35:.6,stroke:'#212529','stroke-width':.4,class:(b.page?'hit':'')+(sel===b.id?' sel':'')});
   if(b.page)e.onclick=()=>open(b.id);el('title',{},e).textContent=b.name+'（'+b.grade+'）';}
  if(g('oRoute'))for(const r of D.routes){el('polyline',{points:pts(r.pts),fill:'none',stroke:r.alt?'#ae3ec9':'#d6336c','stroke-width':r.alt?1.0:1.5,'stroke-dasharray':r.indoor?'3 1.5':'','stroke-linecap':'round','stroke-linejoin':'round'}).style.pointerEvents='none';}
  if(g('oSpawn'))for(const s of D.spawns){const c=P(...s.at);const e=el('path',{d:`M${c[0]},${c[1]-2.2} l2,3.6 h-4 z`,fill:'#5f3dc4',stroke:'#fff','stroke-width':.4,class:'hit'});el('title',{},e).textContent=s.id+' 刷怪口：'+s.note+'（'+(s.when||'')+'）';}
