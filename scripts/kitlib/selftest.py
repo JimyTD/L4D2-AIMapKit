@@ -1130,10 +1130,10 @@ def interior_review_checks() -> int:
                  "use": "样本房间二", "is": "样本房间二", "now": "还在"}]
             # 盲审要有 accept 词和比对项：两间同 type，比对项的期望值不同，正好能做 canary
             spec["structures"][0]["data"]["interiors"] = [
-                {"id": "i_s1", "space": [1, "s1"], "is": "样本房间", "now": "还在", "accept": ["样本房间"],
-                 "items": [{"id": "cols", "ask": "这面墙上有几列窗", "type": "数量",
+                {"id": "i_s1", "space": [1, "s1"], "is": "样本房间", "now": "还在", "accept": ["样本房间", "门卫值班室"],
+                 "items": [{"id": "cols", "ask": "沿墙走，门侧的台面上方有几扇窗", "type": "数量",
                             "photo": {"ref": "S0002", "box": [0.1, 0.1, 0.6, 0.6]}, "expect": 4, "tolerance": 0}]},
-                {"id": "i_s2", "space": [1, "s2"], "is": "样本房间二", "now": "还在", "accept": ["样本房间二"],
+                {"id": "i_s2", "space": [1, "s2"], "is": "样本房间二", "now": "还在", "accept": ["样本房间二"], "use_type": "就餐区",
                  "items": [{"id": "cols", "ask": "这面墙上有几列窗", "type": "数量",
                             "photo": {"ref": "S0002", "box": [0.2, 0.2, 0.7, 0.7]}, "expect": 7, "tolerance": 0}]}]
 
@@ -1145,6 +1145,19 @@ def interior_review_checks() -> int:
         _t.sleep(1.1)
         bsp = vsamples.build(proj, "good", None, vbsp, Path(g))
         rdir, _design, _lay = blind_round(proj, bsp)
+        spec_path = ld / "spec.json"
+        clean_spec = spec_path.read_bytes()
+        spec = json.loads(clean_spec)
+        item = spec["structures"][0]["data"]["interiors"][0]["items"][0]
+        item["ask"] = "值班台与就餐座位之间有几个出餐开口"
+        spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+        code, out = kit(proj, "blind", "plan", "1", "--round", "leak", "--bsp", str(bsp),
+                        "--shots", str(proj / "work/L01/shots/shots.json"))
+        ok = code != 0 and "题目里出现了" in out and all(w in out for w in ("值班", "就餐", "出餐"))
+        print(("OK   " if ok else "FAIL ") + "blind plan：ask 含 accept 组成词、use_type 词和关联词时拒绝"
+              + ("" if ok else f"\n{out[-800:]}"))
+        bad += not ok
+        spec_path.write_bytes(clean_spec)
         code, out = kit(proj, "blind", "collect", "1", "--round", "r1", "--bsp", str(bsp))
         print(("OK   " if code == 0 else "FAIL ") + "blind：这一轮可以收" + ("" if code == 0 else f"\n{out[-1500:]}"))
         bad += 0 if code == 0 else 1

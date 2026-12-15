@@ -281,8 +281,47 @@ def text_rays(pose, text, occ) -> int:
 
 # ---------------------------------------------------------------- anonymity
 
-def words(design) -> set:
-    """What gives a room away: room keys, space / structure / interior ids, and the accept words."""
+# Only activate fixture vocabulary when an accept label or use_type names the corresponding use.
+_USE_CLUES = (
+    (("门卫", "值班"), ("值班台",)),
+    (("门禁", "检票"), ("闸机", "刷卡")),
+    (("剧场", "舞台", "观众席"), ("台口", "侧幕", "池座")),
+    (("餐厅", "餐馆", "食堂", "就餐", "取餐"), ("出餐", "菜单", "备餐", "回收台")),
+    (("后厨", "厨房"), ("炒灶", "炒锅", "炒制", "灶位", "灶台", "锅口", "排烟罩")),
+    (("微波暗室",), ("吸波",)),
+)
+_ROOM_TYPES = ("楼梯间", "值班室", "实验室", "观众席", "储物间", "营业厅", "走廊", "门厅", "餐厅")
+
+
+def _purpose_parts(label: str) -> set:
+    parts = set()
+    for word in re.findall(r"[\u3400-\u9fff]+|[a-z][a-z0-9]*", label):
+        if len(word) < 2:
+            continue
+        parts.add(word)
+        # Keep a named room type at the end of a compound. For productive names such as
+        # 烘焙室 or 就餐区, keep the purpose before the suffix. Do not generate arbitrary n-grams.
+        for ending in _ROOM_TYPES:
+            if word.endswith(ending):
+                prefix = word[:-len(ending)]
+                if len(prefix) >= 2:
+                    parts.add(prefix)
+                parts.add(ending)
+                word = ending
+                break
+        stem = re.sub(r"(?:用房|房间|室|区|间|店|站)$", "", word)
+        if len(stem) >= 2:
+            parts.add(stem)
+    for uses, clues in _USE_CLUES:
+        matched = {use for use in uses if use in label}
+        if matched:
+            parts.update(matched)
+            parts.update(clues)
+    return parts
+
+
+def words(design, *, for_asks=False) -> set:
+    """Room keys, identifiers and accept labels. For questions also include purpose words and clues."""
     out = set()
     ints = interiors(design)
     for key, _poly, _z0, _z1, sid, lv, sp in design.spaces():
@@ -295,7 +334,16 @@ def words(design) -> set:
             out.add(str(sid).lower())
         if isinstance(e.get("id"), str) and len(e["id"]) >= 3:
             out.add(e["id"].lower())
-        out |= {str(w).lower() for w in e.get("accept") or [] if str(w).strip()}
+        labels = [w.strip().lower() for w in e.get("accept") or [] if isinstance(w, str) and w.strip()]
+        out.update(labels)
+        if for_asks:
+            use_type = e.get("use_type")
+            if isinstance(use_type, str) and len(use_type.strip()) >= 2:
+                use_type = use_type.strip().lower()
+                labels.append(use_type)
+                out.add(use_type)
+            for label in labels:
+                out.update(_purpose_parts(label))
     return {w for w in out if w and w not in {"space", "core"}}
 
 
@@ -473,9 +521,13 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
                                    "text_rays": text_rays(want[g["key"]], text, occ)}
     if photos_bad:
         raise KitError("参考照片不能用：\n- " + "\n- ".join(sorted(set(photos_bad))[:20]))
-    leak = leaks(json.dumps(task, ensure_ascii=False), words(design))
+    leak = set(leaks(json.dumps(task, ensure_ascii=False), words(design)))
+    ask_words = words(design, for_asks=True)
+    for group in task["groups"]:
+        for question in group["questions"]:
+            leak.update(leaks(question["ask"], ask_words))
     if leak:
-        raise KitError("题目里出现了房间名、编号或用途词（" + "、".join(leak) + "）：改设计里的 ask，再出题")
+        raise KitError("题目里出现了房间名、编号或用途词（" + "、".join(sorted(leak)) + "）：改设计里的 ask，再出题")
     wr(handed / "task.json", task)
     files = sorted(p.relative_to(handed).as_posix() for p in handed.rglob("*") if p.is_file())
     wr(out / "plan.json", {"schema": SCHEMA_PLAN, "level": level, "round": round_name, "seed": seed,
