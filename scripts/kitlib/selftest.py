@@ -1079,15 +1079,39 @@ def blind_round(proj, bsp, room_answers=None):
     return rdir, design, lay
 
 
+def blind_space_checks() -> int:
+    import blind
+    from vdesign import Design
+
+    spaces = [
+        {"id": "hall", "kind": "hall", "rects_m": [[0, 0, 6, 6]], "void": {"to_level": 2}},
+        {"id": "gap", "kind": "void", "rects_m": [[6, 0, 8, 6]]},
+        {"id": "display", "kind": "room", "rects_m": [[8, 0, 10, 6]], "visible_only": True},
+    ]
+    data = {"floors": [{"level": 1, "elevation_m": 0, "spaces": spaces}],
+            "interiors": [{"space": [1, sp["id"]]} for sp in spaces]}
+    design = Design({"layout": {"origin_m": [0, 0]}, "areas": [], "structures": [
+        {"id": "A", "origin_hammer": [0, 0, 0], "angles_hammer": [0, 0, 0], "data": data}]}, [])
+    expected = {"A/space/1/hall"}
+    bad = 0
+    for check in (blind.targets, blind.interiors, blind.poses):
+        keys = set(check(design))
+        ok = keys == expected
+        print(("OK   " if ok else "FAIL ") + f"blind.{check.__name__}：保留挑空首层，排除 kind:void 和 visible_only"
+              + ("" if ok else f"，实际 {sorted(keys)}"))
+        bad += 0 if ok else 1
+    return bad
+
+
 def interior_review_checks() -> int:
     """R4：室内盲审记录必须由 Kit 从这一轮的 plan.json + answers.json 重算出来，且对得上当前画面。"""
     import vsamples
+    bad = blind_space_checks()
     g = game_dir()
     vbsp = Path(g, "bin", "vbsp.exe") if g else None
     if not g or not vbsp.exists():
         print("NOTE 本机没找到游戏或 vbsp：R4 的样本没跑")
-        return 0
-    bad = 0
+        return bad
     tmp, proj = fresh()
     try:
         verify_project(proj)

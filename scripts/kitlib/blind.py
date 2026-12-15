@@ -79,10 +79,10 @@ def _norm(s) -> str:
 
 def interiors(design) -> dict:
     """{target key: (interior entry, structure id)}. A stair seen on several floors is reviewed once, on its lowest
-    floor; void and look-only spaces cannot be stood in and are not reviewed."""
+    floor. A standable floor with a void above it is still reviewed."""
     keys = {}
     for key, poly, z0, z1, sid, lv, sp in design.spaces():
-        if sp.get("kind") == "void" or sp.get("void") or sp.get("visible_only"):
+        if sp.get("kind") == "void" or sp.get("visible_only"):
             continue
         keys.setdefault((sid, lv, sp.get("id")), key)
     out = {}
@@ -104,7 +104,7 @@ def targets(design) -> list:
     """Every space that must have a review: each standable built space, stairs once."""
     seen, out = set(), []
     for key, poly, z0, z1, sid, lv, sp in sorted(design.spaces(), key=lambda s: (s[4], str(s[5]), s[0])):
-        if sp.get("kind") == "void" or sp.get("void") or sp.get("visible_only"):
+        if sp.get("kind") == "void" or sp.get("visible_only"):
             continue
         ident = (sid, sp.get("id")) if sp.get("core") else (sid, lv, sp.get("id"))
         if ident in seen:
