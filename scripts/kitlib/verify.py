@@ -4040,14 +4040,19 @@ def check_interior_review(c, design):
     if not isinstance(rnd, str) or not rnd.strip():
         rep.add("R4", "interior-review.json 没写 round", "不知道审的是哪一轮，重算不了。", "重跑 kit blind collect。")
         return
-    visual = vmap.visual_sha(c.md) if getattr(c, "md", None) is not None else {
+    review_map = getattr(c, 'md', None)
+    if review_map is not None and blind._has_features(blind.review_projection(design)):
+        # srctools lazily expands entity brush models in place. Fingerprint the pristine BSP,
+        # exactly as `blind plan` does, before reading its transformed occluding geometry.
+        review_map = vmap.MapData(review_map.path)
+    visual = vmap.visual_sha(review_map) if review_map is not None else {
         "visual_sha": file_hash(c.bsp_path), "geom_sha": "", "unresolved": []}
     if data.get("visual_sha") != visual["visual_sha"]:
         rep.add("R4", f"室内盲审不是这张画面（记录 {str(data.get('visual_sha') or '没写')[:8]}，当前 {visual['visual_sha'][:8]}）",
                 "几何或可见材质变了，旧答案不作数。",
                 "在当前地图上 kit blind poses 重出机位、重审一轮，再 kit blind collect。")
         return
-    ev = blind.evaluate(c.level, rnd, design, visual)
+    ev = blind.evaluate(c.level, rnd, design, visual, review_map)
     for s in ev["stale"]:
         rep.add("R4", f"这一轮过期了：{s}", "过期的一轮不能代表现在的图或现在的设计。", "重出机位重审一轮。")
     for p in ev["problems"][:20]:

@@ -1103,6 +1103,138 @@ def blind_space_checks() -> int:
     return bad
 
 
+def feature_round_checks(proj, bsp, design_path):
+    """Exercise the command-line protocol with a deterministic test renderer and a real sample BSP."""
+    from hashlib import sha256
+    from itertools import product
+    import blind_feature
+    import numpy as np
+    from PIL import Image
+    from project import KitError
+
+    def write(path, data):
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+
+    bad = 0
+    def expect(name, condition):
+        nonlocal bad
+        print(('OK   ' if condition else 'FAIL ')+'补图：'+name)
+        bad += not condition
+
+    loc = proj/'kit.local.json'
+    originals = [p.read_bytes() for p in (design_path, loc)]
+    folder = proj/'work/L01/blind'
+    manifest = proj/'work/L01/shots/shots.json'
+    def plan(name):
+        return kit(proj, 'blind', 'plan', '1', '--round', name, '--shots', str(manifest), '--bsp', str(bsp))
+    def collect():
+        return kit(proj, 'blind', 'collect', '1', '--round', 'r1', '--bsp', str(bsp))
+    def verify():
+        kit(proj, 'verify', '1', '--step', 'G6', '--only', 'dressing', '--bsp', str(bsp))
+        report = json.loads((proj/'work/L01/verify.json').read_bytes())
+        return [f['what'] for f in report['findings'] if f['check']=='R4']
+
+    try:
+        spec = json.loads(originals[0])
+        data = spec['structures'][0]['data']
+        floor = data['floors'][0]
+        for n, entry in enumerate(data['interiors']):
+            x = 30+4*n
+            door = f'd{n}'
+            floor['doors'].append({'id':door, 'between':[f's{n+1}','outside'],
+                'segment_m':[[x+.5,5],[x+1.5,5]], 'height_m':2, 'sill_m':0})
+            entry['items'][0]['feature_target'] = {'door':door}
+        write(design_path,spec)
+        renderer = proj/'test_renderer.py'
+        renderer.write_text("""import json
+import sys
+from pathlib import Path
+from PIL import Image
+
+request = json.loads(Path(sys.argv[1]).read_bytes())
+for view in request['views']:
+    image = Image.linear_gradient('L').rotate(90).resize(tuple(request['size'])).convert('RGB')
+    width = int(view['pose']['pos'][0]) % 200 + 10
+    image.paste((56, 83, 100), (0, 0, width, 100))
+    image.save(view['output'])
+""", encoding='utf-8')
+        write(loc,{**json.loads(originals[1]),'blind_feature_renderer':[sys.executable,str(renderer)]})
+        shutil.rmtree(folder / 'r1')
+        rnd, design, layout = blind_round(proj,bsp)
+        code,_ = collect()
+        expect('正常出题、收卷和 R4 重算',code==0 and not verify())
+        plan_path, task_path = rnd/'plan.json',rnd/'handed/task.json'
+        pristine, task_bytes = plan_path.read_bytes(),task_path.read_bytes()
+        task = json.loads(task_bytes)
+        pl=json.loads(pristine)
+        expected_imgs = {g['key']:sha256((rnd/'handed'/t['questions'][0]['view']).read_bytes()).hexdigest()
+                         for g,t in zip(layout['groups'],task['groups']) if g['key']}
+        cg,ct=next((g,t) for g,t in zip(layout['groups'],task['groups']) if g['key'] is None)
+        expect('核对组两项都取正确房间的同一幅补图，原图另存', all(
+            q['view']!=ct['image'] and sha256((rnd/'handed'/q['view']).read_bytes()).hexdigest()==expected_imgs[cg['canary_of']]
+            for q in ct['questions']))
+        expect('题包匿名，无目标编号、绝对路径或渲染身份',
+               not any(w in task_bytes.decode() for w in ('room_key','feature_target','test_renderer',str(proj),'A/space/')))
+
+        pl['feature_views'][0]['pose']['pitch'] += 2
+        write(plan_path,pl)
+        expect('私有机位被改，collect 与 verify 均拒绝',collect()[0]!=0 and bool(verify()))
+        plan_path.write_bytes(pristine)
+        pl=json.loads(pristine)
+        q=task['groups'][0]['questions'][0]
+        q['view']=task['groups'][0]['image']
+        write(task_path,task)
+        pl['handed']['task.json']=sha256(task_path.read_bytes()).hexdigest()
+        write(plan_path,pl)
+        expect('即使重填哈希也拒绝错绑题图',collect()[0]!=0)
+        task_path.write_bytes(task_bytes)
+        plan_path.write_bytes(pristine)
+        pl=json.loads(pristine)
+        view=json.loads(task_bytes)['groups'][0]['questions'][0]['view']
+        img=rnd/'handed'/view
+        raw=img.read_bytes()
+        Image.new('RGB',blind_feature.SIZE,'white').save(img)
+        pl['handed'][view]=sha256(img.read_bytes()).hexdigest()
+        write(plan_path,pl)
+        expect('替换像素并重填交付哈希，R4 重渲仍拒绝',bool(verify()))
+        img.write_bytes(raw)
+        plan_path.write_bytes(pristine)
+        pl=json.loads(pristine)
+        pl['visual_sha']='stale'
+        write(plan_path,pl)
+        expect('旧地图拒收',collect()[0]!=0)
+        plan_path.write_bytes(pristine)
+        pl=json.loads(pristine)
+        next(iter(pl['shots'].values()))['text_rays']=1
+        write(plan_path,pl)
+        expect('补图不能替代进门 view_ok',any('进门机位' in s for s in verify()))
+        plan_path.write_bytes(pristine)
+        wrong = data['interiors'][0]['items'][0]
+        wrong['feature_target']={'door':'d1'}
+        write(design_path,spec)
+        expect('错房间及错目标拒绝出题', '不在本房间' in plan('wrong')[1])
+        expect('改绑设计使旧轮过期',collect()[0]!=0)
+        wrong['feature_target']={'box_m':[[30.4,5.3,.2],[31.6,8.0,2]]}
+        write(design_path,spec)
+        expect('目标跨过原图画边时拒绝补图', '未完全位于' in plan('partial')[1])
+        request=json.loads(manifest.read_bytes())
+        request['feature_shots']=[{'file':'anything.png'}]
+        write(manifest,request)
+        expect('拒绝从截图清单提交任意补图', '不能从 shots.json 提交' in plan('manual')[1])
+
+        pose={'pos':[0.,0.,0.],'yaw':0.,'pitch':0.,'fov':90.}
+        bounds=np.array(list(product([10.,12.],[-1.,1.],[-1.,1.])))
+        front=np.array([[[5.,-8.,-8.],[5.,8.,-8.],[5.,0.,8.]]])
+        empty=np.empty((0,3,3))
+        for label,text,occ in [('目标被挡',empty,front),('补图有可见文字',front,empty)]:
+            try: blind_feature.check_sight(pose,bounds,text,occ,[])
+            except KitError: expect(label,True)
+            else: expect(label,False)
+    finally:
+        for p,content in zip((design_path,loc),originals): p.write_bytes(content)
+    return bad
+
+
 def interior_review_checks() -> int:
     """R4：室内盲审记录必须由 Kit 从这一轮的 plan.json + answers.json 重算出来，且对得上当前画面。"""
     import vsamples
@@ -1243,6 +1375,7 @@ def interior_review_checks() -> int:
             {"group": "g99", "identified_as": "x", "basis": "see", "items": []}))
         bad_answers("answers 里出现房间编号：报", "房间编号",
                     lambda d: room_of(d, "样本房间").__setitem__("identified_as", "s1 样本房间"))
+        bad += feature_round_checks(proj, bsp, ld/'spec.json')
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return bad

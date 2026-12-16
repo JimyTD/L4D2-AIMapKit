@@ -40,6 +40,20 @@ G2 的参照板；G5 的模型清单 `work/models.json`；美术规范的摆放�
 
    同一间在三张不同画面上都没过，停止重试，在 G9 消息里单列交负责人。带标注的平面图、模型清单不能当盲审材料：写着什么就能答出什么，看不出房间空不空。
 
+### 画幅外照片特征的补充机位
+
+1. 设计线在需要补图的比对项上写 `feature_target`，可引用本房间的门或写完整特征包围盒。字段与坐标见[室内意图格式](../format/structure.md)。Kit 用原图的实际宽高比、固定机位和水平 90° 视场检查整个目标。目标即使只有一部分在原画幅内，也不出补图。补充机位位于本房间，保持进门眼高，朝向目标。Kit 核完整目标入画、目标近侧的视线及画幅内可能泄题的文字材质。
+2. 生成线仍按 `kit blind poses <关号>` 渲染原进门图并提交 `shots.json`。本机在 `kit.local.json` 配置 `blind_feature_renderer`，内容为固定的可信程序和参数列表。Kit 将自己生成的请求文件作为末尾参数，里面只有临时 BSP 副本、画面指纹、关号、图像尺寸和各机位 `pose`、`output`。命令和脚本由本机选定，禁止从截图清单、设计数据或题包指定程序。渲染器从 BSP 输出确定性的无 HUD、无标注 RGB 画面。Kit 重新编码 PNG 并清除元数据。
+
+   使用项目已有的 `tools.build.interior_render` 和 Blender Workbench 时，Windows 配置如下，将盘符和目录换成本机路径。该适配器读 BSP 的内嵌资源，在临时目录输出 960 × 600 的照片特征画面。
+
+   ```json
+   {"blind_feature_renderer":["D:/Maps/Project/.venv/Scripts/python.exe","D:/Kits/L4D2-AIMapKit/scripts/blind_feature_blender.py","D:/Maps/Project"]}
+   ```
+
+3. 运行原命令 `kit blind plan <关号> --shots <清单> --round <新轮次>`。组的 `image` 始终用于第一问。第二问若有 `questions[].view`，就用这张匿名图与该项的原 `photo` 比对；没有 `view` 时用组的进门图。canary 的正确照和错配照均与被抽中题的同一游戏视角比对。交回的 `answers.json` 格式及 `same/diff/unsure` 评分沿用原规则。
+4. `kit blind collect` 和 `kit verify <关号> --step G6` 从当前 BSP、设计和 seed 重算绑定，调用同一本机配置重渲并比对像素，核原照片裁框与匿名文件。固定进门图的 `use_ok`、`view_ok` 独立判定。目标细节能否辨认、照片与实物是否相同，仍由独立审阅者作答。没有绑定补图的旧轮沿用原有画面、设计和记录校验。
+
 摆放核对表加「挂高」列。挂墙件逐件记录从最终地图量到的可见底边离地高度和依据（部件表、参照照片或原版同类件实读值），依据为空不能通过。
 
 `standards/decisions.json` 的 `hanging_models` 新条目写 `{"model": 模型路径或通配, "mount": {"kind": "wall|ceiling|bracket", "bottom_m": 米}}`。设计允许一个区间时，用 `bottom_range_m: [min, max]` 替换 `bottom_m`。P6 按最终地图的可见网格底边和当地地面或踏步核挂高，单值按 `ground_snap_tol_u` 比较，`bracket` 同时核对挂架接触。旧字符串条目缺 `mount` 时只提示补写。

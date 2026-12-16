@@ -26,6 +26,7 @@ import secrets
 from pathlib import Path
 
 import numpy as np
+import blind_feature
 
 from project import KitError, rd, rel, root, wr
 
@@ -122,7 +123,8 @@ def review_projection(design) -> dict:
     for key in targets(design):
         e = (ints.get(key) or ({}, None))[0]
         out[key] = {"accept": e.get("accept") or [], "items": [
-            {k: it.get(k) for k in ("id", "ask", "type", "photo", "expect", "tolerance")}
+            {**{k: it.get(k) for k in ("id", "ask", "type", "photo", "expect", "tolerance")},
+             **({"feature_target": it["feature_target"]} if "feature_target" in it else {})}
             for it in e.get("items") or [] if isinstance(it, dict)]}
     return out
 
@@ -366,16 +368,21 @@ def _dhash(path) -> int:
     return sum(1 << i for i in range(64) if px[(i // 8) * 9 + i % 8] > px[(i // 8) * 9 + i % 8 + 1])
 
 
-def _reencode(src: Path, dst: Path, box=None) -> None:
-    """PNG re-saved from pixels only: no original name, path, metadata or chunks survive."""
+def _pixels(src, box=None):
     from PIL import Image
-    im = Image.open(src).convert("RGB")
+    with Image.open(src) as source:
+        im = source.convert('RGB')
     if box:
         w, h = im.size
         im = im.crop((int(box[0] * w), int(box[1] * h), max(int(box[2] * w), int(box[0] * w) + 1),
                       max(int(box[3] * h), int(box[1] * h) + 1)))
+    return Image.frombytes('RGB', im.size, im.tobytes())
+
+
+def _reencode(src: Path, dst: Path, box=None) -> None:
+    """PNG re-saved from pixels only: no original name, path, metadata or chunks survive."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    im.save(dst, "PNG")
+    _pixels(src, box).save(dst, 'PNG')
 
 
 # ---------------------------------------------------------------- the round layout (recomputed, never stored)
@@ -449,6 +456,37 @@ def text_patterns():
     return dec("text_materials")
 
 
+def _has_features(projection):
+    return any('feature_target' in it for row in projection.values() for it in row['items'])
+
+
+def _image_size(path):
+    from PIL import Image
+    with Image.open(path) as im:
+        return im.size
+
+
+def _feature_records(cams, pictures):
+    return [{'room_key': key, 'item': item, 'pose': pose, 'bounds': bounds.tolist(),
+             'pixels_sha256': hashlib.sha256(pictures[key, item].tobytes()).hexdigest()}
+            for (key, item), (pose, bounds) in sorted(cams.items())]
+
+
+FEATURE_PROMPT = '\n第一问只看组里的 image。第二问有 view 时用该图与本题 photo 比对，否则用组里的 image。'
+
+
+def _pose_matches(pose, want):
+    try:
+        pos = np.asarray(pose['pos'], float)
+        angles = [float(pose[k]) for k in ('yaw', 'pitch', 'fov')]
+        yaw, pitch, fov = angles
+        return (pos.shape == (3,) and np.linalg.norm(pos-want['pos']) <= POS_TOL_U and
+                all(math.isfinite(v) for v in angles) and abs(_normalise(yaw-want['yaw'])) <= ANG_TOL_DEG and
+                abs(pitch-want['pitch']) <= ANG_TOL_DEG and abs(fov-want['fov']) <= ANG_TOL_DEG)
+    except (ValueError, TypeError, KeyError):
+        return False
+
+
 def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict) -> int:
     out = round_dir(level, round_name)
     if (out / "plan.json").exists():
@@ -461,6 +499,8 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
         raise KitError(f"{shots_path} 读不出来：{e}")
     if not isinstance(shots, dict) or not isinstance(shots.get("shots"), list):
         raise KitError('shots.json 应为 {"visual_sha": "<渲染时 kit blind poses 给的>", "shots": [{"room_key", "pose", "file"}]}')
+    if set(shots) & {'feature_views', 'feature_shots'} or any(isinstance(s, dict) and set(s) & {'feature_target', 'view', 'feature_views'} for s in shots['shots']):
+        raise KitError('补图由 Kit 调用本机渲染器生成，不能从 shots.json 提交')
     if shots.get("visual_sha") != visual["visual_sha"]:
         raise KitError("shots.json 不是在当前地图上渲染的（visual_sha 不同）：按 kit blind poses 重新渲染")
     want = poses(design)
@@ -481,7 +521,7 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
         except (KeyError, TypeError, ValueError):
             bad.append(f"{key}：pose 要写 pos、yaw、pitch、fov")
             continue
-        if dpos > POS_TOL_U or dang > ANG_TOL_DEG:
+        if not math.isfinite(dpos) or not math.isfinite(dang) or dpos > POS_TOL_U or dang > ANG_TOL_DEG:
             bad.append(f"{key}：机位和 Kit 算的差 {dpos:.1f} u / {dang:.1f}°（上限 {POS_TOL_U} u / {ANG_TOL_DEG}°）")
             continue
         f = Path(str(s.get("file") or ""))
@@ -498,9 +538,21 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
     seed = secrets.token_hex(16)
     lay = layout(design, seed)
     handed = out / "handed"
+    if handed.exists() and any(handed.iterdir()):
+        raise KitError('handed/ 已有文件：请用新轮次，避免把旧画面或标注一起交题')
     task = {"round": round_name, "instructions": PROMPT, "groups": []}
     shots_rec = {}
     text, occ = scene_tris(md, text_patterns())
+    projection = review_projection(design)
+    cams, pictures = {}, {}
+    if _has_features(projection):
+        if any(not _pose_matches(s['pose'], want[s['room_key']]) for s in shots['shots']):
+            raise KitError('补图轮次的进门机位需要完整的 pos/yaw/pitch/fov')
+        submitted = {s['room_key']: s['pose'] for s in shots['shots']}
+        cams = blind_feature.cameras(design, submitted, {k: _image_size(f) for k, f in got.items()}, projection,
+                                     blind_feature.scene(md, text_patterns()))
+        pictures = blind_feature.render(md, visual, level, cams)
+        task['instructions'] += FEATURE_PROMPT
     photos_bad = []
     for g in lay["groups"]:
         src_key = g["key"] or g["canary_of"]
@@ -515,10 +567,20 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
             if bin(_dhash(handed / "img" / q["file"]) ^ _dhash(handed / "img" / g["image"])).count("1") < 6:
                 photos_bad.append(f"{src_key} 的画面和参考照片 {q['photo']} 几乎一样：交的是照片，不是游戏画面")
             tg["questions"].append({"id": q["id"], "ask": q["ask"], "photo": f"img/{q['file']}"})
+            token = blind_feature.binding(g, q)
+            if token in pictures:
+                view = 'img/'+blind_feature.filename(g, q)
+                pictures[token].save(handed/view, 'PNG')
+                if (_dhash(handed/view) ^ _dhash(handed/'img'/q['file'])).bit_count() < 6:
+                    raise KitError('补充画面和参考照片几乎一样')
+                tg['questions'][-1]['view'] = view
         task["groups"].append(tg)
         if g["key"]:
             shots_rec[g["key"]] = {"pose": want[g["key"]], "source_sha256": _sha(got[g["key"]]),
                                    "text_rays": text_rays(want[g["key"]], text, occ)}
+            if cams:
+                shots_rec[g['key']]['pose'] = submitted[g['key']]
+                shots_rec[g['key']]['entry_png_sha256'] = _sha(handed/'img'/g['image'])
     if photos_bad:
         raise KitError("参考照片不能用：\n- " + "\n- ".join(sorted(set(photos_bad))[:20]))
     leak = set(leaks(json.dumps(task, ensure_ascii=False), words(design)))
@@ -532,7 +594,8 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
     files = sorted(p.relative_to(handed).as_posix() for p in handed.rglob("*") if p.is_file())
     wr(out / "plan.json", {"schema": SCHEMA_PLAN, "level": level, "round": round_name, "seed": seed,
                            "visual_sha": visual["visual_sha"], "geom_sha": visual["geom_sha"],
-                           "design_sha": _sha_json(review_projection(design)), "shots": shots_rec,
+                           "design_sha": _sha_json(projection), "shots": shots_rec,
+                           **({'feature_views': _feature_records(cams, pictures)} if cams else {}),
                            "handed": {f: _sha(handed / f) for f in files}})
     print(f"出题 {len(lay['groups'])} 组（含 canary {len(lay['canary']) if isinstance(lay['canary'], list) else 0} 组）：{rel(handed)}")
     if lay["canary"] == "unavailable":
@@ -645,7 +708,50 @@ def required(design, ints=None) -> set:
     return out
 
 
-def evaluate(level: int, round_name: str, design, visual) -> dict:
+def _verify_features(level, round_name, design, visual, md, pl, handed, want, projection):
+    from PIL import Image
+    task = rd(handed/'task.json')
+    groups = layout(design, pl['seed'])['groups']
+    sizes = {g['key']: _image_size(handed/'img'/g['image']) for g in groups if g['key'] is not None}
+    if md is None:
+        raise KitError('补充画面重算需要当前 BSP')
+    entry = {key: pl['shots'][key]['pose'] for key in want}
+    cams = blind_feature.cameras(design, entry, sizes, projection, blind_feature.scene(md, text_patterns()))
+    pictures = blind_feature.render(md, visual, level, cams)
+    if pl['level'] != level or pl['round'] != round_name or pl.get('feature_views') != _feature_records(cams, pictures):
+        raise KitError('补图记录的地图、目标、机位或像素与当前重算不符')
+    expected = {'round': round_name, 'instructions': PROMPT+FEATURE_PROMPT, 'groups': []}
+    allowed = {'task.json', 'answers.json'}
+    for g in groups:
+        group = {'group': g['group'], 'image': 'img/'+g['image'], 'questions': []}
+        allowed.add(group['image'])
+        if _sha(handed/group['image']) != pl['shots'][g['key'] or g['canary_of']].get('entry_png_sha256'):
+            raise KitError('原进门图或核对组进门图绑定不符')
+        for q in g['questions']:
+            question = {'id': q['id'], 'ask': q['ask'], 'photo': 'img/'+q['file']}
+            allowed.add(question['photo'])
+            reference = _source_file(q['photo'])
+            if reference is None:
+                raise KitError('原比对项的参考照片已不可用')
+            crop = _pixels(reference, q.get('box'))
+            with Image.open(handed/question['photo']) as im:
+                if im.size != crop.size or im.mode != 'RGB' or im.tobytes() != crop.tobytes():
+                    raise KitError('原参考照片裁框或核对组错配绑定不符')
+            token = blind_feature.binding(g, q)
+            if token in pictures:
+                view = 'img/'+blind_feature.filename(g, q)
+                allowed.add(view)
+                question['view'] = view
+                with Image.open(handed/view) as im:
+                    if im.format != 'PNG' or im.mode != 'RGB' or im.info or im.size != blind_feature.SIZE or im.tobytes() != pictures[token].tobytes():
+                        raise KitError('匿名补图与当前 BSP 在绑定机位重渲的像素不符')
+            group['questions'].append(question)
+        expected['groups'].append(group)
+    if task != expected or any(p.relative_to(handed).as_posix() not in allowed for p in handed.rglob('*') if p.is_file()):
+        raise KitError('补图的匿名题目、比对项、文件或核对组绑定不符')
+
+
+def evaluate(level: int, round_name: str, design, visual, md=None) -> dict:
     out = round_dir(level, round_name)
     plan_p, handed = out / "plan.json", out / "handed"
     ans_p = handed / "answers.json"
@@ -657,13 +763,13 @@ def evaluate(level: int, round_name: str, design, visual) -> dict:
         problems.append("plan.json 不是这一版的格式：重新出题")
     if pl.get("visual_sha") != visual["visual_sha"]:
         stale.append("画面变了（visual_sha 不同）：几何或可见材质改过")
-    if pl.get("design_sha") != _sha_json(review_projection(design)):
+    projection = review_projection(design)
+    if pl.get("design_sha") != _sha_json(projection):
         stale.append("设计里的 accept 或比对项改过")
     want = poses(design)
     for key, s in (pl.get("shots") or {}).items():
         w = want.get(key)
-        if w is None or float(np.linalg.norm(np.subtract(s["pose"]["pos"], w["pos"]))) > POS_TOL_U \
-                or abs(_normalise(s["pose"]["yaw"] - w["yaw"])) > ANG_TOL_DEG:
+        if w is None or not _pose_matches(s.get('pose'), w):
             stale.append(f"{key} 的机位和现在的设计对不上")
     for key in set(want) - set(pl.get("shots") or {}):
         stale.append(f"{key} 这一轮没审（新加的空间）")
@@ -679,6 +785,14 @@ def evaluate(level: int, round_name: str, design, visual) -> dict:
     for f in listed:
         if f not in files:
             problems.append(f"handed/{f} 不见了")
+    if not (stale or problems):
+        try:
+            if _has_features(projection):
+                _verify_features(level, round_name, design, visual, md, pl, handed, want, projection)
+            elif 'feature_views' in pl or any('view' in q for g in rd(handed/'task.json')['groups'] for q in g['questions']):
+                problems.append('本轮设计没有绑定补充画面')
+        except (KitError, OSError, KeyError, TypeError, ValueError) as e:
+            problems.append(f'补图核验失败：{e}')
     ws = words(design)
     for f in files:
         hit = leaks(f, ws)
@@ -712,7 +826,7 @@ def room_ok(r) -> bool:
 
 
 def collect(level: int, round_name: str, design, md, visual: dict) -> int:
-    ev = evaluate(level, round_name, design, visual)
+    ev = evaluate(level, round_name, design, visual, md)
     if ev["problems"] or ev["stale"]:
         raise KitError("这一轮不能收：\n- " + "\n- ".join((ev["stale"] + ev["problems"])[:30]))
     work = root() / "work" / f"L{level:02d}"
