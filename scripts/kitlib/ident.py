@@ -14,7 +14,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from shapely import affinity
@@ -22,7 +25,7 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import nearest_points, unary_union
 
 from geo import solid_parts
-from project import KIT, KitError, decision_items, level_dir, rd, rel, root, wr
+from project import KIT, KitError, decision_items, level_dir, rd, rel, root, sources, wr
 
 SINGLE = ("颜色", "图案", "比例", "文字", "相对位置")  # a single thing
 PATCH = ("疏密", "高低", "范围")  # a patch of many things (trees, lawn, paving)
@@ -525,9 +528,117 @@ def _reviews(level_no):
     return rows if isinstance(rows, list) else []
 
 
+def review_evidence(level_no):
+    path = root() / "work" / f"L{level_no:02d}" / "ident-review-evidence.json"
+    try:
+        rows = rd(path) if path.exists() else []
+    except ValueError as exc:
+        raise KitError(f"{rel(path)} 不是有效的 JSON") from exc
+    by_picture = {}
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and text(row.get("id")) and text(row.get("visual_sha")):
+            key = (row["id"], row["visual_sha"])
+            by_picture[key] = None if key in by_picture else row.get("items")
+    return by_picture
+
+
+def _incomparable(answer):
+    return isinstance(answer, str) and answer.strip().startswith("不可比")
+
+
+def review_differences(row, compare):
+    result = row.get("result") or {}
+    if not isinstance(result, dict):
+        return {}
+    return {item: result.get(item) or "没答" for item in compare
+            if not _incomparable(result.get(item)) and not str(result.get(item) or "").startswith("一样")}
+
+
 def review_failed(row, compare):
-    res = row.get("result") or {}
-    return any(not (isinstance(res.get(c), str) and res[c].startswith("一样")) for c in compare)
+    return bool(review_differences(row, compare))
+
+
+@dataclass
+class Review:
+    differences: dict = field(default_factory=dict)
+    incomparable: dict = field(default_factory=dict)
+    errors: list = field(default_factory=list)
+
+    @property
+    def status(self):
+        if self.differences:
+            return "different"
+        if self.errors:
+            return "pending"
+        return "incomparable" if self.incomparable else "complete"
+
+
+def assess_review(row, entry, evidence):
+    """Use the independent record of which references were shown and what each can establish."""
+    compare = entry.get("compare") or []
+    result = row.get("result")
+    assessed = Review(review_differences(row, compare))
+    if not isinstance(result, dict):
+        assessed.errors.append("result 必须逐项填写，禁止整条答不可比")
+        return assessed
+    picture = row.get("visual_sha")
+    facts = evidence.get((entry["key"], picture)) if text(picture) else None
+    for item, answer in result.items():
+        if not _incomparable(answer):
+            continue
+        if item not in compare or item not in ("图案", "比例"):
+            assessed.errors.append(f"{item} 禁止答不可比，仅限 compare 里的图案、比例")
+            continue
+        refs = facts.get(item) if isinstance(facts, dict) else None
+        if not isinstance(refs, dict) or not refs or set(entry.get("refs") or []) - refs.keys():
+            assessed.errors.append(f"{item} 不可比缺当前 visual_sha 的逐项独立审阅，须列出全部设计参照和已采用的补照")
+            continue
+        prefix = re.match(r"^不可比\s*[：:]\s*", answer.strip())
+        details = {}
+        duplicate = False
+        parts = re.split(r"[；;\n]", answer.strip()[prefix.end():]) if prefix else []
+        for part in parts:
+            label, _, detail = part.strip().replace("：", ":", 1).partition(":")
+            if label.strip() in details:
+                duplicate = True
+            details[label.strip()] = detail.strip()
+        needed = details.pop("缺", "")
+        if duplicate or set(details) != set(refs) or not all(map(text, details.values())) or not text(needed):
+            assessed.errors.append(f"{item} 不可比须写每张参照的物理原因及缺什么证据（缺：…）")
+            continue
+        srcs, errors = sources(), []
+        for ref, verdict in refs.items():
+            src = srcs.get(ref, {})
+            aerial = src.get("type") == "panorama" and "航拍" in (src.get("title") or "")
+            if verdict == "航拍" and aerial and re.search(r"分辨率|像素|俯角|俯视|透视|拍摄距离", details[ref]):
+                continue
+            if verdict in ("遮挡", "裁切") and verdict in details[ref]:
+                continue
+            errors.append(f"{item} 的参照 {ref} 按可判处理，不能答不可比")
+        if errors:
+            assessed.errors.extend(errors)
+        else:
+            assessed.incomparable[item] = {"reasons": details, "needed": needed}
+    return assessed
+
+
+def write_review_status(path, original, statuses, visual_sha):
+    """Annotate the existing list without changing any of the generator's build or approval fields."""
+    if not isinstance(original, list) or not path.is_file():
+        return
+    rows = [{**row, **statuses[row["id"]], "review_visual_sha": visual_sha}
+            if isinstance(row, dict) and row.get("id") in statuses else row for row in original]
+    if rows == original:
+        return
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
+        temp_path = Path(tmp.name)
+        try:
+            tmp.write(json.dumps(rows, ensure_ascii=False, indent=1) + "\n")
+            tmp.close()
+            if rd(path) == original:
+                os.replace(temp_path, path)
+        finally:
+            temp_path.unlink(missing_ok=True)
 
 
 def failed_rounds(rows, key, compare):
@@ -553,6 +664,7 @@ def run_check(level_no, vmf, step):
     done_rows = rd(done_p) if done_p.exists() else []
     done = {r.get("id"): r for r in done_rows if isinstance(r, dict)}
     reviews = _reviews(level_no)
+    evidence = review_evidence(level_no)
     found = _vmf_contents(vmf)
     tol_u = dec("ident_place_tol_m") / U
     dens_tol = dec("ident_density_tol")
@@ -562,6 +674,7 @@ def run_check(level_no, vmf, step):
         row = done.get(key)
         compare = e.get("compare") or []
         failed = failed_rounds(reviews, key, compare)
+        review = None
         if row is None:
             problems.append("ident.done.json 里没有这一条：写清在 VMF 里用什么做的")
         elif row.get("done") == "dropped":
@@ -615,26 +728,33 @@ def run_check(level_no, vmf, step):
                     elif not any(w is None or w.intersects(near) for w in hit):
                         problems.append(f"实体 {x['entity']} 不在这一条的位置上")
             last = next((r for r in reversed(reviews) if r.get("id") == key), None)
-            if last is not None and review_failed(last, compare):
+            review = assess_review(last, e, evidence) if last is not None else None
+            if review and review.differences:
                 if _sig(made) == _sig(last.get("made_with")):
                     problems.append("上次眼高比对没过，这次做法（made_with）没变：要换做法")
                 if not text(row.get("changed")):
                     problems.append("上次眼高比对没过：changed 写一句这次改了什么")
-        if len(failed) >= 3 and status != "dropped":
+        if len(failed) >= 3 and status != "dropped" and (review is None or review.differences or not review.incomparable):
             status = "stopped"
             notes.append(f"已比对 {len(failed)} 轮仍不一样：停止重试，G9 消息里单列，交负责人定")
             problems = []
+        if review:
+            if review.status == "incomparable":
+                status = "incomparable"
+                notes.append("眼高比对有不可比项：" + "、".join(review.incomparable))
         if problems:
             status = "missing"
         results.append({"key": key, "what": e.get("what"), "status": status, "problems": problems, "notes": notes,
+                        "review_errors": review.errors if review else [],
                         "made_with": (row or {}).get("made_with")})
-    bad = [r for r in results if r["status"] == "missing"]
+    bad = [r for r in results if r["status"] == "missing" or r["review_errors"]]
     rec = {"level": level_no, "step": step, "scope": "geometry" if geometry_only else "all", "vmf": rel(vmf),
            "vmf_sha": vmf_sha(vmf), "ident_sha": summary["sha"], "passed": not bad, "entries": results}
     wr(work / "ident-check.json", rec)
     for r in results:
-        if r["status"] != "ok" or r["notes"]:
-            print(f"{'差 ' if r['status'] == 'missing' else '注 '}{r['key']}（{r['what']}）：" + "；".join(r["problems"] + r["notes"]))
+        if r["status"] != "ok" or r["notes"] or r["review_errors"]:
+            print(f"{'差 ' if r['status'] == 'missing' or r['review_errors'] else '注 '}{r['key']}（{r['what']}）："
+                  + "；".join(r["problems"] + r["review_errors"] + r["notes"]))
     print(f"kit ident L{level_no:02d}（{step}，{'只查 geometry 条目' if geometry_only else '全部条目'}）：{len(results)} 条，"
           f"{'全部做了' if not bad else f'还差 {len(bad)} 条，先补完再编译'}；{rel(work / 'ident-check.json')}")
     return 1 if bad else 0
@@ -662,7 +782,7 @@ def gate(level_no, vmf, step):
     if not geometry_only and rec.get("scope") != "all":
         return [f"kit ident 只查了 geometry 条目（G3、G4 的范围）：G5 起重跑 {run}"]
     rows = {r["key"]: r for r in rec.get("entries", [])}
-    miss = [e for e in need if rows.get(e["key"], {}).get("status") not in ("ok", "dropped", "stopped")]
+    miss = [e for e in need if rows.get(e["key"], {}).get("status") not in ("ok", "dropped", "stopped", "incomparable")]
     if not miss:
         return None
     return [f"要素表还差 {len(miss)} 条"] + [f"{e['key']}（{e.get('what', '')}）：" + "；".join(rows.get(e["key"], {}).get("problems") or ["没核对"])

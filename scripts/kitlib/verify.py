@@ -1184,54 +1184,81 @@ def check_ident(c):
 
 
 def check_ident_table(c, summary):
-    """R3 with a design-side element table (design/detail/L<nn>/ident.json): every entry has an eye-level comparison
-    on this BSP (work/L<nn>/ident-review.json) and every compared item came out the same, or was dropped with the
-    user's consent. Entries compared three times without passing stop retrying and are listed for G9."""
+    """R3 compares every item on the current picture and reports missing evidence separately from differences."""
     import ident as ident_mod
     from checkcontract import file_hash
     rep = c.rep
     work = root() / "work" / f"L{c.level:02d}"
     review_p, done_p = work / "ident-review.json", work / "ident.done.json"
-    c.rule_input_paths = getattr(c, "rule_input_paths", set()) | {level_dir(c.level) / "ident.json", review_p, done_p}
+    c.rule_input_paths = getattr(c, "rule_input_paths", set()) | {
+        level_dir(c.level) / "ident.json", review_p, done_p, work / "ident-review-evidence.json",
+        root() / "sources" / "index.json",
+    }
     # R3 和 R4 用同一个“画面”指纹：快速档和完整编译几何、可见材质不变时是同一张画面，不用重拍。
     import vmap
     map_hash = vmap.visual_sha(c.md)["visual_sha"] if getattr(c, "md", None) is not None else file_hash(c.bsp_path)
     reviews = ident_mod._reviews(c.level)
-    done = {r.get("id"): r for r in (rd(done_p) if done_p.exists() else []) if isinstance(r, dict)}
+    evidence = ident_mod.review_evidence(c.level)
+    done_rows = rd(done_p) if done_p.exists() else []
+    done = {r.get("id"): r for r in done_rows if isinstance(r, dict)}
     must, complete, dropped, stopped = 0, 0, [], []
+    different, incomparable, all_incomparable = [], [], []
+    statuses = {}
     for e in summary["entries"]:
         key, compare = e["key"], e.get("compare") or []
         must += 1
         rep.object_checked("R3", key)
         row = done.get(key) or {}
         if row.get("done") == "dropped":
-            dropped.append({"id": key, "reason": row.get("reason"), "approval": row.get("approval")})
             if not (ident_mod.text(row.get("reason")) and ident_mod.text(row.get("approval"))):
                 rep.add("R3", f"{key} 放弃缺理由或负责人同意记录", "要素表上的东西不能省，只能经负责人同意放弃。",
                         "在 ident.done.json 写 reason 和 approval（负责人原话）。", key=key)
+                statuses[key] = {"review_status": "pending", "review_incomparable": []}
+            else:
+                dropped.append({"id": key, "reason": row["reason"], "approval": row["approval"]})
+                statuses[key] = {"review_status": "dropped", "review_incomparable": []}
             continue
         rounds = ident_mod.failed_rounds(reviews, key, compare)
         current = [r for r in reviews if r.get("id") == key and (r.get("visual_sha") or r.get("bsp_sha256")) == map_hash]
         if not current:
+            statuses[key] = {"review_status": "pending", "review_incomparable": []}
             rep.add("R3", f"{key}（{e.get('what', '')}）没有当前画面的眼高比对记录",
                     "要素表每条要和实景照片并排比过，比的是这张地图。",
                     "按 G9 拍这一条的眼高画面和照片并排，交看不到设计的子 agent 按 compare 逐项答，写进 ident-review.json"
                     "（写 visual_sha，旧记录只写 bsp_sha256 的不算当前画面）。", key=key)
             continue
         last = current[-1]
-        if ident_mod.review_failed(last, compare):
-            res = last.get("result") or {}
-            diff = "；".join(f"{k}：{res.get(k) or '没答'}" for k in compare if not str(res.get(k) or "").startswith("一样"))
+        assessment = ident_mod.assess_review(last, e, evidence)
+        statuses[key] = {"review_status": assessment.status, "review_incomparable": list(assessment.incomparable)}
+        for error in assessment.errors:
+            rep.add("R3", f"{key} 比对不合规：{error}", "不可比需要当轮全部参照的逐项独立审阅及缺证说明。",
+                    "按 G9 第 8 条补证据或对可判内容重新作答。", key=key)
+        if assessment.incomparable:
+            item = {"id": key, "what": e.get("what"), "items": assessment.incomparable}
+            incomparable.append(item)
+            if len(assessment.incomparable) == len(compare):
+                all_incomparable.append(item)
+            rep.uncovered("R3", key, "不可比，待负责人处置：" + "、".join(assessment.incomparable))
+        if assessment.differences:
+            diff = "；".join(f"{k}：{v}" for k, v in assessment.differences.items())
+            item = {"id": key, "what": e.get("what"), "diff": diff, "failed_rounds": len(rounds)}
+            different.append(item)
             if len(rounds) >= 3:
-                stopped.append({"id": key, "what": e.get("what"), "diff": diff})
+                stopped.append(item)
                 rep.add("R3", f"{key}（{e.get('what', '')}）比对 {len(rounds)} 轮仍不一样，已停止重试：{diff}",
                         "同一条改了几次还不像，再改下去是凑。", "在 G9 消息里单列，交负责人定。", key=key)
             else:
                 rep.add("R3", f"{key}（{e.get('what', '')}）和照片不一样：{diff}", "要素表上的东西做得不像，就认不出这是哪儿。",
                         "换做法再生成；kit ident 会要求这次的 made_with 和上次不同并写 changed。", key=key)
-            continue
-        complete += 1
-    c.ident = {"must": must, "complete": complete, "dropped": dropped, "stopped": stopped, "source": "design"}
+        elif assessment.status == "complete":
+            complete += 1
+    pending = [key for key, status in statuses.items() if status["review_status"] == "pending"]
+    c.ident = {"must": must, "complete": complete, "different": different, "incomparable": incomparable,
+               "dropped": dropped, "stopped": stopped, "all_incomparable": all_incomparable, "pending": pending,
+               "counts": {"complete": complete, "different": len(different), "incomparable": len(incomparable),
+                          "dropped": len(dropped)},
+               "source": "design"}
+    c.ident_ledger = done_p, done_rows, statuses, map_hash
 
 
 def check_text(c, md, design):
@@ -4455,6 +4482,9 @@ def report(c, level, step, groups, bsp, vmf, log, a, secs):
 
 
 def write(c, level, step, groups, bsp, vmf, log, a, secs):
+    if getattr(c, "ident_ledger", None) and not getattr(a, "out", None):
+        from ident import write_review_status
+        write_review_status(*c.ident_ledger)
     out = report(c, level, step, groups, bsp, vmf, log, a, secs)
     passed, uncovered = out["passed"], out["static_uncovered"]
     n_fail, n_warn, pending, checks = out["fail"], out["warn"], out["pending_full"], out["checks"]
@@ -4512,7 +4542,14 @@ def markdown(o):
     if "ident" in o:
         ident = o["ident"]
         title = "要素表（设计）" if ident.get("source") == "design" else "外观识别要素"
-        L += [f"## {title}", "", f"必做 {ident['must']} 项，完成 {ident['complete']} 项。", ""]
+        L += [f"## {title}", ""]
+        if ident.get("source") == "design":
+            L += [f"必做 {ident['must']} 条，通过 {ident['complete']} 条，不一样 {len(ident['different'])} 条，"
+                  f"含不可比项 {len(ident['incomparable'])} 条，放弃 {len(ident['dropped'])} 条，"
+                  f"其余未完成 {len(ident['pending'])} 条。"
+                  "同一条可同时有不一样项和不可比项。", ""]
+        else:
+            L += [f"必做 {ident['must']} 项，完成 {ident['complete']} 项。", ""]
         if ident["dropped"]:
             L += ["已放弃的条目", ""]
             L += [f"- {row['id']}（{row['reason'] or '缺理由'}，{row['approval'] or '缺用户同意记录'}）"
@@ -4521,6 +4558,18 @@ def markdown(o):
         if ident.get("stopped"):
             L += ["比对三轮仍不一样、已停止重试的条目（G9 消息单列，交负责人定）", ""]
             L += [f"- {row['id']}（{row['what']}）：{row['diff']}" for row in ident["stopped"]]
+            L.append("")
+        all_incomparable = {row["id"] for row in ident.get("all_incomparable", [])}
+        for title, rows in (("含部分不可比项的要素", [r for r in ident.get("incomparable", []) if r["id"] not in all_incomparable]),
+                            ("无任何可比项的要素", ident.get("all_incomparable", []))):
+            if not rows:
+                continue
+            L += [f"### {title}（{len(rows)} 条）", "", "交负责人决定补素材、改设计或同意放弃。", ""]
+            for row in rows:
+                L.append(f"- `{row['id']}`")
+                for item, detail in row["items"].items():
+                    why = "；".join(f"{ref} {reason}" for ref, reason in detail["reasons"].items())
+                    L.append(f"  - {item}。{why}。缺 {detail['needed']}。")
             L.append("")
     if o["findings"]:
         L += ["## 问题", ""]

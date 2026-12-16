@@ -64,6 +64,8 @@ def rule_version(cid):
         dependencies += ["capabilities.py"]
     if cid in ("H1", "H2", "H3"):
         dependencies += ["watercheck.py"]
+    if cid == "R3":
+        dependencies += ["ident.py"]
     versions = {p: file_hash(KIT / "scripts/kitlib" / p) for p in dependencies}
     for package in (("srctools", "numpy", "scipy", "shapely") if group != "fresh" else ()):
         try:

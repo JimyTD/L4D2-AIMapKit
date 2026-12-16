@@ -11,7 +11,7 @@
 - **最终地图**：编译用的 VMF（含它引用的实例文件，只用来判断新旧）、编译出来的 BSP、编译日志；
 - **设计数据**：kit 产出的 spec.json、elements.json，项目的 decisions.json、campaign.json；
 - **游戏文件**：FGD、原版地图、模型和材质（游戏目录和 BSP 打包的文件）。
-- **外观核对输入**：G5 模型本地正面轴声明；要素表（设计侧 `design/detail/L<nn>/ident.json`）、做法记录 `ident.done.json`、编译前核对结果 `ident-check.json` 和带当前 BSP 指纹的眼高比对 `ident-review.json`。
+- **外观核对输入**：G5 模型本地正面轴声明、设计侧 `design/detail/L<nn>/ident.json`、做法记录 `ident.done.json`、编译前核对结果 `ident-check.json`、带当前画面指纹的 `ident-review.json`，以及不可比项的独立参照审阅 `ident-review-evidence.json` 和来源索引 `sources/index.json`。
 
 不读任何生成器的代码和中间数据（parts.json、placements.json 等）；读生成器代码只为比较修改时间（F1）。
 
@@ -31,7 +31,7 @@ kit verify <关号> [--step G3|G4|G5|G6|G7|G9] [--build quick|full] [--only 组,
 - 生成器写完 VMF 后跑 `kit inputs <关号> --vmf <VMF> --used <这一关读过的待决定项 id，逗号分隔>`，在 VMF 旁边写 `<地图>.inputs.json`（这张图用到的标准值、spec 指纹），F1 按它判断（见 F1）。
 - 阈值全部从 `standards/decisions.json` 读。项目还没有的项，用 Kit 模板（`assets/decisions-template.json` 的 start）里的起始值跑，报告开头列为“待补”，按 [G0](steps/G0-art-standard.md) 第 7 条加进项目（暂定，写 why 和 verify）。
 
-- **要素表门槛**：本关有设计侧要素表时，先查 `kit ident` 有没有在这份 VMF 上通过（G3、G4 只查 `geometry: true` 的条目，G5 起查全部）。没过、没跑、VMF 或要素表之后改过，都只报要素表还差哪几条，不跑技术检查，退出码 1。
+- **要素表门槛**：本关有设计侧要素表时，先查 `kit ident` 的做法与位置检查是否覆盖这份 VMF（G3、G4 只查 `geometry: true` 的条目，G5 起查全部）。做法或位置没过、没跑、VMF 或要素表之后改过时，只报要素表还差哪几条并退出 1。不可比答案的合规错误由 R3 在当前画面上复核并报出。
 ## 快速档和完整编译
 
 完整编译（完整 vvis、不加 -fast 的 vrad）要一个小时以上。问题要在快速编译上查出来，不能等完整编译以后才发现：花了钱买广告，才发现产品有问题。所以：
@@ -140,7 +140,10 @@ kit verify <关号> [--step G3|G4|G5|G6|G7|G9] [--build quick|full] [--only 组,
 
 - **R1 没有缺失或 0 字节的资源**：地图用到的模型、材质（笔刷面、覆盖、贴花、模型自带的）在 BSP 打包或游戏里都找得到；打包里没有 0 字节的文件。
 - **R2 打包的贴图是 VTF 7.4、尺寸是 2 的幂**。
-- **R3 要素表的东西做像了**：设计侧有要素表的，每条在当前**画面**上有眼高比对记录（`ident-review.json`，见 [G9](steps/G9-delivery.md)），`compare` 每一项都答“一样”；放弃的要有理由和负责人同意记录；三轮仍不一样的停止重试，单列交负责人。“当前画面”和 R4 是同一个 `visual_sha`（几何加可见材质内容），快速档和完整编译画面一样就都认，不用重拍；旧记录只写 `bsp_sha256` 的算不出当前画面，不算过。没有设计侧要素表的关按 `work/L<nn>/ident.json` 旧台账查：必做项 `done: true`，附当前画面的近景或几何复算证据。
+- **R3 要素表的东西做像了**。设计侧有要素表的，每条须有当前画面的眼高比对记录（`ident-review.json`，见 [G9](steps/G9-delivery.md)）。`compare` 逐项作答，全部一样才计入 `complete`。不一样按 `visual_sha` 计失败轮，三轮仍不一样时单列并停止重试。放弃须有理由和负责人同意记录。`visual_sha` 和 R4 同口径，快速档和完整编译画面一致时可以沿用。没有设计侧要素表的关继续按 `work/L<nn>/ident.json` 旧台账核对，必做项写 `done: true` 并附当前画面的近景或几何复算证据。
+  - 只有 `图案`、`比例` 可以答“不可比”。`kit ident` 和 R3 一起核对独立审阅记录，要求当前 `visual_sha`、全部设计参照和实际采用的补照、每张参照的物理原因及缺什么证据。任一参照可判、答错比较项、整条答不可比或缺依据均报错。照片的可见性由独立审阅者判读。
+  - 合规不可比保留为未完成，既不计失败轮，也不计 `complete`。`verify.json` 和 `VERIFY.md` 分开列通过、不一样、不可比和放弃。同一条里有真差异和不可比时，两类问题都记录。全项不可比单列交负责人。正常 `kit verify` 还在设计侧 `ident.done.json` 的既有做法记录中附 `review_status`、`review_incomparable` 和 `review_visual_sha`。G9 可先出待拍板材料，全部不可比项经处置后才可登记。
+  - 有 `颜色` 比较项时，盲审提示词须包含 [G9 第 8 条](steps/G9-delivery.md) 的三条颜色规则。对照图先归一化亮度，再比色相、色族和画面内各部位的相对明暗。整体偏亮或偏暗，以及光影、天空、雾霾、投影和反光造成的偏差，应在判读时排除。R3 读取逐项判读结果，色族或相对明暗关系确有差异的仍按“不一样”报错。
 
 ### 文字（text，G5 起）
 

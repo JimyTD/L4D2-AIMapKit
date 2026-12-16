@@ -152,16 +152,99 @@ def run() -> int:
             f"    Path(r'{work / 'ident-review.json'}').write_text(json.dumps(rows), encoding='utf-8')\n"
             f"    c = C(); c.level = 1; c.bsp_path = Path(r'{bsp}'); c.rep = verify.Report()\n"
             "    verify.check_ident(c)\n"
-            "    return [f['what'] for f in c.rep.findings if f['check'] == 'R3'], c.ident\n"
+            "    return [f['what'] for f in c.rep.findings if f['check'] == 'R3' and f['severity'] == 'FAIL'], c.ident\n"
             f"same = {same!r}\nsha = '{sha}'\n"
             f"ok = [{{'id': k, 'bsp_sha256': sha, 'result': same}} for k in ('{KEY_GRASS}', '{KEY_TREES}')]\n"
             "print('NONE', run([])[0])\n"
             "print('OK', run(ok))\n"
             f"bad = [{{'id': '{KEY_GRASS}', 'bsp_sha256': s, 'result': {{'颜色': '不一样：发黄', '范围': '一样'}}}} for s in ('a', 'b', sha)] + ok[1:]\n"
-            "print('STOP', run(bad))\n"))
+            "print('STOP', run(bad))\n"
+            "for label, color in (\n"
+            "    ('COLOR_DARK', '一样：整体偏暗，归一化后仍是同一色族且部位相对明暗一致'),\n"
+            "    ('COLOR_FAMILY', '不一样：归一化后，参照为斑驳灰绿，渲染主体为黄褐并有分明的深绿分色'),\n"
+            "):\n"
+            "    row = {**ok[0], 'result': {'颜色': color, '范围': '一样'}}\n"
+            "    errors, counts = run([row, ok[1]])\n"
+            "    rounds = ident.failed_rounds([row], row['id'], ['颜色', '范围'])\n"
+            "    print(label, len(rounds), counts['complete'], errors)\n"))
         res.append(("R3 新口径：没有当前画面的比对记录就报", "没有当前画面的眼高比对记录" in r3, r3[-600:]))
         res.append(("R3 新口径：每项都一样才算完成", "OK ([], {'must': 2, 'complete': 2" in r3, r3[-600:]))
         res.append(("R3 新口径：三轮仍不一样就停止重试、单列", "已停止重试" in r3 and "'stopped': [{" in r3, r3[-600:]))
+        res.append(("R3 颜色：归一化后只有整体亮度差异，通过且不计失败轮",
+                    "COLOR_DARK 0 2 []" in r3.splitlines(), r3[-600:]))
+        color_family = next((line for line in r3.splitlines() if line.startswith("COLOR_FAMILY ")), "")
+        res.append(("R3 颜色：归一化后色族不同，报错且计入失败轮",
+                    color_family.startswith("COLOR_FAMILY 1 1 [") and "和照片不一样" in color_family
+                    and "黄褐" in color_family, r3[-600:]))
+        edit(proj, "sources/index.json", lambda rows: rows[-1].update(type="panorama", title="自测航拍全景"))
+        edit(proj, f"{L}/ident.json", lambda data: next(e for e in data["entries"] if e["key"] == KEY_GRASS).update(compare=["图案"]))
+        (work / "ident-review-evidence.json").write_text(json.dumps([
+            {"id": KEY_GRASS, "visual_sha": sha, "items": {"图案": {"S0002": "航拍"}}},
+        ]), encoding="utf-8")
+        cases = {
+            "合规": {"图案": "不可比：S0002：草地纹样只占数个像素；缺：同向近景照"},
+            "整条": "不可比：没拍到",
+            "缺证据": {"图案": "不可比：S0002：草地纹样只占数个像素"},
+            "禁用项": {"图案": "一样", "颜色": "不可比：光不同"},
+        }
+        for label, result in cases.items():
+            review_path = work / "ident-review.json"
+            review_path.write_text(json.dumps([
+                {"id": KEY_GRASS, "visual_sha": sha, "made_with": done[0]["made_with"], "result": result},
+            ]), encoding="utf-8")
+            code, output = kit(proj, "ident", "1", "--vmf", str(vmf))
+            # Rows in the original fixture still have TEST/GRASS on disk.
+            report = json.loads((work / "ident-check.json").read_text(encoding="utf-8"))
+            record = next(e for e in report["entries"] if e["key"] == KEY_GRASS)
+            expected = label == "合规"
+            res.append((f"kit ident 不可比：{label}", (code == 0) == expected
+                        and bool(record["review_errors"]) != expected
+                        and (record["status"] == "incomparable") == expected, output[-600:]))
+        r3 = inproc(proj, f'''
+import ident, verify, checkcontract
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+key, sha = {KEY_GRASS!r}, {sha!r}
+done_path = Path(r'{work / "ident.done.json"}')
+evidence_path = Path(r'{work / "ident-review-evidence.json"}')
+entry = next(e for e in ident.load_summary(1)['entries'] if e['key'] == key)
+answer = '不可比：S0002：纹样只占数个像素；缺：同向近景照'
+def run(rows):
+    c = SimpleNamespace(level=1, bsp_path=Path(r'{bsp}'), rep=verify.Report())
+    with patch.object(ident, '_reviews', return_value=rows):
+        verify.check_ident_table(c, {{'entries': [entry]}})
+    return c
+row = {{'id': key, 'visual_sha': sha, 'result': {{'图案': answer}}}}
+c = run([row] * 3)
+print('INCOMPARABLE', c.ident['complete'], len(c.ident['different']), len(c.ident['all_incomparable']),
+      len(c.ident['stopped']), len(ident.failed_rounds([row] * 3, key, ['图案'])), len(c.rep.findings),
+      checkcontract.result('R3', c.rep)['state'])
+ident.write_review_status(*c.ident_ledger)
+ledger = json.loads(done_path.read_text(encoding='utf-8'))
+print('LEDGER', ledger[0]['done'], ledger[0]['review_status'], ledger[0]['review_visual_sha'] == sha)
+review = json.loads(evidence_path.read_text(encoding='utf-8'))
+review[0]['items']['图案']['S9999'] = '可判'
+evidence_path.write_text(json.dumps(review), encoding='utf-8')
+row['result']['图案'] = answer.replace('；缺', '；S9999：轮廓清楚；缺')
+print('VISIBLE', run([row]).rep.findings[0]['what'])
+review[0]['items']['图案']['S9999'] = '裁切'
+evidence_path.write_text(json.dumps(review), encoding='utf-8')
+row['result']['图案'] = answer.replace('；缺', '；S9999：草地近侧被裁切；缺')
+c = run([row])
+print('CROPPED', len(c.rep.findings), len(c.ident['all_incomparable']))
+review[0]['visual_sha'] = 'stale'
+evidence_path.write_text(json.dumps(review), encoding='utf-8')
+print('STALE', run([row]).rep.findings[0]['what'])
+''')
+        for label, match in (
+            ("合规不可比不计任一通过或失败轮且作为未覆盖项", "INCOMPARABLE 0 0 1 0 0 0 unsupported"),
+            ("写入做法记录的独立状态及画面指纹", "LEDGER True incomparable True"),
+            ("独立审阅标明参照可判时 R3 报错", "S9999 按可判处理，不能答不可比"),
+            ("非航拍参照确实裁切时可答不可比", "CROPPED 0 1"),
+            ("独立审阅画面过期时 R3 报错", "缺当前 visual_sha 的逐项独立审阅"),
+        ):
+            res.append((f"R3 不可比：{label}", match in r3 and "Traceback" not in r3, r3[-800:]))
         (proj / L / "preview.json").write_text(json.dumps({"views": [{"id": "v1", "at": [20, 18], "yaw_deg": 90, "photo": "S0002"}]}),
                                                encoding="utf-8")
         code, out = kit(proj, "detail", "describe", "1")
