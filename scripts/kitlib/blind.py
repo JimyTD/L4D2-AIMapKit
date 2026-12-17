@@ -39,7 +39,8 @@ SUPER = ("房间", "空间", "室内", "场所", "建筑", "地方", "屋子", "
 BASIS = ("see", "read", "guess")
 RESULTS = ("same", "diff", "unsure")
 PHOTO_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
-SCHEMA_PLAN = "kit.blind-plan/2"
+LEGACY_PLAN = "kit.blind-plan/2"
+SCHEMA_PLAN = "kit.blind-plan/3"
 SCHEMA_RECORD = "kit.interior-review/2"
 STOP_ROUNDS = 3  # a room that failed on this many different pictures stops retrying and goes to G9
 
@@ -363,7 +364,12 @@ def leaks(text, ws) -> list:
 
 def _dhash(path) -> int:
     from PIL import Image
-    im = Image.open(path).convert("L").resize((9, 8))
+    with Image.open(path) as im:
+        return _dhash_pixels(im)
+
+
+def _dhash_pixels(im) -> int:
+    im = im.convert("L").resize((9, 8))
     px = list(im.getdata())
     return sum(1 << i for i in range(64) if px[(i // 8) * 9 + i % 8] > px[(i // 8) * 9 + i % 8 + 1])
 
@@ -387,7 +393,114 @@ def _reencode(src: Path, dst: Path, box=None) -> None:
 
 # ---------------------------------------------------------------- the round layout (recomputed, never stored)
 
-def layout(design, seed: str) -> dict:
+CANARY_ASK = "两张图显示的是同一个局部吗？"
+CANARY_PROMPT = ("\n若一组只问两张图是否显示同一个局部，第一问可留空，basis 写 see。"
+                 "逐题比较图里的可见内容，同一个局部答 same，不同局部答 diff。")
+CANARY_SAME_MAX = 4
+CANARY_DIFF_MIN = 24
+
+
+def _round_prompt(schema):
+    if schema == LEGACY_PLAN:
+        return PROMPT
+    return PROMPT.replace("是实景照片里框出的一块。", "是用于比较的参考画面。") + CANARY_PROMPT
+
+
+def _structured_crop(crop):
+    """Require edges in both directions, spread across the crop after suppressing pixel noise."""
+    from PIL import ImageFilter
+    grey = np.asarray(crop.convert("L").resize((64, 64)).filter(ImageFilter.GaussianBlur(1)), dtype=np.int16)
+    for axis in (0, 1):
+        edges = np.abs(np.diff(grey, axis=axis, append=np.take(grey, [-1], axis=axis))) >= 18
+        rows, cols = np.where(edges.reshape(4, 16, 4, 16).sum(axis=(1, 3)) >= 8)
+        if len(rows) < 4 or len(set(rows)) < 2 or len(set(cols)) < 2:
+            return False
+    return True
+
+
+def _canary_distances(anchor, same, different):
+    return (anchor ^ same).bit_count() <= CANARY_SAME_MAX and (anchor ^ different).bit_count() >= CANARY_DIFF_MIN
+
+
+def _crop_canary(groups, rng, token, image_for):
+    """Pick two structured crops using only the entry images in this round."""
+    from PIL import Image
+
+    side = rng.choice((112, 128, 144))
+    compression = rng.choice((3, 5, 7))
+    group_order = list(groups)
+    rng.shuffle(group_order)
+    candidates = []
+    for group in group_order:
+        image = _pixels(image_for(group))
+        shortest = min(image.size)
+        boxes = set()
+        for width in (shortest // 2, 2 * shortest // 3):
+            if width < 48:
+                continue
+            for x in (0, (image.width - width) // 2, image.width - width):
+                for y in (0, (image.height - width) // 2, image.height - width):
+                    boxes.add((x, y, x + width, y + width))
+        boxes = sorted(boxes)
+        rng.shuffle(boxes)
+        for box in boxes:
+            crop = image.crop(box)
+            if not _structured_crop(crop):
+                continue
+            anchor = crop.resize((160, 160), Image.Resampling.LANCZOS)
+            option = crop.resize((side, side), Image.Resampling.LANCZOS)
+            anchor_hash, option_hash = _dhash_pixels(anchor), _dhash_pixels(option)
+            for other, other_box, other_anchor_hash, other_option_hash in candidates:
+                if group is other and (box[0] < other_box[2] and other_box[0] < box[2]
+                                       and box[1] < other_box[3] and other_box[1] < box[3]):
+                    continue
+                if _canary_distances(other_anchor_hash, other_option_hash, option_hash):
+                    matching = _pixels(image_for(other)).crop(other_box)
+                    anchor = matching.resize((160, 160), Image.Resampling.LANCZOS)
+                    same, different = matching.resize((side, side), Image.Resampling.LANCZOS), option
+                elif _canary_distances(anchor_hash, option_hash, other_option_hash):
+                    same = option
+                    different = _pixels(image_for(other)).crop(other_box).resize((side, side), Image.Resampling.LANCZOS)
+                else:
+                    continue
+                choices = [("same", same), ("diff", different)]
+                rng.shuffle(choices)
+                g = {"key": None, "image": f"{token()}.png", "questions": []}
+                images = {g["image"]: anchor}
+                for i, (answer, pixels) in enumerate(choices, 1):
+                    name = f"{token()}.png"
+                    images[name] = pixels
+                    g["questions"].append({"id": f"q{i}", "ask": CANARY_ASK, "correct": answer, "file": name})
+                return g, images, compression
+            candidates.append((group, box, anchor_hash, option_hash))
+    return None, {}, compression
+
+
+def _photo_canary(proj, rng, token):
+    """Preserve the original draw order and layout for /2 rounds."""
+    pool = []
+    for key in sorted(proj):
+        for it in proj[key]["items"]:
+            if (it.get("photo") or {}).get("ref") and it.get("type"):
+                pool.append((key, it))
+    pairs = [(a, b) for a in pool for b in pool if a[0] != b[0] and a[1]["type"] == b[1]["type"]
+             and json.dumps(a[1].get("expect")) != json.dumps(b[1].get("expect"))]
+    if not pairs:
+        return None
+    (ka, ia), (_, ib) = pairs[rng.randrange(len(pairs))]
+    right, wrong = [{"item": ia["id"], "ask": ia.get("ask"), "photo": ia["photo"]["ref"], "box": ia["photo"].get("box"),
+                     "correct": "same"},
+                    {"item": ib["id"], "ask": ia.get("ask"), "photo": ib["photo"]["ref"], "box": ib["photo"].get("box"),
+                     "correct": "diff"}]
+    if rng.random() < 0.5:
+        right, wrong = wrong, right
+    qs = [{"id": f"q{i}", **q, "file": f"{token()}.png"} for i, q in enumerate((right, wrong), 1)]
+    # /2 drew the insertion position before the group image's name.
+    position = rng.randrange(len(proj) + 1)
+    return position, {"key": None, "canary_of": ka, "image": f"{token()}.png", "questions": qs}
+
+
+def layout(design, seed: str, *, schema=LEGACY_PLAN, image_for=None) -> dict:
     """Everything about a round that would give the answers away, recomputed from the seed and the design:
     group order, which group is which room, which question is which item, and the canary.
 
@@ -406,32 +519,31 @@ def layout(design, seed: str) -> dict:
             qs.append({"id": f"q{i}", "item": it.get("id"), "ask": it.get("ask"), "photo": ph.get("ref"),
                        "box": ph.get("box"), "file": f"{token()}.png"})
         groups.append({"key": key, "image": f"{token()}.png", "questions": qs})
-    # canary (2AFC): a room's picture against its own photo for one item and a photo of the same type
-    # with a different expected value from another room. Both "same" or both "unsure" means nobody looked.
-    pool = []
-    for key in sorted(proj):
-        for it in proj[key]["items"]:
-            if (it.get("photo") or {}).get("ref") and it.get("type"):
-                pool.append((key, it))
-    pairs = [(a, b) for a in pool for b in pool if a[0] != b[0] and a[1]["type"] == b[1]["type"]
-             and json.dumps(a[1].get("expect")) != json.dumps(b[1].get("expect"))]
     canary = "unavailable"
-    if pairs:
-        (ka, ia), (kb, ib) = pairs[rng.randrange(len(pairs))]
-        right, wrong = [{"item": ia["id"], "ask": ia.get("ask"), "photo": ia["photo"]["ref"], "box": ia["photo"].get("box"),
-                         "correct": "same"},
-                        {"item": ib["id"], "ask": ia.get("ask"), "photo": ib["photo"]["ref"], "box": ib["photo"].get("box"),
-                         "correct": "diff"}]
-        if rng.random() < 0.5:
-            right, wrong = wrong, right
-        qs = [{"id": f"q{i}", **q, "file": f"{token()}.png"} for i, q in enumerate((right, wrong), 1)]
-        groups.insert(rng.randrange(len(groups) + 1), {"key": None, "canary_of": ka, "image": f"{token()}.png", "questions": qs})
-        canary = []
+    images, compression = {}, None
+    if schema == LEGACY_PLAN:
+        picked = _photo_canary(proj, rng, token)
+        if picked:
+            groups.insert(*picked)
+            canary = []
+    elif image_for is not None:
+        group, images, compression = _crop_canary(groups, rng, token, image_for)
+        if group:
+            groups.insert(rng.randrange(len(groups) + 1), group)
+            canary = []
     for i, g in enumerate(groups, 1):
         g["group"] = f"g{i:02d}"
         if g["key"] is None:
             canary.append(g["group"])
-    return {"groups": groups, "canary": canary}
+    result = {"groups": groups, "canary": canary}
+    if schema == SCHEMA_PLAN:
+        result.update(canary_images=images, canary_compression=compression)
+    return result
+
+
+def _canary_task(group):
+    return {"group": group["group"], "image": f"img/{group['image']}", "questions": [
+        {"id": q["id"], "ask": q["ask"], "photo": f"img/{q['file']}"} for q in group["questions"]]}
 
 
 def _source_file(ref):
@@ -536,11 +648,13 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
     if bad:
         raise KitError("shots.json 和 Kit 算的机位对不上：\n- " + "\n- ".join(bad[:30]))
     seed = secrets.token_hex(16)
-    lay = layout(design, seed)
+    lay = layout(design, seed, schema=SCHEMA_PLAN, image_for=lambda g: got[g["key"]])
+    if lay["canary"] == "unavailable":
+        raise KitError("canary 不可判：当轮进门图找不到结构清楚且差异足够的两块画面")
     handed = out / "handed"
     if handed.exists() and any(handed.iterdir()):
         raise KitError('handed/ 已有文件：请用新轮次，避免把旧画面或标注一起交题')
-    task = {"round": round_name, "instructions": PROMPT, "groups": []}
+    task = {"round": round_name, "instructions": _round_prompt(SCHEMA_PLAN), "groups": []}
     shots_rec = {}
     text, occ = scene_tris(md, text_patterns())
     projection = review_projection(design)
@@ -555,7 +669,14 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
         task['instructions'] += FEATURE_PROMPT
     photos_bad = []
     for g in lay["groups"]:
-        src_key = g["key"] or g["canary_of"]
+        if g["key"] is None:
+            folder = handed / "img"
+            folder.mkdir(parents=True, exist_ok=True)
+            for filename, pixels in lay["canary_images"].items():
+                pixels.save(folder / filename, "PNG", compress_level=lay["canary_compression"])
+            task["groups"].append(_canary_task(g))
+            continue
+        src_key = g["key"]
         _reencode(got[src_key], handed / "img" / g["image"])
         tg = {"group": g["group"], "image": f"img/{g['image']}", "questions": []}
         for q in g["questions"]:
@@ -598,8 +719,6 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
                            **({'feature_views': _feature_records(cams, pictures)} if cams else {}),
                            "handed": {f: _sha(handed / f) for f in files}})
     print(f"出题 {len(lay['groups'])} 组（含 canary {len(lay['canary']) if isinstance(lay['canary'], list) else 0} 组）：{rel(handed)}")
-    if lay["canary"] == "unavailable":
-        print("注意：设计里没有能做 canary 的比对项（同一个 type 要有两条期望不同的），这一轮收回后判“不可判”")
     print("只把 handed/ 交给看不到设计的主模型档子 agent；答案存成 handed/answers.json，再跑 kit blind collect")
     return 0
 
@@ -613,10 +732,10 @@ def print_poses(design, visual) -> int:
 
 # ---------------------------------------------------------------- judge
 
-def judge(design, seed: str, answers) -> tuple[dict, list]:
+def judge(design, seed: str, answers, *, layout_data=None) -> tuple[dict, list]:
     """({key: {"use_ok", "form_ok", "reasons"}}, round-level problems) from the raw answers. The only inputs are
     what was asked (recomputed from the seed) and what the sub-agent said."""
-    lay = layout(design, seed)
+    lay = layout(design, seed) if layout_data is None else layout_data
     proj = review_projection(design)
     ints = interiors(design)
     problems = []
@@ -683,9 +802,11 @@ def judge(design, seed: str, answers) -> tuple[dict, list]:
             reasons.append("这间要比像不像，设计没写比对项")
         out[key] = {"use_ok": use_ok, "form_ok": form_ok, "reasons": reasons}
     if lay["canary"] == "unavailable":
-        problems.append("这一轮没有 canary（设计里没有同一 type、期望不同的两条比对项）：不可判")
+        problems.append("这一轮没有 canary：不可判" if "canary_images" in lay else
+                        "这一轮没有 canary（设计里没有同一 type、期望不同的两条比对项）：不可判")
     elif any(not all(c) for c in canary):
-        problems.append("canary 答错（正确照片没答 same，或错配照片没答 diff）：这一轮的答案不是看图答的")
+        problems.append("canary 答错（同一个局部须答 same，不同局部须答 diff）" if "canary_images" in lay else
+                        "canary 答错（正确照片没答 same，或错配照片没答 diff）：这一轮的答案不是看图答的")
     return out, problems
 
 
@@ -708,10 +829,10 @@ def required(design, ints=None) -> set:
     return out
 
 
-def _verify_features(level, round_name, design, visual, md, pl, handed, want, projection):
+def _verify_features(level, round_name, design, visual, md, pl, handed, want, projection, lay):
     from PIL import Image
     task = rd(handed/'task.json')
-    groups = layout(design, pl['seed'])['groups']
+    groups = lay['groups']
     sizes = {g['key']: _image_size(handed/'img'/g['image']) for g in groups if g['key'] is not None}
     if md is None:
         raise KitError('补充画面重算需要当前 BSP')
@@ -720,9 +841,13 @@ def _verify_features(level, round_name, design, visual, md, pl, handed, want, pr
     pictures = blind_feature.render(md, visual, level, cams)
     if pl['level'] != level or pl['round'] != round_name or pl.get('feature_views') != _feature_records(cams, pictures):
         raise KitError('补图记录的地图、目标、机位或像素与当前重算不符')
-    expected = {'round': round_name, 'instructions': PROMPT+FEATURE_PROMPT, 'groups': []}
+    expected = {'round': round_name, 'instructions': _round_prompt(pl['schema']) + FEATURE_PROMPT, 'groups': []}
     allowed = {'task.json', 'answers.json'}
     for g in groups:
+        if g['key'] is None and pl['schema'] == SCHEMA_PLAN:
+            expected['groups'].append(_canary_task(g))
+            allowed.update('img/' + name for name in lay['canary_images'])
+            continue
         group = {'group': g['group'], 'image': 'img/'+g['image'], 'questions': []}
         allowed.add(group['image'])
         if _sha(handed/group['image']) != pl['shots'][g['key'] or g['canary_of']].get('entry_png_sha256'):
@@ -759,7 +884,8 @@ def evaluate(level: int, round_name: str, design, visual, md=None) -> dict:
     if not plan_p.exists():
         return {"problems": [f"缺 {rel(plan_p)}：这一轮没出过题"], "stale": [], "rooms": {}}
     pl = rd(plan_p)
-    if pl.get("schema") != SCHEMA_PLAN:
+    schema = pl.get("schema")
+    if schema not in (LEGACY_PLAN, SCHEMA_PLAN):
         problems.append("plan.json 不是这一版的格式：重新出题")
     if pl.get("visual_sha") != visual["visual_sha"]:
         stale.append("画面变了（visual_sha 不同）：几何或可见材质改过")
@@ -785,10 +911,30 @@ def evaluate(level: int, round_name: str, design, visual, md=None) -> dict:
     for f in listed:
         if f not in files:
             problems.append(f"handed/{f} 不见了")
+    lay = None
+    if not (stale or problems) and schema == SCHEMA_PLAN:
+        from PIL import Image
+        try:
+            lay = layout(design, pl["seed"], schema=schema, image_for=lambda g: handed / "img" / g["image"])
+            if lay["canary"] == "unavailable":
+                raise KitError("当轮进门图找不到合格画面对：不可判")
+            g = next(g for g in lay["groups"] if g["key"] is None)
+            task = rd(handed / "task.json")
+            task_groups = [entry for entry in task["groups"] if entry["group"] == g["group"]]
+            if task_groups != [_canary_task(g)] or not task["instructions"].startswith(_round_prompt(schema)):
+                raise KitError("匿名核对题与重算不符")
+            for filename, pixels in lay["canary_images"].items():
+                with Image.open(handed / "img" / filename) as im:
+                    if im.format != "PNG" or im.mode != "RGB" or im.info or im.size != pixels.size or im.tobytes() != pixels.tobytes():
+                        raise KitError("匿名核对图与重算不符")
+        except (KitError, OSError, KeyError, TypeError, ValueError) as e:
+            problems.append(f"canary 核验失败：{e}")
     if not (stale or problems):
         try:
             if _has_features(projection):
-                _verify_features(level, round_name, design, visual, md, pl, handed, want, projection)
+                if lay is None:
+                    lay = layout(design, pl["seed"])
+                _verify_features(level, round_name, design, visual, md, pl, handed, want, projection, lay)
             elif 'feature_views' in pl or any('view' in q for g in rd(handed/'task.json')['groups'] for q in g['questions']):
                 problems.append('本轮设计没有绑定补充画面')
         except (KitError, OSError, KeyError, TypeError, ValueError) as e:
@@ -811,7 +957,9 @@ def evaluate(level: int, round_name: str, design, visual, md=None) -> dict:
     hit = leaks(json.dumps(answers, ensure_ascii=False), {w for w in ws if re.fullmatch(r"[\x00-\x7f]+", w)})
     if hit:
         problems.append("answers.json 里出现了房间编号（" + "、".join(hit) + "）：答题的人知道这是哪一间")
-    rooms, p2 = judge(design, pl["seed"], answers)
+    if schema == SCHEMA_PLAN and lay is None:
+        return {"problems": problems, "stale": stale, "rooms": {}, "plan": pl}
+    rooms, p2 = judge(design, pl["seed"], answers, layout_data=lay)
     problems += p2
     for key, r in rooms.items():
         tr = (pl.get("shots") or {}).get(key, {}).get("text_rays", 0)

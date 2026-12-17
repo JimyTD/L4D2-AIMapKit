@@ -1033,6 +1033,57 @@ def write_interior_review(proj, bsp, mutate=None):
     return data
 
 
+def _canary_fixture_shot():
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", (256, 144), (95, 100, 105))
+    draw = ImageDraw.Draw(image)
+    for x in (6, 30, 54, 78, 102, 140, 164, 188, 212, 236):
+        light, dark = ((235, 225, 205), (24, 30, 35)) if x < 128 else ((24, 30, 35), (235, 225, 205))
+        draw.rectangle((x, 7, x+18, 119), fill=light)
+        draw.rectangle((x+9, 12, x+18, 114), fill=dark)
+    for y in (23, 49, 79, 105):
+        draw.rectangle((0, y, 119, y+4), fill=(95, 135, 157))
+        draw.rectangle((139, y+7, 255, y+11), fill=(155, 112, 83))
+    return image
+
+
+def _canary_image_checks():
+    from pathlib import Path
+    from random import Random
+    from unittest.mock import patch
+    from PIL import Image
+    import blind
+
+    limits = (blind._canary_distances(0, 15, (1 << 24) - 1)
+              and not blind._canary_distances(0, 31, (1 << 24) - 1)
+              and not blind._canary_distances(0, 15, (1 << 23) - 1))
+    projection = {key: {"accept": [key * 2], "items": [{"id": "item", "ask": "问哪一项？", "type": "数量",
+                   "expect": n, "photo": {"ref": f"fixture-{n}", "box": [0, 0, 1, 1]}}]}
+                  for n, key in enumerate(("a", "b"), 1)}
+    with patch.object(blind, "review_projection", return_value=projection), patch.object(blind, "interiors", return_value={}):
+        old = blind.layout(None, "photo-legacy", schema=blind.LEGACY_PLAN)
+        answers = {"groups": [{"group": g["group"], "identified_as": (g["key"] or "") * 2, "basis": "see", "items": [
+            {"id": q["id"], "result": q.get("correct", "same")} for q in g["questions"]]} for g in old["groups"]]}
+        _, problems = blind.judge(None, "photo-legacy", answers, layout_data=old)
+        legacy_ok = not problems and blind._sha_json(old) == "bb044dfc89e1ebd2bc04ef1c86b0c9e4e208bf50d53779e403e3285a7556e81a"
+        answers["groups"][0]["items"][0]["result"] = "unsure"
+        _, problems = blind.judge(None, "photo-legacy", answers, layout_data=old)
+        legacy_ok = legacy_ok and any("canary 答错" in p for p in problems)
+    with tempfile.TemporaryDirectory() as folder:
+        flat = Image.new("RGB", (256, 144), (90, 90, 90))
+        gradient = Image.linear_gradient("L").resize((256, 144))
+        path = Path(folder) / "flat.png"
+        flat.save(path)
+        result, _, _ = blind._crop_canary([{}], Random(1), lambda: "unused", lambda _: path)
+        no_pair = result is None and not blind._structured_crop(flat) and not blind._structured_crop(gradient)
+    cases = [("dHash 正例 4 和反例 24 的边界", limits), ("纯色及渐变排除，找不到图对时不可判", no_pair),
+             ("旧 schema 题包布局、原合格答案和原拒收答案照旧复算", legacy_ok)]
+    for label, ok in cases:
+        print(("OK   " if ok else "FAIL ") + "canary " + label)
+    return sum(not ok for _, ok in cases)
+
+
 def blind_round(proj, bsp, room_answers=None):
     """跑一轮完整的室内盲审：kit blind poses → 交画面 → kit blind plan → 写 answers.json。
 
@@ -1045,11 +1096,10 @@ def blind_round(proj, bsp, room_answers=None):
     got = json.loads(out[out.index("{"):])
     shots_dir = proj / "work" / "L01" / "shots"
     shots_dir.mkdir(parents=True, exist_ok=True)
-    from PIL import Image
     shots = []
     for i, s in enumerate(got["shots"], 1):
         f = shots_dir / f"s{i:03d}.png"
-        Image.new("RGB", (64, 48), (16 * i % 256, 32 * i % 256, 64 * i % 256)).save(f)
+        _canary_fixture_shot().save(f)
         shots.append({**s, "file": str(f)})
     (shots_dir / "shots.json").write_text(json.dumps({"visual_sha": got["visual_sha"], "shots": shots},
                                                      ensure_ascii=False), encoding="utf-8")
@@ -1061,7 +1111,7 @@ def blind_round(proj, bsp, room_answers=None):
                             json.loads((rd_ / "elements.json").read_text(encoding="utf-8"))["elements"])
     rdir = proj / "work" / "L01" / "blind" / "r1"
     plan = json.loads((rdir / "plan.json").read_text(encoding="utf-8"))
-    lay = _blind.layout(design, plan["seed"])
+    lay = _blind.layout(design, plan["seed"], schema=plan["schema"], image_for=lambda g: rdir / "handed/img" / g["image"])
     groups = []
     for g in lay["groups"]:
         if g["key"] is None:
@@ -1169,10 +1219,11 @@ for view in request['views']:
         pl=json.loads(pristine)
         expected_imgs = {g['key']:sha256((rnd/'handed'/t['questions'][0]['view']).read_bytes()).hexdigest()
                          for g,t in zip(layout['groups'],task['groups']) if g['key']}
-        cg,ct=next((g,t) for g,t in zip(layout['groups'],task['groups']) if g['key'] is None)
-        expect('核对组两项都取正确房间的同一幅补图，原图另存', all(
-            q['view']!=ct['image'] and sha256((rnd/'handed'/q['view']).read_bytes()).hexdigest()==expected_imgs[cg['canary_of']]
-            for q in ct['questions']))
+        real = [(g, t) for g, t in zip(layout['groups'], task['groups']) if g['key'] is not None]
+        check = next(t for g, t in zip(layout['groups'], task['groups']) if g['key'] is None)
+        expect('真实题仍用各自补图，局部核对组只用当轮进门图',
+               all(q['view'] != t['image'] and pl['handed'][q['view']] == expected_imgs[g['key']]
+                   for g, t in real for q in t['questions']) and all('view' not in q for q in check['questions']))
         expect('题包匿名，无目标编号、绝对路径或渲染身份',
                not any(w in task_bytes.decode() for w in ('room_key','feature_target','test_renderer',str(proj),'A/space/')))
 
@@ -1181,8 +1232,8 @@ for view in request['views']:
         expect('私有机位被改，collect 与 verify 均拒绝',collect()[0]!=0 and bool(verify()))
         plan_path.write_bytes(pristine)
         pl=json.loads(pristine)
-        q=task['groups'][0]['questions'][0]
-        q['view']=task['groups'][0]['image']
+        q=next(g for g in task['groups'] if 'view' in g['questions'][0])
+        q['questions'][0]['view']=q['image']
         write(task_path,task)
         pl['handed']['task.json']=sha256(task_path.read_bytes()).hexdigest()
         write(plan_path,pl)
@@ -1190,7 +1241,7 @@ for view in request['views']:
         task_path.write_bytes(task_bytes)
         plan_path.write_bytes(pristine)
         pl=json.loads(pristine)
-        view=json.loads(task_bytes)['groups'][0]['questions'][0]['view']
+        view=next(q['view'] for g in json.loads(task_bytes)['groups'] for q in g['questions'] if 'view' in q)
         img=rnd/'handed'/view
         raw=img.read_bytes()
         Image.new('RGB',blind_feature.SIZE,'white').save(img)
@@ -1238,7 +1289,7 @@ for view in request['views']:
 def interior_review_checks() -> int:
     """R4：室内盲审记录必须由 Kit 从这一轮的 plan.json + answers.json 重算出来，且对得上当前画面。"""
     import vsamples
-    bad = blind_space_checks()
+    bad = blind_space_checks() + _canary_image_checks()
     g = game_dir()
     vbsp = Path(g, "bin", "vbsp.exe") if g else None
     if not g or not vbsp.exists():
@@ -1276,7 +1327,8 @@ def interior_review_checks() -> int:
         os.utime(ld / "elements.json")
         _t.sleep(1.1)
         bsp = vsamples.build(proj, "good", None, vbsp, Path(g))
-        rdir, _design, _lay = blind_round(proj, bsp)
+        rdir, _design, lay = blind_round(proj, bsp)
+        canary_group = next(g for g in lay["groups"] if g["key"] is None)
         spec_path = ld / "spec.json"
         clean_spec = spec_path.read_bytes()
         spec = json.loads(clean_spec)
@@ -1332,6 +1384,8 @@ def interior_review_checks() -> int:
              drop=lambda: (rdir / "handed" / "answers.json").unlink(missing_ok=True))
         once("handed/ 里的图被改过：报", "出题后被改过",
              drop=lambda: _touched(rdir / "handed" / "img"))
+        once("canary 题图漏拷：报", "不见了",
+             drop=lambda: (rdir / "handed" / "img" / canary_group["questions"][0]["file"]).unlink())
         once("handed/ 里多了一个文件：报", "多了题目以外的文件",
              drop=lambda: (rdir / "handed" / "img" / "extra.png").write_bytes(b"x"))
         once("handed/ 里的文件名带房间 key：报", "名字里有房间名",
@@ -1370,6 +1424,22 @@ def interior_review_checks() -> int:
                                   for q in room_of(d, "样本房间")["items"]]))
         bad_answers("canary 答错：这一轮不算", "canary 答错", lambda d: _break_canary(d))
         bad_answers("canary 两组都答 same：不算", "canary", lambda d: _canary_all(d, "same"))
+        bad_answers("canary 两题都答 unsure：不算", "canary 答错", lambda d: _canary_all(d, "unsure"))
+        bad_answers("canary 两题都答 diff：不算", "canary 答错", lambda d: _canary_all(d, "diff"))
+        bad_answers("canary 正反答反：不算", "canary 答错", lambda d: _reverse_canary(d))
+        for reasons in (("参照没拍到这个对象",), ("目标被挡住", "参照没拍到这个对象")):
+            r = _restore(proj, bsp, rdir)
+            ans = r / "handed" / "answers.json"
+            answers = json.loads(ans.read_bytes())
+            real = [g for g in answers["groups"] if g["identified_as"]]
+            for group, reason in zip(real, reasons):
+                group["items"][0].update(result="unsure", note=reason)
+            ans.write_text(json.dumps(answers, ensure_ascii=False), encoding="utf-8")
+            code, out = kit(proj, "blind", "collect", "1", "--round", "r1", "--bsp", str(bsp))
+            ok = code == 0 and out.count("像不像：cols：unsure") == len(reasons)
+            print(("OK   " if ok else "FAIL ") + "canary 仍收卷，真实题照报照片问题：" + "、".join(reasons)
+                  + ("" if ok else "\n" + out[-800:]))
+            bad += not ok
         bad_answers("少答一组：报", "没有答案", lambda d: d["groups"].pop())
         bad_answers("组 id 对不上：报", "题目里没有的组", lambda d: d["groups"].append(
             {"group": "g99", "identified_as": "x", "basis": "see", "items": []}))
@@ -1418,6 +1488,13 @@ def _canary_all(d, res):
         if g["identified_as"] == "":
             for it in g["items"]:
                 it["result"] = res
+
+
+def _reverse_canary(d):
+    for g in d["groups"]:
+        if g["identified_as"] == "":
+            for it in g["items"]:
+                it["result"] = {"diff": "same", "same": "diff"}[it["result"]]
 
 
 def verify_project(proj):

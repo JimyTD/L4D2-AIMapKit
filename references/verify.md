@@ -184,7 +184,7 @@ P1、P2 量碰撞体（.phy），P3 一般量碰撞底。实际来源为游戏�
 
 - **Q2 设计里的空间有模型**：地图里至少有模型；设计里 kind 为 room、hall、service 的空间（void、visible_only 除外），每个里面至少有一个模型（按看得见的网格中心落在空间里算）。快速编译也要带摆件：没有摆件就查不出悬空、陷进、穿插。设计本来就空的写进 verify_bare_keys 并在 manual-checks 写理由。
 
-- **R4 室内盲审由 Kit 出题、Kit 判、Kit 重算**：`work/L<nn>/interior-review.json` 只记 `schema`、`level`、`round`、`visual_sha`、`geom_sha`。`kit verify` 按记录里的轮次重读 `work/L<nn>/blind/<轮次>/plan.json` 和 `handed/answers.json`，从设计重算每一间的 `use_ok`（答得出、落在 `accept` 里、不是读字或猜的）、`form_ok`（比对项全部 `same`）、`view_ok`（进门机位读不到字），以及 canary（一组正确照片和一组错配照片，必须一张 `same`、一张 `diff`）。`visual_sha` 是几何加可见材质内容的指纹，不是 BSP 文件的 sha：快速档和完整编译画面一样就都认，换了图就要重审。缺记录、缺 `plan.json`、缺 `answers.json`、机位和设计对不上、`handed/` 出题后被改过、`answers` 的组或项 id 对不上、记录里的画面不是当前画面，都报错。记录里出现 `match` / `match_count` / `result` / `passed`，或者不是这一版的格式（没有原始答案，重算不了），直接失败：判定只由 Kit 写，会话写死不算。
+- **R4 室内盲审由 Kit 出题、Kit 判、Kit 重算**：`work/L<nn>/interior-review.json` 只记 `schema`、`level`、`round`、`visual_sha`、`geom_sha`。`kit verify` 按记录里的轮次重读 `work/L<nn>/blind/<轮次>/plan.json` 和 `handed/answers.json`，从设计重算每一间的 `use_ok`（答得出、落在 `accept` 里、不是读字或猜的）、`form_ok`（比对项全部 `same`）、`view_ok`（进门机位读不到字），并按题包版本重算 canary。新版从当轮进门图重算局部图和绑定，要求同一局部答 `same`、不同局部答 `diff`。旧版沿用正确照 `same`、错配照 `diff`。`visual_sha` 是几何加可见材质内容的指纹，不是 BSP 文件的 sha：快速档和完整编译画面一样就都认，换了图就要重审。缺记录、缺 `plan.json`、缺 `answers.json`、机位和设计对不上、`handed/` 出题后被改过、`answers` 的组或项 id 对不上、记录里的画面不是当前画面，都报错。记录里出现 `match` / `match_count` / `result` / `passed`，或者不是这一版的格式（没有原始答案，重算不了），直接失败：判定只由 Kit 写，会话写死不算。
 
 - **R4 的补充画面**用于指定照片特征。重算时重新定位目标、检查整幅画面的视锥和遮挡、用本机渲染器从当前 BSP 重渲并核对匿名图像素及题目绑定。进门用途题和 `view_ok` 继续使用进门图。配置与操作见 [G6 补充机位](steps/G6-dressing.md#画幅外照片特征的补充机位)。
 
