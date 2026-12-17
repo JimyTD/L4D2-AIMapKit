@@ -10,7 +10,7 @@ import sys
 from hashlib import sha256
 from pathlib import Path
 
-from selftest import KIT, L, edit, fresh, kit
+from selftest import KIT, L, edit, fresh, game_dir, kit, verify_project
 
 A = f"{L}/areas/yard.json"
 S = f"{L}/structures/A.json"
@@ -62,6 +62,99 @@ def inproc(proj, code):
     head = f"import sys, json\nsys.path.insert(0, r'{KIT / 'scripts' / 'kitlib'}')\n"
     r = subprocess.run([sys.executable, "-c", head + code], capture_output=True, text=True, encoding="utf-8", env=env)
     return r.stdout + r.stderr
+
+
+def fingerprint_checks():
+    import vsamples
+
+    game = game_dir()
+    vbsp = Path(game, "bin", "vbsp.exe") if game else None
+    if not vbsp or not vbsp.exists():
+        print("NOTE 本机没有 vbsp：跳过 R3 刷体指纹顺序样本")
+        return []
+
+    tmp, proj = fresh()
+    try:
+        from blind import SCHEMA_RECORD
+        from project import rd, wr
+
+        def add_brush_model(sample):
+            panel = sample.ent("func_illusionary", targetname="sample_panel")
+            sample.box((16, 96, 32), (20, 136, 80), ent=panel)
+
+        verify_project(proj)
+        level, work = proj / L, proj / "work/L01"
+        vsamples.design(level)
+        vsamples.sample_work("good", proj)
+        edit(proj, f"{L}/spec.json", lambda spec: spec["structures"][0]["data"]["floors"][0]["spaces"].append({
+            "id": "room", "kind": "room", "poly_m": [[2, 2], [12, 2], [12, 8], [2, 8]],
+        }))
+        photo(proj)
+        edit(proj, "sources/index.json", lambda rows: rows[-1].update(type="panorama", title="自测航拍全景"))
+        bsp = vsamples.build(proj, "good", add_brush_model, vbsp, Path(game))
+        code, out = kit(proj, "blind", "poses", "1", "--bsp", str(bsp))
+        if code:
+            return [("R3 指纹样本：blind poses", False, out[-1000:])]
+        picture = json.loads(out)["visual_sha"]
+        order = inproc(proj, f"""
+from pathlib import Path
+from vmap import MapData, visual_sha
+md = MapData(Path({str(bsp)!r}))
+panel = md.named('sample_panel')[0]
+print('BRUSH', panel['model'].startswith('*'))
+print('FRESH', visual_sha(md)['visual_sha'])
+md = MapData(md.path)
+md.world_model()
+print('AFTER', visual_sha(md)['visual_sha'])
+""")
+        results = [("R3 指纹样本：先读真实刷体模型仍与 blind poses 一致",
+                    {"BRUSH True", f"FRESH {picture}", f"AFTER {picture}"} <= set(order.splitlines()), order)]
+
+        entries, done, reviews = [], [], []
+        for state, answer in (("complete", "一样"), ("different", "不一样：位置不同"),
+                              ("incomparable", "不可比：S0002：纹样只占数个像素；缺：同向近景照"), ("dropped", None)):
+            key = f"yard/ident/-/{state}"
+            entries.append({"key": key, "what": state, "refs": ["S0002"], "compare": ["图案"],
+                            "region_m": [[[0, 0], [2, 0], [2, 4], [0, 4]]]})
+            if answer is None:
+                done.append({"id": key, "done": "dropped", "reason": "样例放弃", "approval": "样例同意"})
+                continue
+            done.append({"id": key, "done": True, "made_with": [{"entity": "sample_panel"}], "changed": "样例更新"})
+            reviews.append({"id": key, "visual_sha": picture, "result": {"图案": answer}})
+        wr(level / "ident.json", {"sha": "brush-fingerprint-sample", "entries": entries})
+        done_path = work / "ident.done.json"
+        wr(work / "ident-review.json", reviews)
+        wr(work / "ident-review-evidence.json", [{"id": entries[2]["key"], "visual_sha": picture,
+                                                  "items": {"图案": {"S0002": "航拍"}}}])
+        wr(work / "interior-review.json", {"schema": SCHEMA_RECORD, "round": "fingerprint", "visual_sha": picture})
+        wr(done_path, done)
+        code, out = kit(proj, "ident", "1", "--vmf", str(bsp.with_suffix(".vmf")), "--step", "G7")
+        results.append(("R3 指纹样本：kit ident 按当前原答认出不可比", code == 0 and "眼高比对有不可比项：图案" in out, out[-1000:]))
+
+        want_counts = dict.fromkeys(("complete", "different", "incomparable", "dropped"), 1)
+        for extra in (("--only", "resources"), ()):
+            wr(done_path, done)
+            report_path = work / "verify.json"
+            report_path.unlink(missing_ok=True)
+            code, out = kit(proj, "verify", "1", "--step", "G7", "--build", "quick", "--bsp", str(bsp), *extra)
+            report = rd(report_path) if report_path.exists() else {}
+            ledger = rd(done_path)
+            r3 = [f["what"] for f in report.get("findings", []) if f["check"] == "R3"]
+            label = "资源专项" if extra else "完整 G7"
+            good = (code == 1 and "Traceback" not in out and report.get("ident", {}).get("counts") == want_counts
+                    and len(r3) == 1 and "和照片不一样" in r3[0]
+                    and {r.get("review_visual_sha") for r in ledger} == {picture}
+                    and {r["id"]: r.get("review_status") for r in ledger} == {e["key"]: e["what"] for e in entries})
+            results.append((f"R3 指纹样本：{label} 的四类计数、逐条状态和回写指纹", good,
+                            f"{report.get('ident', {}).get('counts')}, {r3!r}, {out[-1000:]}"))
+            if not extra:
+                r4 = [f["what"] for f in report.get("findings", []) if f["check"] == "R4"]
+                results.append(("R4 指纹样本：完整 G7 认可同一画面并继续核对原始轮次",
+                                any("缺" in f and "plan.json" in f for f in r4) and not any("不是这张画面" in f for f in r4),
+                                repr(r4)))
+        return results
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def run() -> int:
@@ -258,6 +351,7 @@ print('STALE', run([row]).rep.findings[0]['what'])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
+    res.extend(fingerprint_checks())
     bad = 0
     for row in res:
         what, good = row[0], row[1]

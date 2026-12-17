@@ -835,7 +835,16 @@ def _vec(v):
     return _r(v)
 
 
-def review_projection(bsp) -> dict:
+def _review_entities(entities):
+    rows = []
+    for e in entities:
+        cls = e["classname"].lower()
+        if cls in VISUAL_CLASSES or cls.startswith("prop_"):
+            rows.append([cls] + [[k, str(e[k]).strip().lower()] for k in VISUAL_KEYS if e[k] not in ("", None)])
+    return sorted(rows, key=repr)
+
+
+def review_projection(bsp, *, entities=None) -> dict:
     """The parts of a compiled map that change what a screenshot shows, without what vrad and vvis rewrite.
 
     Faces by plane, orientation, material and corners (no lightmap fields); static props by model, place, skin,
@@ -879,13 +888,9 @@ def review_projection(bsp) -> dict:
         raw = dv[vs * 20:(vs + n) * 20]
         disp.append([[_r(sx), _r(sy), _r(sz)], pw, hashlib.sha256(raw).hexdigest()])
     disp.sort(key=repr)
-    ents = []
-    for e in bsp.ents.entities:
-        cls = e["classname"].lower()
-        if cls in VISUAL_CLASSES or cls.startswith("prop_"):
-            ents.append([cls] + [[k, str(e[k]).strip().lower()] for k in VISUAL_KEYS if e[k] not in ("", None)])
-    ents.sort(key=repr)
-    return {"faces": faces, "props": props, "detail": detail, "overlays": overlays, "disp": disp, "entities": ents}
+    if entities is None:
+        entities = _review_entities(bsp.ents.entities)
+    return {"faces": faces, "props": props, "detail": detail, "overlays": overlays, "disp": disp, "entities": entities}
 
 
 def _sha_json(v) -> str:
@@ -922,7 +927,7 @@ def visual_sha(md) -> dict:
     """{"geom_sha", "visual_sha", "unresolved"}: geom_sha is review_projection alone; visual_sha adds what the
     materials it uses look like (VMT text, the textures' headers and top mips). A reviewed picture stays valid while
     visual_sha stays the same: a full compile of the VMF that passed the quick one does not need a new review."""
-    proj = review_projection(md.bsp)
+    proj = review_projection(md.bsp, entities=md.review_entities)
     geom = _sha_json(proj)
     mats = {f[5] for f in proj["faces"]} | {o[0] for o in proj["overlays"]}
     for row in proj["entities"]:
@@ -942,6 +947,9 @@ class MapData:
         normalize_entities(self.bsp.ents, self.entity_encoding, "BSP")
         self.name = bsp_path.stem
         self.ents = list(self.bsp.ents.entities)
+        # srctools removes brush entities' model keys when it first parses bmodels.
+        # Keep the normalised as-loaded projection so check order cannot affect the fingerprint.
+        self.review_entities = _review_entities(self.ents)
         self.by_name = {}
         for e in self.ents:
             if e["targetname"]:
