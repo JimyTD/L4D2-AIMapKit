@@ -406,6 +406,30 @@ def test_u08_u09_pdtools() -> int:
             pr_root.cache_clear()
         _expect(bad, "kit sync-project：向 PROJECT.md 写入托管状态块",
                 pdtools.SYNC_BEGIN in (tmp / "PROJECT.md").read_text(encoding="utf-8"))
+
+        # D6 blockers: catch invalid BLIND-REVIEW kind & stale PREVIEW prompt_sha
+        import manage
+        ld = tmp / "design" / "detail" / "L01"
+        (ld / "spec.json").write_text("{}", encoding="utf-8")
+        (ld / "spec.check.json").write_text(json.dumps({"failed": 0}), encoding="utf-8")
+        (ld / "events.json").write_text(json.dumps({"events": []}), encoding="utf-8")
+        (ld / "BLIND-REVIEW.json").write_text(json.dumps({"items": [{"kind": "dismissed", "reason": ""}]}), encoding="utf-8")
+        (ld / "preview").mkdir(exist_ok=True)
+        (ld / "preview" / "prompts.json").write_text(json.dumps({"views": [{"id": "v1", "prompt_sha": "newsha"}]}), encoding="utf-8")
+        (ld / "PREVIEW-REVIEW.json").write_text(json.dumps({"views": [{"id": "v1", "prompt_sha": "oldsha"}]}), encoding="utf-8")
+        old = os.environ.get("KIT_PROJECT")
+        os.environ["KIT_PROJECT"] = str(tmp)
+        pr_root.cache_clear()
+        try:
+            blks = manage.d6_blockers(ld)
+        finally:
+            if old is None:
+                os.environ.pop("KIT_PROJECT", None)
+            else:
+                os.environ["KIT_PROJECT"] = old
+            pr_root.cache_clear()
+        _expect(bad, "D6 门禁：拦下缺理由 dismissed 与旧版 prompt_sha",
+                any("dismissed" in b for b in blks) and any("prompt_sha" in b for b in blks), blks)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return bad[0]

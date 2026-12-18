@@ -392,6 +392,17 @@ def run(level_dir: Path):
     scenery.check_level(ok, {"structures": [{"id": pid, "grade": b.get("grade"), "data": b} for pid, b in blds.items()],
                              "areas": [{"id": pid, "data": sites[pid]} for pid in sites]}, dec)
     egg_items = sum(1 for s in src.values() for o in s.get("objects", []) if o.get("easter_egg"))
+    # D4 hard check: events fired by easter_egg objects must be marked easter_egg: true
+    ev_by_id = {e.get("id"): e for e in events if isinstance(e, dict) and e.get("id")}
+    for pid, sdata in src.items():
+        for o in sdata.get("objects", []) or []:
+            if not isinstance(o, dict) or not o.get("easter_egg"):
+                continue
+            for fid in o.get("fires", []) or []:
+                ev = ev_by_id.get(fid)
+                if ev is not None:
+                    ok("彩蛋", f"彩蛋物件 {pid}/{o.get('id')} 触发的事件 {fid} 同步标了 easter_egg: true",
+                       bool(ev.get("easter_egg")), "防止彩蛋事件混入主线事件统计")
     spec = {
         "schema": "detail.spec/1.0",
         "level": level, "name": lvl["name"],

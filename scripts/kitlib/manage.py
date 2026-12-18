@@ -225,6 +225,23 @@ def d6_blockers(ld: Path) -> list:
         out.append("缺 BLIND-REVIEW.json：D6 盲审没做")
     elif not _newer(blind, ins):
         out.append("盲审过期：设计改过，重做盲审")
+    else:
+        try:
+            bv = rd(blind)
+        except (OSError, ValueError):
+            bv = None
+        if isinstance(bv, dict) and isinstance(bv.get("items"), list):
+            allowed_kinds = {"data", "design", "presentation", "dismissed"}
+            for item in bv["items"]:
+                if not isinstance(item, dict):
+                    continue
+                k = item.get("kind")
+                if k and k not in allowed_kinds:
+                    out.append(f"BLIND-REVIEW.json 存在非法类别 {k}（仅允许 data/design/presentation/dismissed）")
+                    break
+                if k == "dismissed" and not str(item.get("reason") or item.get("why") or "").strip():
+                    out.append("BLIND-REVIEW.json 的 dismissed 条目缺排除理由")
+                    break
     prev = ld / "PREVIEW-REVIEW.json"
     if not prev.exists():
         out.append("缺 PREVIEW-REVIEW.json：生成图对比没做")
@@ -239,6 +256,17 @@ def d6_blockers(ld: Path) -> list:
             out.append("PREVIEW-REVIEW.json 的 skipped 没写理由")
         elif not pv.get("views") and pv.get("skipped") is None:
             out.append("PREVIEW-REVIEW.json 既没有视点结果也没有 skipped 理由")
+        elif pv.get("views") and (ld / "preview" / "prompts.json").exists():
+            try:
+                pr = rd(ld / "preview" / "prompts.json")
+                want_sha = {v.get("id"): v.get("prompt_sha") for v in (pr.get("views") or []) if isinstance(v, dict) and v.get("id") and v.get("prompt_sha")}
+                got_sha = {v.get("id"): v.get("prompt_sha") for v in pv.get("views") if isinstance(v, dict) and v.get("id")}
+                for vid, wsha in want_sha.items():
+                    if vid in got_sha and got_sha[vid] and got_sha[vid] != wsha:
+                        out.append(f"PREVIEW-REVIEW.json 视点 {vid} 的 prompt_sha 与当前 prompts.json 不一致（禁止沿用旧生图）")
+                        break
+            except Exception:
+                pass
     return out
 
 
