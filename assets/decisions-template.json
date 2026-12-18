@@ -1170,6 +1170,14 @@
     }
    },
    "hint": "景物 type 的闭集：type -> {min_h_m, min_area_m2, tiers}。项目可扩，扩展要过 G0 那道审"
+  },
+  {
+   "id": "deliverable_group_tol_max",
+   "step": "D0",
+   "start": 0.25,
+   "value": 0.25,
+   "status": "暂定",
+   "hint": "交付细目表同类复数群组（树林、车阵、路灯列等）允许的最大数量允差比例上限（默认 0.25，即 min_ratio ≥ 0.75）；单体禁止设允差"
   }
  ]
 }

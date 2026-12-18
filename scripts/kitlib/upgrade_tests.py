@@ -74,5 +74,114 @@ def test_u02_ops() -> int:
     return bad[0]
 
 
+def test_u03_deliverables() -> int:
+    import deliverables
+    from types import SimpleNamespace
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u03_"))
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        ld = tmp / "design" / "detail" / "L01"
+        ld.mkdir(parents=True)
+        (tmp / "standards").mkdir(parents=True)
+        (tmp / "work" / "L01").mkdir(parents=True)
+
+        # 1. Singleton group_tol rejected; excessive group_tol rejected
+        errs = []
+        def ok_fn(_g, msg, passed, _d=""):
+            if not passed:
+                errs.append(msg)
+        bad_spec = {
+            "level": 1,
+            "layout": {"origin_m": [0.0, 0.0]},
+            "structures": [],
+            "areas": [{"id": "yard", "data": {"scenery": [
+                {"id": "b1", "type": "building_row", "count": 1, "poly": [[0, 0], [10, 0], [10, 10], [0, 10]], "group_tol": {"min_ratio": 0.8}},
+                {"id": "t1", "type": "tree_line", "count": 10, "poly": [[0, 0], [20, 0], [20, 20], [0, 20]], "group_tol": {"min_ratio": 0.5}},
+            ]}}],
+        }
+        deliverables.derive(bad_spec, {"deliverable_group_tol_max": 0.25}, ok=ok_fn)
+        _expect(bad, "交付细目：单体禁设 group_tol 且超上限群组允差报错",
+                any("单体" in e for e in errs) and any("min_ratio" in e for e in errs), errs)
+
+        # 2. Project-level standards/model-categories.json override works without editing Kit
+        (tmp / "standards" / "model-categories.json").write_text(
+            json.dumps({"models": {"models/custom/sample_tree.mdl": "tree"}}), encoding="utf-8")
+        _expect(bad, "交付细目：项目级 model-categories.json 可扩展模型粗品类",
+                deliverables.classify_model("models/custom/sample_tree.mdl", project=tmp) == "tree")
+
+        # 3. Full BSP audit: gray crate != tree, piled trees fail coverage, 2F prop != 1F room, skybox scaled via sky_camera
+        spec = {
+            "level": 1,
+            "layout": {"origin_m": [0.0, 0.0]},
+            "structures": [{
+                "id": "block_a", "z0_m": 0.0,
+                "data": {
+                    "name": "一号楼",
+                    "frame": {"origin": [0.0, 0.0], "u_angle_deg": 0.0},
+                    "storeys": [{"level": 1, "elevation_m": 0.0, "height_m": 3.0}, {"level": 2, "elevation_m": 3.0, "height_m": 3.0}],
+                    "shell": {"edges": [{"from_m": [0, 0]}, {"from_m": [10, 0]}, {"from_m": [10, 10]}, {"from_m": [0, 10]}]},
+                    "floors": [{"level": 1, "spaces": [{"id": "r1", "kind": "room", "rects": [[0, 0, 10, 10]]}]}],
+                    "interiors": [{"id": "i_r1", "space": [1, "r1"], "is": "办公室", "must_props": [{"category": "furniture", "min": 1}]}],
+                },
+            }],
+            "areas": [{"id": "yard", "data": {"scenery": [
+                {"id": "trees", "type": "tree", "count": 4, "poly": [[20, 0], [40, 0], [40, 20], [20, 20]], "group_tol": {"min_ratio": 1.0, "min_area_cover": 0.5}},
+                {"id": "sky_b", "type": "building_row", "tier": "sky", "place": "skybox", "count": 1, "poly": [[100, 100], [120, 100], [120, 120], [100, 120]]},
+            ]}}],
+        }
+        deliverables.write(spec, ld, {"deliverable_group_tol_max": 0.25})
+        U = deliverables.U
+        # Bad map: crates in tree area, furniture only on 2F (z=4m), no sky_camera
+        md_bad = SimpleNamespace(
+            ents=[],
+            props=[
+                SimpleNamespace(model="models/props_crates/static_crate_40.mdl", origin=(30 / U, 10 / U, 0.5 / U), tris=12),
+                SimpleNamespace(model="models/props_interiors/table_cafeteria.mdl", origin=(5 / U, 5 / U, 4.0 / U), tris=100),
+            ],
+            visible_face_points=[(5 / U, 5 / U, 1.0 / U)],
+        )
+        ctx = SimpleNamespace(level=1, spec=spec, out_dir=tmp / "work" / "L01", rep=None, dec=lambda k: [])
+        res_bad = deliverables.check_bsp(ctx, md_bad, None, "G7", project=tmp)
+        st_bad = {e["id"]: e["status"] for e in res_bad["entries"]}
+        _expect(bad, "交付细目：箱子不能顶树、2F家具不串1F房间、缺天空盒报未销账",
+                st_bad.get("V-yard-trees") == "missing" and st_bad.get("R-block_a-1-r1") == "missing" and st_bad.get("V-yard-sky_b") == "missing", st_bad)
+
+        # Piled trees in one corner fail spatial coverage
+        md_pile = SimpleNamespace(
+            ents=[],
+            props=[SimpleNamespace(model="models/custom/sample_tree.mdl", origin=(21 / U, 1 / U, 0.5 / U), tris=200) for _ in range(4)],
+            visible_face_points=[(5 / U, 5 / U, 1.0 / U)],
+        )
+        res_pile = deliverables.check_bsp(ctx, md_pile, None, "G5", project=tmp)
+        st_pile = {e["id"]: e for e in res_pile["entries"]}
+        _expect(bad, "交付细目：树全堆在一角时覆盖不足报未销账",
+                st_pile["V-yard-trees"]["status"] == "missing" and "覆盖不足" in st_pile["V-yard-trees"]["reason"], st_pile["V-yard-trees"])
+
+        # Good map: spread trees + 1F furniture + sky_camera scaled skybox face
+        sky_scale = 32.0
+        md_good = SimpleNamespace(
+            ents=[{"classname": "sky_camera", "origin": "1000 1000 0", "scale": "32"}],
+            props=[
+                SimpleNamespace(model="models/custom/sample_tree.mdl", origin=(23 / U, 3 / U, 0.5 / U), tris=200),
+                SimpleNamespace(model="models/custom/sample_tree.mdl", origin=(37 / U, 3 / U, 0.5 / U), tris=200),
+                SimpleNamespace(model="models/custom/sample_tree.mdl", origin=(23 / U, 17 / U, 0.5 / U), tris=200),
+                SimpleNamespace(model="models/custom/sample_tree.mdl", origin=(37 / U, 17 / U, 0.5 / U), tris=200),
+                SimpleNamespace(model="models/props_interiors/table_cafeteria.mdl", origin=(5 / U, 5 / U, 0.5 / U), tris=100),
+            ],
+            visible_face_points=[
+                (5 / U, 5 / U, 1.0 / U),
+                (1000.0 + (110 / U) / sky_scale, 1000.0 + (110 / U) / sky_scale, 1.0 / U / sky_scale),
+            ],
+        )
+        res_good = deliverables.check_bsp(ctx, md_good, None, "G7", project=tmp)
+        _expect(bad, "交付细目：分布达标树林+1F家具+天空盒换算后全部销账",
+                res_good["missing"] == 0 and res_good["cleared"] == 4, res_good)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
-    return test_u02_ops()
+    return test_u02_ops() + test_u03_deliverables()

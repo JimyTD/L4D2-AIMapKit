@@ -169,6 +169,8 @@ def units() -> dict:
                 pass
         if site:
             u[f"{L}/site"] = site
+        if (ld / "deliverables.json").exists():
+            u[f"{L}/deliverables"] = [ld / "deliverables.json"]
         if (ld / "spec.json").exists():
             wd = r / "work" / L
             bsp = _level_bsp(L)

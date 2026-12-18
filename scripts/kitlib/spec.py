@@ -449,7 +449,14 @@ def run(level_dir: Path):
         print("设计元素 key 重复：交接清单没写，先改重名")
         return len(failed)
     h = handoff.write(spec, level_dir, len(failed))
-    print(f"elements.json: {h['elements']} 个设计元素；followups.json: {h['followups_open']} 条待跟进；handoff.json")
+    import deliverables
+    dl = deliverables.write(spec, level_dir, dec, ok=ok)
+    failed = [r for r in res if not r["pass"]]
+    if failed:
+        (level_dir / "spec.check.json").write_text(json.dumps({"passed": len(res) - len(failed), "failed": len(failed), **decisions_stamp(level), "results": res,
+                                                               **({"warnings": warns} if warns else {})},
+                                                              ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"elements.json: {h['elements']} 个设计元素；deliverables.json: {dl['count']} 条交付细目；followups.json: {h['followups_open']} 条待跟进；handoff.json")
     return len(failed)
 
 

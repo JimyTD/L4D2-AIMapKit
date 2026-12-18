@@ -122,6 +122,7 @@ for _cid, _g, _t in [
     ("Q2", "dressing", "编译的地图带摆件：设计里的空间有模型"),
     ("G1", "light", "跑过 vrad，补丁数在上限内"), ("G2", "light", "路线上光源间距不超标，事件触发物附近有光"),
     ("G3", "light", "光源附近有灯具（没有有光没灯）"), ("G4", "light", "有音景"),
+    ("DL1", "looks", "交付细目表逐号销账（位置、粗品类、数量与分布全达标）"),
     ("X1", "vis", "跑过 vvis，可见比例在上限内"),
     ("N1", "scenery_geo", "看得见的面都有出处（设计登记过的结构体、景物、地面）"),
     ("N2", "scenery_view", "没有未声明的虚空，纵深每一段都有内容"),
@@ -4444,6 +4445,9 @@ def _run_checks(c, md, log_text, groups, design):
         check_light(c, md, design, runs)
     if "vis" in groups:
         check_vis(c, md, runs)
+    if "looks" in groups and not getattr(c, "skip_deliverables", False):
+        import deliverables
+        deliverables.check_bsp(c, md, design, c.step)
 
 
 def plain(x):
