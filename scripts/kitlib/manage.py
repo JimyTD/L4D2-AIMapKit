@@ -381,6 +381,21 @@ def approve(names, note: str) -> int:
         a[unit] = {"sha": _sha(u[unit]), "date": datetime.date.today().isoformat(), "note": note}
         print(f"已记录拍板：{unit}（{a[unit]['sha']}）")
     wr(root() / "design" / "approvals.json", a)
+    # Atomic REVIEW-LOG append + TODO refresh
+    rlog = root() / "design" / "REVIEW-LOG.md"
+    if rlog.parent.exists():
+        existing = rlog.read_text(encoding="utf-8") if rlog.exists() else "# 评审与拍板记录\n"
+        today = datetime.date.today().isoformat()
+        add_lines = [f"- [拍板] {unit} {today} sha:{a[unit]['sha']}：{note or '已拍板'}" for unit in names]
+        sep = "" if existing.endswith("\n") else "\n"
+        rlog.write_text(existing + sep + "\n".join(add_lines) + "\n", encoding="utf-8")
+    try:
+        import todo as todo_mod
+        tp = root() / "TODO.md"
+        if tp.exists() and tp.read_text(encoding="utf-8").startswith(todo_mod.HEADER):
+            todo_mod.todo(root())
+    except Exception:
+        pass
     # keep a compact snapshot of each approved level so kit page can show what changed after it
     import page as page_mod
     done = set()
@@ -396,7 +411,7 @@ def approve(names, note: str) -> int:
         folder.mkdir(parents=True, exist_ok=True)
         name = f"{a[unit]['date']}-{unit.replace('/', '-')}-{a[unit]['sha'][:8]}.json"
         folder.joinpath(name).write_text(json.dumps(page_mod.snapshot(ld), ensure_ascii=False), encoding="utf-8")
-    print("记得把用户意见写进 REVIEW-LOG.md 并提交")
+    print("已同步追加 design/REVIEW-LOG.md 拍板记录；请提交改动")
     return 0
 
 

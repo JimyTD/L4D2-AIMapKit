@@ -232,6 +232,22 @@ def cmd(a) -> int:
             return gtools.locate(a.level, a.x, a.y, a.z)
         if a.sub == "handover-gen":
             return gtools.handover_gen(a.level)
+    if c == "issue":
+        import guard
+        if a.sub == "add":
+            return guard.issue_add(a.id, a.to, a.problem, element=a.element, ledger=a.ledger)
+        return guard.issue_set(a.id, a.status, a.actor, evidence=a.evidence, bsp=a.bsp,
+                               regress=a.regress, note=a.note, ledger=a.ledger)
+    if c == "guard":
+        import guard
+        return guard.guard_commit(a.role, level=a.level, paths=a.paths or None)
+    if c == "lock":
+        import guard
+        if a.sub == "acquire":
+            return guard.lock_acquire(a.name, a.holder, ttl_minutes=a.ttl)
+        if a.sub == "release":
+            return guard.lock_release(a.name)
+        return guard.lock_clean_stale()
     if c == "selftest":
         import selftest
         return selftest.run()
@@ -421,6 +437,36 @@ def parser():
     y.add_argument("z", type=float)
     y = ss.add_parser("handover-gen", help="G10 按 invalidated.json 自动生成 human-todo.json")
     y.add_argument("level", type=int)
+    x = s.add_parser("issue", help="受控问题台账流转（强制证据绑定当前 BSP 与 3 次重开自动熔断）")
+    ss = x.add_subparsers(dest="sub", required=True)
+    y = ss.add_parser("add", help="新增问题条目（防同 key 重复开单）")
+    y.add_argument("id")
+    y.add_argument("--to", required=True)
+    y.add_argument("--problem", required=True)
+    y.add_argument("--element", default="")
+    y.add_argument("--ledger", default="issues.json")
+    y = ss.add_parser("set", help="按角色权限流转状态（receiver 标已修复/驳回，finder/user 关闭）")
+    y.add_argument("id")
+    y.add_argument("--status", required=True)
+    y.add_argument("--actor", choices=("receiver", "finder", "user"), required=True)
+    y.add_argument("--evidence", default="")
+    y.add_argument("--bsp", default="")
+    y.add_argument("--regress", action="append", default=[])
+    y.add_argument("--note", default="")
+    y.add_argument("--ledger", default="issues.json")
+    x = s.add_parser("guard", help="按角色与文件归属白名单校验待提交改动")
+    x.add_argument("--role", choices=("controller", "design", "build", "revision"), required=True)
+    x.add_argument("--level", type=int)
+    x.add_argument("paths", nargs="*")
+    x = s.add_parser("lock", help="防死锁互斥锁（PID + TTL，支持自动清理残留锁）")
+    ss = x.add_subparsers(dest="sub", required=True)
+    y = ss.add_parser("acquire")
+    y.add_argument("name")
+    y.add_argument("--holder", required=True)
+    y.add_argument("--ttl", type=int, default=120)
+    y = ss.add_parser("release")
+    y.add_argument("name")
+    ss.add_parser("clean-stale")
     s.add_parser("selftest", help="Kit 自测（改脚本后跑）")
     return p
 

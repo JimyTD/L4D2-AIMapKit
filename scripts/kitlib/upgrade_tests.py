@@ -304,5 +304,56 @@ def test_u06_gtools() -> int:
     return bad[0]
 
 
+def test_u07_guard() -> int:
+    import guard
+    from project import KitError
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u07_"))
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        (tmp / "build" / "L01").mkdir(parents=True)
+        (tmp / "work" / "L01").mkdir(parents=True)
+        bsp = tmp / "build" / "L01" / "m1.bsp"
+        bsp.write_bytes(b"BSP-BYTES")
+        ev = tmp / "work" / "L01" / "shot.png"
+        ev.write_bytes(b"PNG-BYTES")
+
+        guard.issue_add("I-100", "L01 生成", "穿模测试", element="b1/fixture/-/f1", project=tmp)
+        # Unauthorized finder cannot mark fixed
+        denied = False
+        try:
+            guard.issue_set("I-100", "已修复", "finder", evidence="work/L01/shot.png", bsp="build/L01/m1.bsp", project=tmp)
+        except KitError:
+            denied = True
+        _expect(bad, "kit issue：非接收方禁止标已修复", denied)
+
+        # 3 reopens trigger automatic escalation to user
+        for _ in range(3):
+            guard.issue_set("I-100", "已修复", "receiver", evidence="work/L01/shot.png", bsp="build/L01/m1.bsp", project=tmp)
+            guard.issue_set("I-100", "待处理", "finder", project=tmp)
+        rows = json.loads((tmp / "issues.json").read_text(encoding="utf-8"))
+        _expect(bad, "kit issue：同条目第 3 次重开自动熔断挂 to=user",
+                rows[0]["reopen_count"] == 3 and rows[0]["to"] == "user", rows[0])
+
+        # Guard commit blocks build role editing design/
+        _expect(bad, "kit guard：拦截生成线越权修改 design/ 并放行 work/ 与 issues.json",
+                guard.guard_commit("build", level=1, paths=["design/detail/L01/spec.json"], project=tmp) == 1
+                and guard.guard_commit("build", level=1, paths=["work/L01/verify.json", "issues.json"], project=tmp) == 0)
+
+        # Lock acquire / conflict / clean-stale / release
+        guard.lock_acquire("full-compile", "L01", ttl_minutes=60, project=tmp)
+        conflict = False
+        try:
+            guard.lock_acquire("full-compile", "L02", ttl_minutes=60, project=tmp)
+        except KitError:
+            conflict = True
+        guard.lock_release("full-compile", project=tmp)
+        _expect(bad, "kit lock：互斥锁拦截并发并可正常释放", conflict)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
-    return test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter() + test_u06_gtools()
+    return test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter() + test_u06_gtools() + test_u07_guard()

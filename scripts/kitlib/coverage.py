@@ -104,4 +104,11 @@ def uncovered_issues(project: Path | None = None) -> list[str]:
     bad_issues = [row for row in declared if row.get("verdict") == "有问题" and not row.get("issue")]
     if bad_issues:
         out.append(f"uncovered.json 标“有问题”但没登记条目：{len(bad_issues)} 条")
+    bad_ok = [row for row in declared if row.get("verdict") == "无问题" and not (row.get("reason") or row.get("why"))]
+    if bad_ok:
+        out.append(f"uncovered.json 标“无问题”但缺理由（why/reason）：{len(bad_ok)} 条")
+    reopen_tripped = [item for item in issues(project)
+                      if item.get("status") not in CLOSED and int(item.get("reopen_count", 0) or 0) >= 3]
+    if reopen_tripped:
+        out.append(f"触发 3 次重开自动熔断（须交负责人查根因）：{len(reopen_tripped)} 条")
     return out
