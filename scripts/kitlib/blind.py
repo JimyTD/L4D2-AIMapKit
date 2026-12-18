@@ -651,6 +651,14 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
         bad.append("没有画面：" + "、".join(miss))
     if bad:
         raise KitError("shots.json 和 Kit 算的机位对不上：\n- " + "\n- ".join(bad[:30]))
+    import prefilter
+    img_bad = []
+    for key, f in sorted(got.items()):
+        errs = prefilter.check_image_health(f)
+        if errs:
+            img_bad.append(f"{key}（{f.name}）：" + "；".join(errs))
+    if img_bad:
+        raise KitError("盲审前脚本硬筛拦下废图（不浪费大模型盲审）：\n- " + "\n- ".join(img_bad[:30]))
     seed = secrets.token_hex(16)
     lay = layout(design, seed, schema=SCHEMA_PLAN, image_for=lambda g: got[g["key"]])
     if lay["canary"] == "unavailable":

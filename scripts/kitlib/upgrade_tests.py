@@ -227,5 +227,43 @@ def test_u04_stepgate() -> int:
     return bad[0]
 
 
+def test_u05_prefilter() -> int:
+    import prefilter
+    import numpy as np
+    from PIL import Image
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u05_"))
+    try:
+        black = tmp / "black.png"
+        Image.fromarray(np.zeros((64, 64, 3), dtype=np.uint8)).save(black)
+        _expect(bad, "盲审前硬筛：拦截全黑图", bool(prefilter.check_image_health(black)))
+
+        flat = tmp / "flat.png"
+        Image.fromarray(np.full((64, 64, 3), 120, dtype=np.uint8)).save(flat)
+        _expect(bad, "盲审前硬筛：拦截纯单色贴墙图", bool(prefilter.check_image_health(flat)))
+
+        mag = tmp / "magenta.png"
+        arr = np.zeros((64, 64, 3), dtype=np.uint8)
+        arr[::2, ::2] = [255, 0, 255]
+        arr[1::2, 1::2] = [255, 0, 255]
+        Image.fromarray(arr).save(mag)
+        _expect(bad, "盲审前硬筛：拦截品红缺材质棋盘格", bool(prefilter.check_image_health(mag)))
+
+        ok_img = tmp / "good.png"
+        grad = np.zeros((64, 64, 3), dtype=np.uint8)
+        for x in range(64):
+            grad[:, x] = [40 + x * 2, 50 + x, 60 + x]
+        Image.fromarray(grad).save(ok_img)
+        _expect(bad, "盲审前硬筛：放行正常渲染图", not prefilter.check_image_health(ok_img))
+
+        _expect(bad, "R3 视锥校验：正前方目标入画、背后目标拒入画",
+                prefilter.target_in_frustum((0, 0, 64), 0.0, 0.0, 90.0, [(200, 0, 64)])
+                and not prefilter.target_in_frustum((0, 0, 64), 0.0, 0.0, 90.0, [(-200, 0, 64)]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
-    return test_u02_ops() + test_u03_deliverables() + test_u04_stepgate()
+    return test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()

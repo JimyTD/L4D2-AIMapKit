@@ -204,6 +204,18 @@ def cmd(a) -> int:
     if c == "impact":
         import stepgate
         return stepgate.impact(a.level, a.paths, apply=a.apply)
+    if c == "prefilter":
+        import prefilter
+        bad = 0
+        for p in a.images:
+            fp = _path(p)
+            errs = prefilter.check_image_health(fp)
+            if errs:
+                print(f"FAIL {fp.name}：{'；'.join(errs)}")
+                bad += 1
+            else:
+                print(f"OK   {fp.name}")
+        return 1 if bad else 0
     if c == "selftest":
         import selftest
         return selftest.run()
@@ -373,6 +385,8 @@ def parser():
     x.add_argument("level", type=int)
     x.add_argument("paths", nargs="+")
     x.add_argument("--apply", action="store_true")
+    x = s.add_parser("prefilter", help="盲审/预览图前置像素健康硬筛（拦截全黑、过曝、纯单色、品红缺材质）")
+    x.add_argument("images", nargs="+")
     s.add_parser("selftest", help="Kit 自测（改脚本后跑）")
     return p
 
