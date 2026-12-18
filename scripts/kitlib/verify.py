@@ -4566,7 +4566,11 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
                   + ("；" + "；".join(r["reason"] for r in ch["reasons"][:3]) if ch["reasons"] else ""))
     if out["provisional"]:
         print("  待补的待决定项（用了 Kit 起始值）：" + "、".join(sorted(out["provisional"])))
-    if not a.only and not getattr(a, "out", None) and not getattr(a, "diagnose", False):
+    try:
+        in_project = bsp.resolve().is_relative_to(root().resolve())
+    except Exception:
+        in_project = False
+    if in_project and not a.only and not getattr(a, "out", None) and not getattr(a, "diagnose", False):
         import stepgate
         stepgate.record_stamp(level, step, passed, vmf_sha=out["build"]["vmf_sha"],
                               bsp_sha=out["map"]["bsp_sha256"], build_mode=c.build)
