@@ -889,6 +889,11 @@ def status() -> int:
                 continue
             blk = g_blockers(unit, deep=False)
             rows.append((f"{L} {step} 拍板", st + ("；前置齐（登记时重跑 kit verify）" if not blk else "；缺：" + "；".join(blk))))
+        import stepgate
+        if stepgate.state_path(r, L).exists() or any(stepgate.stamp_path(r, L, s).exists() for s in stepgate.STEPS):
+            sg = stepgate.compute_state(n, project=r)
+            chain_txt = " ".join(f"{s}:{sg['steps'][s]['status']}" for s in stepgate.STEPS)
+            rows.append((f"{L} 生成当前步", f"{sg['current_step']}（{chain_txt}）"))
     if "G0" in units():
         st = approval_state("G0", units()["G0"])
         blk = [] if st == "已拍板" else g_blockers("G0")

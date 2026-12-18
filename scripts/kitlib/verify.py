@@ -42,8 +42,8 @@ EPS_W = 0.05
 # step -> groups it adds (each step re-runs the groups of the steps before it)
 STEP_GROUPS = [("G3", ["fresh", "compile", "geometry", "walk", "doors"]),
                ("G4", ["logic", "level", "interact", "entities", "supply", "hazard"]),
-               ("G5", ["resources", "text", "models", "looks"]),
-               ("G6", ["placement", "dressing", "scenery_plan", "scenery_geo", "scenery_view"]),
+               ("G5", ["resources", "text", "models", "looks", "scenery_plan", "scenery_geo", "scenery_view", "scenery_surface"]),
+               ("G6", ["placement", "dressing", "supply_support"]),
                ("G7", ["light", "vis", "scenery_visual"]),
                ("G9", [])]
 
@@ -99,7 +99,7 @@ for _cid, _g, _t in [
     ("L6", "logic", "用到的实体类型原版战役用过"),
     ("E1", "entities", "设计里的玩法实体在地图里是对应的类型（会动、有碰撞）"), ("E2", "entities", "载具沿设计路线走"),
     ("S1", "supply", "设计里写的基础补给点位（种类和数量）在地图里有对应刷点"),
-    ("S2", "supply", "补给和武器刷点落在真实承载面上，不悬空不陷地（未开物理下落时必须贴合下方可见表面）"),
+    ("S2", "supply_support", "补给和武器刷点落在真实承载面上，不悬空不陷地（未开物理下落时必须贴合下方可见表面）"),
     ("H1", "hazard", "标为致死的地面上方被对应的伤害触发区盖满"),
     ("H2", "hazard", "显式声明的整段水柱具有真实 WATER contents"),
     ("H3", "hazard", "游水、移速、伤害与淹死运行验证"),
@@ -130,6 +130,7 @@ for _cid, _g, _t in [
     ("N4", "scenery_geo", "档位和距离对得上，单对象和整关的面数在上限内"),
     ("N8", "scenery_geo", "设计登记的每一件都建出来了，件数对得上；写“能看穿”的栅栏不是实心墙"),
     ("N5", "scenery_visual", "全关模型、位移、静态道具的三角面在预算内"),
+    ("N6a", "scenery_surface", "主图室外地面材质与种植区树冠覆盖对得上设计（G5）"),
     ("N6", "scenery_visual", "地面有 detail、overlay、植被，材质和天空盒对得上设计"),
     ("N7", "scenery_plan", "场地账拍过板，拍板后没改过"),
 ]:
@@ -2787,7 +2788,6 @@ def check_supply(c, md, design):
     near its designed point whose total count reaches the designed count."""
     import fmt
     rep = c.rep
-    check_supply_support(c, md, design)
     if not design:
         return
     r_u = float(c.dec("supply_match_r_u"))
@@ -4333,9 +4333,21 @@ def _prepare(level, a, quiet=False):
     c = Ctx(level, bsp, vmf, log, over, gen)
     c.spec, c.spec_p, c.el_p = spec, spec_p, el_p
     c.bsp_p, c.vmf_p, c.log_p, c.t0 = bsp, vmf, log, t0
-    step = (a.step or "G9").upper()
+    import stepgate
+    if getattr(a, "step", None):
+        step = a.step.upper()
+    else:
+        L = f"L{level:02d}"
+        if stepgate.state_path(root(), L).exists() or any(stepgate.stamp_path(root(), L, s).exists() for s in stepgate.STEPS):
+            step = stepgate.compute_state(level)["current_step"]
+        else:
+            step = "G9"
     c.step = step
     c.out_dir = Path(a.out).resolve() if a.out else root() / "work" / f"L{level:02d}"
+    if not getattr(a, "diagnose", False) and not a.only and not quiet:
+        gate_errs = stepgate.check_gate(level, step)
+        if gate_errs:
+            raise KitError("步骤顺序硬闸拦截：" + "；".join(gate_errs))
     groups = []
     for s, gs in STEP_GROUPS:
         groups += gs
@@ -4410,6 +4422,8 @@ def _run_checks(c, md, log_text, groups, design):
         check_conclusions(c)
     if "supply" in groups:
         check_supply(c, md, design)
+    if "supply_support" in groups:
+        check_supply_support(c, md, design)
     if "hazard" in groups:
         check_hazard(c, md, design)
         import watercheck
@@ -4434,10 +4448,10 @@ def _run_checks(c, md, log_text, groups, design):
     if "dressing" in groups:
         check_dressing(c, md, design)
         check_interior_review(c, design)
-    if {"scenery_plan", "scenery_geo", "scenery_view", "scenery_visual"} & set(groups):
+    if {"scenery_plan", "scenery_geo", "scenery_view", "scenery_surface", "scenery_visual"} & set(groups):
         import scenery
         want = set()
-        for g in ("scenery_plan", "scenery_geo", "scenery_view", "scenery_visual"):
+        for g in ("scenery_plan", "scenery_geo", "scenery_view", "scenery_surface", "scenery_visual"):
             if g in groups:
                 want |= set(scenery.GROUPS[g])
         scenery.check(c, md, design, want)
@@ -4552,6 +4566,10 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
                   + ("；" + "；".join(r["reason"] for r in ch["reasons"][:3]) if ch["reasons"] else ""))
     if out["provisional"]:
         print("  待补的待决定项（用了 Kit 起始值）：" + "、".join(sorted(out["provisional"])))
+    if not a.only and not getattr(a, "out", None) and not getattr(a, "diagnose", False):
+        import stepgate
+        stepgate.record_stamp(level, step, passed, vmf_sha=out["build"]["vmf_sha"],
+                              bsp_sha=out["map"]["bsp_sha256"], build_mode=c.build)
     return 0 if passed else 1
 
 

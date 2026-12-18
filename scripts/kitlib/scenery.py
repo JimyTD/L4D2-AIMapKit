@@ -1160,10 +1160,11 @@ def _vista_at(vista_by_area, x_m, y_m):
 SCENERY_PLAN = ("N7",)
 SCENERY_GEO = ("N1", "N4", "N8")
 SCENERY_VIEW = ("N2", "N3")
+SCENERY_SURFACE = ("N6a",)
 SCENERY_VISUAL = ("N5", "N6")
-ALL_IDS = SCENERY_PLAN + SCENERY_GEO + SCENERY_VIEW + SCENERY_VISUAL
+ALL_IDS = SCENERY_PLAN + SCENERY_GEO + SCENERY_VIEW + SCENERY_SURFACE + SCENERY_VISUAL
 GROUPS = {"scenery_plan": SCENERY_PLAN, "scenery_geo": SCENERY_GEO, "scenery_view": SCENERY_VIEW,
-          "scenery_visual": SCENERY_VISUAL}
+          "scenery_surface": SCENERY_SURFACE, "scenery_visual": SCENERY_VISUAL}
 
 
 class _Only:
@@ -1619,17 +1620,25 @@ def _ray(tris, solid, origin, direction, reach):
 
 def _visual(c, rep, md, tris, reg, design, route, dec):
     """N6：地面 detail、overlay、天空盒、地面材质、植被、远景楼。全是“写了没有、在不在”。"""
+    run_env = "N6" in getattr(rep, "want", {"N6"})
+    surface_id = "N6a" if ("N6a" in getattr(rep, "want", set()) and not run_env) else "N6"
     import numpy as np
     grounds = [r for r in reg if r["kind"] == "ground"]
     outdoor = [g for g in grounds if g["surface"] != "water"]
     if not grounds:
-        rep.inapplicable("N6", "没有室外地面分区")
+        if run_env:
+            rep.inapplicable("N6", "没有室外地面分区")
+        if "N6a" in getattr(rep, "want", set()):
+            rep.inapplicable("N6a", "没有室外地面分区")
         return
     bsp = md.bsp
     blank = missing_site(design)
     if blank:
         for aid, why in blank:
-            rep.uncovered("N6", f"area:{aid}", "开放区还没写场地账（缺 " + "、".join(why) + "）：先跑 kit detail area / kit scene audit")
+            if run_env:
+                rep.uncovered("N6", f"area:{aid}", "开放区还没写场地账（缺 " + "、".join(why) + "）：先跑 kit detail area / kit scene audit")
+            if "N6a" in getattr(rep, "want", set()):
+                rep.uncovered("N6a", f"area:{aid}", "开放区还没写场地账（缺 " + "、".join(why) + "）：先跑 kit detail area / kit scene audit")
         return
     props = list(getattr(bsp, "detail_props", []) or [])
     overlays = list(getattr(bsp, "overlays", []) or [])
@@ -1638,7 +1647,7 @@ def _visual(c, rep, md, tris, reg, design, route, dec):
     cover_min = float(val(dec, "detail_coverage_min"))
     paved_min = float(_opt(dec, "detail_grid_cover_paved", cover_min) or cover_min)
     cell_u = math.sqrt(grid_m2) * U
-    for g in outdoor:
+    for g in (outdoor if run_env else []):
         poly = g["poly"]
         if poly.area < 20:
             continue
@@ -1663,20 +1672,20 @@ def _visual(c, rep, md, tris, reg, design, route, dec):
             rep.add("N6", f"{g['id']} 一平方米 detail props 都没有（{poly.area:.0f} m²）",
                     "整片地面没有任何细碎东西，看起来就是一块贴图。",
                     "按地面类型铺 detail props（草、落叶、碎石、裂缝）。", extra={"area_m2": round(poly.area)})
-    if not props and sum(g["poly"].area for g in outdoor) >= 400:
+    if run_env and not props and sum(g["poly"].area for g in outdoor) >= 400:
         rep.add("N6", "整张地图没有一个 detail prop", "原版室外关有上万到几万个 detail props；没有时地面就是平的色块。",
                 "从 detail.vbsp 里按地面材质选族，铺到 planting/bare/paved 上。")
     # overlay：数量、材质种类、离路线距离
     n_min = max(int(val(dec, "overlay_min_count")), int(sum(g["poly"].area for g in outdoor) / float(val(dec, "overlay_area_div_m2"))))
-    if len(overlays) < n_min:
+    if run_env and len(overlays) < n_min:
         rep.add("N6", f"overlay 只有 {len(overlays)} 张，下限 {n_min}（按室外面积算）",
                 "overlay 用来做污渍、裂缝、标线、路缘，几乎不占笔刷面。原版同类关 100–250 张。",
                 "在铺装、墙根、路口铺贴花；单张不要太重复。", extra={"overlays": len(overlays)})
     mats = {str(getattr(o, "texture", "")).lower() for o in overlays if getattr(o, "texture", None)}
-    if len(overlays) >= n_min and len(mats) < int(val(dec, "overlay_material_min")):
+    if run_env and len(overlays) >= n_min and len(mats) < int(val(dec, "overlay_material_min")):
         rep.add("N6", f"overlay 只有 {len(mats)} 种材质（{', '.join(sorted(mats)) or '无'}），至少 3 种",
                 "同一种贴花铺满地面会被一眼看出来。", "换材质、改 tint、改缩放。")
-    if route is not None and overlays:
+    if run_env and route is not None and overlays:
         far = 0
         for o in overlays:
             try:
@@ -1706,13 +1715,13 @@ def _visual(c, rep, md, tris, reg, design, route, dec):
             bad[o["id"]] = bad.get(o["id"], 0) + 1
     for gid, n in bad.items():
         if seen.get(gid) and n / seen[gid] > float(val(dec, "ground_material_mismatch_max")):
-            rep.add("N6", f"{gid} 的地面顶面材质和设计写的对不上（{n}/{seen[gid]} 个面）",
+            rep.add(surface_id, f"{gid} 的地面顶面材质和设计写的对不上（{n}/{seen[gid]} 个面）",
                     "设计写了材质，地图用了别的：颜色、粗糙度、detail 族都会跟着变。",
                     "按设计写的材质刷顶面；要换材质先改设计。", extra={"faces": n})
     # 天空盒：要有、缩放要对、覆盖半径要够
     sky_cam = [e for e in md.ents if e["classname"].lower() == "sky_camera"]
     area_out = sum(g["poly"].area for g in grounds)
-    if area_out >= float(val(dec, "outdoor_site_min_m2")):
+    if run_env and area_out >= float(val(dec, "outdoor_site_min_m2")):
         if not sky_cam:
             rep.add("N6", f"室外地面 {area_out:.0f} m²，但地图里没有 sky_camera",
                     "没有 3D 天空盒时远景只能靠 2D 天空贴图，抬头和远看都穿帮。",
@@ -1753,7 +1762,7 @@ def _visual(c, rep, md, tris, reg, design, route, dec):
         cover = unary_union(boxes).intersection(g["poly"]).area / max(g["poly"].area, 1e-6) if boxes else 0.0
         lo_cov = float(val(dec, "planting_coverage_min"))
         if cover < lo_cov:
-            rep.add("N6", f"种植区 {g['id']} 的树冠只盖住 {cover:.0%}，下限 {lo_cov:.0%}",
+            rep.add(surface_id, f"种植区 {g['id']} 的树冠只盖住 {cover:.0%}，下限 {lo_cov:.0%}",
                     "抬高的种植台没有植被时，看起来就是一块黄土台。",
                     "按设计补树/草/绿篱；树要模型，不要柱加冠盒。", extra={"cover": round(cover, 3)})
     # 远景楼：place / facade / color 三件都要有；写 main 的必须在主图里建出来

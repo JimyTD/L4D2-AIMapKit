@@ -183,5 +183,49 @@ def test_u03_deliverables() -> int:
     return bad[0]
 
 
+def test_u04_stepgate() -> int:
+    import stepgate
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u04_"))
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        ld = tmp / "design" / "detail" / "L01"
+        ld.mkdir(parents=True)
+        (ld / "spec.json").write_text(json.dumps({"level": 1, "v": 1}), encoding="utf-8")
+        (tmp / "work" / "L01").mkdir(parents=True)
+
+        stepgate.record_stamp(1, "G3", True, vmf_sha="v1", bsp_sha="b1", project=tmp)
+        _expect(bad, "步骤硬闸：G3 过章后放行 G4、硬拦跳步到 G5",
+                not stepgate.check_gate(1, "G4", project=tmp) and bool(stepgate.check_gate(1, "G5", project=tmp)))
+
+        stepgate.record_stamp(1, "G4", True, vmf_sha="v1", bsp_sha="b1", project=tmp)
+        stepgate.record_stamp(1, "G5", True, vmf_sha="v1", bsp_sha="b1", project=tmp)
+        (tmp / "work" / "L01" / "deliverables-check.json").write_text(
+            json.dumps({"missing": 1, "entries": [{"id": "R-1", "status": "missing"}]}), encoding="utf-8")
+        _expect(bad, "盲审硬闸：交付细目未 100% 销账时拒绝开启盲审",
+                bool(stepgate.blind_gate(1, project=tmp)))
+
+        (ld / "spec.json").write_text(json.dumps({"level": 1, "v": 2}), encoding="utf-8")
+        st = stepgate.compute_state(1, project=tmp)
+        _expect(bad, "步骤硬闸：上游设计变动自动回拨 current_step 至 G3 并标下游 stale",
+                st["current_step"] == "G3" and st["steps"]["G3"]["status"] == "stale" and st["steps"]["G5"]["status"] == "stale", st)
+
+        stepgate.record_stamp(1, "G3", True, project=tmp)
+        stepgate.record_stamp(1, "G4", True, project=tmp)
+        stepgate.record_stamp(1, "G5", True, project=tmp)
+        stepgate.record_stamp(1, "G6", True, project=tmp)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            stepgate.impact(1, ["work/style.json", "dressing/room.json"], apply=True, project=tmp)
+        st2 = stepgate.compute_state(1, project=tmp)
+        _expect(bad, "kit impact：自动回拨最早受影响步 G5 并标 G5/G6 stale",
+                st2["current_step"] == "G5" and st2["steps"]["G4"]["status"] == "passed"
+                and st2["steps"]["G5"]["status"] == "stale" and st2["steps"]["G6"]["status"] == "stale", st2)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
-    return test_u02_ops() + test_u03_deliverables()
+    return test_u02_ops() + test_u03_deliverables() + test_u04_stepgate()

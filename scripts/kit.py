@@ -201,6 +201,9 @@ def cmd(a) -> int:
     if c == "dashboard":
         import ops
         return ops.dashboard(a.level, a.json)
+    if c == "impact":
+        import stepgate
+        return stepgate.impact(a.level, a.paths, apply=a.apply)
     if c == "selftest":
         import selftest
         return selftest.run()
@@ -280,7 +283,8 @@ def parser():
     x.add_argument("level", type=int)
     x = s.add_parser("verify", help="G3–G9 通用验收：只读最终地图、设计数据和游戏文件，结果写 work/L<nn>/verify.json")
     x.add_argument("level", type=int)
-    x.add_argument("--step", default="G9", help="跑到哪一步的检查（G3 G4 G5 G6 G7 G9），默认 G9 全部")
+    x.add_argument("--step", default=None, help="跑到哪一步的检查（G3 G4 G5 G6 G7 G9）；存在步骤状态机时默认取当前步，否则默认 G9")
+    x.add_argument("--diagnose", action="store_true", help="只读诊断模式：跳过顺序闸门拦截，也不写 stamps")
     x.add_argument("--build", choices=("quick", "full"), help="这张图是快速编译（vvis、vrad -fast）还是完整编译；不写时按日志判断。"
                    "快速档上只有完整编译才能判的项标“待完整编译”，完整编译要求同一份 VMF 先在快速档上过")
     x.add_argument("--only", help="只跑这些组（逗号分隔：fresh,compile,geometry,walk,doors,logic,level,interact,entities,supply,hazard,resources,text,models,looks,placement,dressing,light,vis）")
@@ -365,6 +369,10 @@ def parser():
     x = s.add_parser("dashboard", help="按 G3→G4→G5→G6→G7→G9 严格排序展示各关分层状态与最早阻塞步")
     x.add_argument("--level", type=int)
     x.add_argument("--json", action="store_true")
+    x = s.add_parser("impact", help="按依赖图计算改动影响的最早步骤，可选 --apply 自动回拨并标下游过期")
+    x.add_argument("level", type=int)
+    x.add_argument("paths", nargs="+")
+    x.add_argument("--apply", action="store_true")
     s.add_parser("selftest", help="Kit 自测（改脚本后跑）")
     return p
 

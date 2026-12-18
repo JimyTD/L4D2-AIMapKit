@@ -600,6 +600,10 @@ def _pose_matches(pose, want):
 
 
 def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict) -> int:
+    import stepgate
+    gate_errs = stepgate.blind_gate(level)
+    if gate_errs:
+        raise KitError("室内盲审硬闸拦截：" + "；".join(gate_errs))
     out = round_dir(level, round_name)
     if (out / "plan.json").exists():
         raise KitError(f"{rel(out)} 已经出过题：换一个 --round，不覆盖已经交出去的一轮")
