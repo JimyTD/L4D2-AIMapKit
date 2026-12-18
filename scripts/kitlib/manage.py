@@ -965,6 +965,17 @@ def sources_check() -> int:
             bad.append(f"{sid}: 缺来源（url 或 origin）")
         if s.get("path") and not (root() / "sources" / s["path"]).exists():
             bad.append(f"{sid}: 文件 {s['path']} 不存在")
+    # Check findings/*.md Sxxxx citations are valid and not marked 无关/存疑
+    by_id = {s.get("id"): s for s in idx if isinstance(s, dict)}
+    findings_dir = root() / "findings"
+    if findings_dir.exists():
+        for fmd in sorted(findings_dir.glob("*.md")):
+            txt = fmd.read_text(encoding="utf-8", errors="ignore")
+            for sid in sorted(set(re.findall(r"\bS\d{4}\b", txt))):
+                if sid not in by_id:
+                    bad.append(f"findings/{fmd.name}: 引用了不存在的资料 {sid}")
+                elif by_id[sid].get("grade") in ("无关", "存疑"):
+                    bad.append(f"findings/{fmd.name}: 引用了低等级资料 {sid}（{by_id[sid].get('grade')}）")
     weak = sum(1 for s in idx if s.get("grade") in ("无关", "存疑"))
     for b in bad:
         print("FAIL " + b)

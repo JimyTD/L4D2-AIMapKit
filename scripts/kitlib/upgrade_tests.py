@@ -355,5 +355,62 @@ def test_u07_guard() -> int:
     return bad[0]
 
 
+def test_u08_u09_pdtools() -> int:
+    import pdtools
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u08_"))
+    try:
+        (tmp / "PROJECT.md").write_text("# 项目\n", encoding="utf-8")
+        (tmp / "sources").mkdir(parents=True)
+        (tmp / "design" / "detail" / "L01" / "areas").mkdir(parents=True)
+        (tmp / "design" / "detail" / "L01" / "structures").mkdir(parents=True)
+        (tmp / "work" / "L01").mkdir(parents=True)
+        (tmp / "design" / "detail" / "L01" / "FACTS.md").write_text("# 事实底稿\n", encoding="utf-8")
+        (tmp / "sources" / "index.json").write_text("[]", encoding="utf-8")
+
+        pdtools.sources_add_oral(1, "L01/facts", "二层为平屋顶", project=tmp)
+        _expect(bad, "sources add-oral：自动分配 S0001 并给 FACTS.md 加确认头",
+                "确认：" in (tmp / "design" / "detail" / "L01" / "FACTS.md").read_text(encoding="utf-8"))
+
+        (tmp / "design" / "detail" / "L01" / "areas" / "a1.json").write_text(
+            json.dumps({"area": [[100, 200], [300, 200], [300, 400], [100, 400]]}), encoding="utf-8")
+        (tmp / "design" / "detail" / "L01" / "layout.json").write_text(json.dumps({"origin_m": [0, 0]}), encoding="utf-8")
+        pdtools.auto_origin(1, write_back=True, project=tmp)
+        lay = json.loads((tmp / "design" / "detail" / "L01" / "layout.json").read_text(encoding="utf-8"))
+        _expect(bad, "detail auto-origin：自动算居中原点 [200.0, 300.0]", lay["origin_m"] == [200.0, 300.0], lay)
+
+        (tmp / "work" / "L01" / "gaps.json").write_text(json.dumps([
+            {"id": "G1", "affects": ["walk"], "problem": "窄门"},
+            {"id": "G2", "affects": [], "problem": "贴图偏暗"},
+        ]), encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = pdtools.split_gaps(1, project=tmp)
+        _expect(bad, "detail split-gaps：按 affects 自动分流设计修订与生成自决",
+                rc == 0 and "交设计修订 1 条 | 生成线自决 1 条" in buf.getvalue(), buf.getvalue())
+
+        # sync-project needs minimal plan dir for shared_structures()
+        (tmp / "design" / "plan").mkdir(parents=True)
+        old = os.environ.get("KIT_PROJECT")
+        os.environ["KIT_PROJECT"] = str(tmp)
+        from project import root as pr_root
+        pr_root.cache_clear()
+        try:
+            pdtools.sync_project(project=tmp)
+        finally:
+            if old is None:
+                os.environ.pop("KIT_PROJECT", None)
+            else:
+                os.environ["KIT_PROJECT"] = old
+            pr_root.cache_clear()
+        _expect(bad, "kit sync-project：向 PROJECT.md 写入托管状态块",
+                pdtools.SYNC_BEGIN in (tmp / "PROJECT.md").read_text(encoding="utf-8"))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
-    return test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter() + test_u06_gtools() + test_u07_guard()
+    return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
+            + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools())

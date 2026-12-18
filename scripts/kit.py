@@ -57,7 +57,16 @@ def cmd(a) -> int:
             return manage.sources_check()
         if a.sub == "find":
             return manage.sources_find(a.subject, a.use)
+        if a.sub == "add-oral":
+            import pdtools
+            return pdtools.sources_add_oral(a.level, a.subject, a.text)
+        if getattr(a, "clean", False):
+            import pdtools
+            return pdtools.sources_add_clean(_path(a.inbox))
         return manage.sources_add(_path(a.inbox))
+    if c == "sync-project":
+        import pdtools
+        return pdtools.sync_project()
     if c == "check":
         return manage.check_campaign()
     if c == "geo":
@@ -118,6 +127,12 @@ def cmd(a) -> int:
         if a.sub == "describe":
             import ident
             return ident.describe(a.level)
+        if a.sub == "auto-origin":
+            import pdtools
+            return pdtools.auto_origin(a.level, write_back=a.write)
+        if a.sub == "split-gaps":
+            import pdtools
+            return pdtools.split_gaps(a.level)
         import scaffold_cli
         return scaffold_cli.run(a)
     if c == "spec":
@@ -278,6 +293,12 @@ def parser():
     y.add_argument("--use", choices=("geodata", "structure", "look", "game", "asset"))
     y = ss.add_parser("add", help="合并子 agent 的候选条目文件")
     y.add_argument("inbox")
+    y.add_argument("--clean", action="store_true", help="按 URL/SHA256 自动去重并删除已合并的 inbox")
+    y = ss.add_parser("add-oral", help="录入口述确认至 sources/oral/、更新 index.json 并写 FACTS.md 确认头")
+    y.add_argument("--level", type=int, required=True)
+    y.add_argument("--subject", required=True)
+    y.add_argument("--text", required=True)
+    s.add_parser("sync-project", help="从真实状态自动渲染 PROJECT.md 的 Kit 托管同步块")
     x = s.add_parser("check", help="P1 检查 campaign.json")
     x.add_argument("what", choices=("campaign",))
     x = s.add_parser("geo", help="P2/P3 地理数据")
@@ -315,6 +336,11 @@ def parser():
     y = ss.add_parser("estimate", help="D1 按分级粗估整关面数")
     y.add_argument("level", type=int)
     y = ss.add_parser("describe", help="D6 按 preview.json 的视点从设计数据生成画面描述（不写地名），给生图对比用")
+    y.add_argument("level", type=int)
+    y = ss.add_parser("auto-origin", help="D5 自动计算居中整关的 layout.json origin_m")
+    y.add_argument("level", type=int)
+    y.add_argument("--write", action="store_true")
+    y = ss.add_parser("split-gaps", help="D7 按 affects 闭集自动分流 gaps.json 至设计修订与生成自决")
     y.add_argument("level", type=int)
     y = ss.add_parser("scaffold", help="从地理数据起稿")
     y.add_argument("what", choices=("near", "corridor", "ground", "close-roads", "boundary", "facade"))
