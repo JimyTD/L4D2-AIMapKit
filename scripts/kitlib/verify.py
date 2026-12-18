@@ -672,6 +672,37 @@ def check_prt(c, design):
 
 # ---------------------------------------------------------------- design geometry consistency (B1, B2)
 
+def _facade_cuts(part, level, to_xy, wall_m, interior_m):
+    """B1 aperture footprints paired with their floor-local height range, all in Hammer units."""
+    from shapely.geometry import LineString
+    from vdesign import U
+
+    for opening in part.get("openings") or []:
+        if opening.get("level") != level or opening.get("access") not in ("view", "walk"):
+            continue
+        segment = opening.get("segment_m")
+        if segment and len(segment) >= 2:
+            ends = segment[0], segment[-1]
+        elif opening.get("center_m") and opening.get("dir") and opening.get("w_m", 0) > 0:
+            x, y = opening["center_m"]
+            dx, dy = opening["dir"]
+            half = opening["w_m"] / 2.0
+            ends = (x - dx * half, y - dy * half), (x + dx * half, y + dy * half)
+        else:
+            continue
+        depth = wall_m + interior_m  # Cover the shell and its immediately adjoining wall band.
+        if opening.get("type") == "balcony":
+            depth = max(depth, opening.get("recess_m", 0))
+            sill, top = opening.get("rail_h_m", 0), math.inf
+        else:
+            sill = opening.get("sill_m", 0)
+            top = sill + opening.get("h_m", opening.get("height_m", 0))
+        if top > sill and depth > 0:
+            line = LineString([to_xy(*end) for end in ends])
+            if line.length > 0:
+                yield line.buffer(depth * U, cap_style=2), sill * U, top * U
+
+
 def check_geometry(c, md, design):
     """B1: final map must preserve designed interior/exterior walls and door openings without deleting walls,
     carving large holes, or widening doors to pass checks.
@@ -703,6 +734,8 @@ def check_geometry(c, md, design):
         for sid, st in design.structs.items():
             d = st["data"]
             sh = d.get("shell") or {}
+            shell_width = float(sh.get("wall_m") or 0)
+
             def wall_ring(part):
                 pts = [design.s_xy(st, *e["from_m"]) for e in part.get("edges", []) if e.get("from_m")]
                 if len(pts) < 3 or not sh.get("wall_m"):
@@ -715,27 +748,21 @@ def check_geometry(c, md, design):
                 wm_u = float(sh["wall_m"]) * U
                 if not fp.is_valid or fp.area <= 100 or wm_u <= 2.0:
                     return None
-                walls = fp.difference(fp.buffer(-wm_u, join_style=2))
-                for op in part.get("openings") or []:
-                    if op.get("access") == "none":
-                        continue
-                    seg_m = op.get("segment_m")
-                    if seg_m and len(seg_m) >= 2:
-                        ln = LineString([design.s_xy(st, *seg_m[0]), design.s_xy(st, *seg_m[1])])
-                        walls = walls.difference(ln.buffer(max(wm_u, 16.0), cap_style=2))
-                return walls
+                return fp.difference(fp.buffer(-wm_u, join_style=2))
 
             main_ring = wall_ring(sh)
             tier_rings = {}
             for tier in sh.get("tiers", []):
                 tier_ring = wall_ring(tier)
-                tier_rings.update(dict.fromkeys(tier["levels"], tier_ring))
+                tier_rings.update(dict.fromkeys(tier["levels"], (tier, tier_ring)))
 
             for fl in d.get("floors", []):
                 lv = fl["level"]
-                shell_ring = tier_rings.get(lv, main_ring)
+                part, shell_ring = tier_rings.get(lv, (sh, main_ring))
                 z_fl, h_fl = design.s_floor(st, lv)
                 z_mid = z_fl + min(48.0, h_fl * 0.45)
+                interior_width = float(fl.get("interior_wall_m", 0.2))
+                facade_cuts = list(_facade_cuts(part, lv, lambda u, v: design.s_xy(st, u, v), shell_width, interior_width))
 
                 space_polys = []
                 for sp in fl.get("spaces", []):
@@ -757,7 +784,7 @@ def check_geometry(c, md, design):
                     seg_m = dr.get("segment_m")
                     if seg_m and len(seg_m) >= 2 and dr.get("state") in ("open", "event_open"):
                         ln = LineString([design.s_xy(st, *seg_m[0]), design.s_xy(st, *seg_m[1])])
-                        door_excl.append(ln.buffer(max(float(fl.get("interior_wall_m", 0.2)) * U, 12.0), cap_style=2))
+                        door_excl.append(ln.buffer(max(interior_width * U, 12.0), cap_style=2))
                 for vt in fl.get("void_through_m") or []:
                     if vt.get("poly_m") and len(vt["poly_m"]) >= 3:
                         try:
@@ -766,22 +793,30 @@ def check_geometry(c, md, design):
                             pass
                 excl_union = unary_union([spaces_union] + door_excl) if (space_polys or door_excl) else Polygon()
 
-                iw_polys = []
-                for idx_w, poly_m in enumerate(fl.get("interior_walls_m") or []):
+                min_wall_area = 200.0  # Square Hammer units, applied to the reconstructed wall on split floors.
+                split_walls = bool(part.get("holes_m"))
+                wall_pieces = []
+                for idx, poly_m in enumerate(fl.get("interior_walls_m") or []):
                     if len(poly_m) < 3:
                         continue
                     try:
                         wp = Polygon([design.s_xy(st, u, v) for u, v in poly_m]).buffer(0)
                     except ValueError:
                         continue
-                    if not wp.is_valid or wp.area < 200:
-                        continue
-                    iw_polys.append(wp)
-                    check_wp = wp.difference(excl_union) if not excl_union.is_empty else wp
+                    if wp.is_valid and (wp.area > 0 if split_walls else wp.area >= min_wall_area):
+                        wall_pieces.append((idx, wp))
+                interior_walls = unary_union([wp for _, wp in wall_pieces])
+                if split_walls:
+                    # Keep even small triangles until the union restores each continuous wall.
+                    components = getattr(interior_walls, "geoms", [interior_walls])
+                    wall_pieces = list(enumerate(sorted(components, key=lambda wp: (*wp.bounds, wp.area))))
+                mid_excl = unary_union([excl_union] + [cut for cut, sill, top in facade_cuts if sill <= z_mid - z_fl <= top])
+                for idx_w, wp in wall_pieces:
+                    check_wp = wp.difference(mid_excl)
                     core_wp = check_wp.buffer(-2.5)
                     if core_wp.is_empty and check_wp.area > 400:
                         core_wp = check_wp
-                    if core_wp.is_empty or core_wp.area < 200:
+                    if core_wp.is_empty or core_wp.area < min_wall_area:
                         continue
                     rep.ran("B1")
                     bx0, by0, bx1, by1 = core_wp.bounds
@@ -807,7 +842,7 @@ def check_geometry(c, md, design):
                                 "按 spec.json 的 interior_walls_m 还原完整内墙；若设计冲突过不去，保持原墙并登记 gaps.json 交回设计。",
                                 key=f"{sid}/wall/{lv}/w_{idx_w}", where=np.array([mx, my, z_mid]))
 
-                design_walls = unary_union(iw_polys + ([shell_ring] if shell_ring is not None and not shell_ring.is_empty else []))
+                design_walls = interior_walls.union(shell_ring) if shell_ring is not None else interior_walls
                 if not design_walls.is_empty:
                     wall_core = design_walls.buffer(-1.5)
                     for dr in fl.get("doors", []):
@@ -824,12 +859,13 @@ def check_geometry(c, md, design):
                         h_u = float(dr.get("height_m") or 2.1) * U
                         z_sill = z_fl + float(dr.get("sill_m") or 0) * U
                         z_d = z_sill + min(48.0, h_u * 0.45)
+                        doorway_excl = unary_union([excl_union] + [cut for cut, sill, top in facade_cuts if sill <= z_d - z_fl <= top])
                         for side_name, sgn in (("一侧", -1.0), ("另一侧", 1.0)):
                             side_pts = []
                             for off in (8.0, 20.0, 32.0):
                                 q = ctr + t * sgn * (w_u / 2.0 + off)
                                 qp = Point(float(q[0]), float(q[1]))
-                                if wall_core.contains(qp) and (excl_union.is_empty or not excl_union.contains(qp)):
+                                if wall_core.contains(qp) and not doorway_excl.covers(qp):
                                     side_pts.append(q)
                             if len(side_pts) >= 2:
                                 rep.ran("B1")

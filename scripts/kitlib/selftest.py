@@ -213,6 +213,7 @@ def run() -> int:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     bad += verify_samples()
+    bad += courtyard_wall_checks()
     bad += release_samples()
     bad += nav_checks()
     import v8_a_tests
@@ -1127,6 +1128,61 @@ def blind_round(proj, bsp, room_answers=None):
     ans = {"round": "r1", "groups": groups}
     (rdir / "handed" / "answers.json").write_text(json.dumps(ans, ensure_ascii=False), encoding="utf-8")
     return rdir, design, lay
+
+
+def courtyard_wall_checks() -> int:
+    """Exercise B1 with an exported courtyard wall and a floor-local facade opening."""
+    from types import SimpleNamespace
+    import numpy as np
+    from shapely.geometry import Polygon
+    from geo import solid_parts
+    from vdesign import Design, U
+    from verify import Report, check_geometry
+    from vmap import C_SOLID, Solid, axial
+
+    outline = [(0, 0), (32, 0), (32, 12), (0, 12)]
+    courtyard = [(12, 4), (20, 4), (20, 8), (12, 8)]
+    # The thin wall band behind the facade occupies the same footprint as the cut.
+    band = Polygon([(4, .30), (28, .30), (28, .54), (4, .54)])
+    opening = {"level": 1, "type": "window", "access": "view", "center_m": [16, 0], "dir": [1, 0],
+               "w_m": 24, "sill_m": .9, "h_m": 1.6}
+
+    def check(parts, openings, has_court, fill):
+        shell = {"wall_m": .3, "openings": openings, "edges": [{"from_m": xy} for xy in outline]}
+        if has_court:
+            shell["holes_m"] = [courtyard]
+        floor = {"level": 1, "elevation_m": 0, "height_m": 3, "interior_wall_m": .24,
+                 "interior_walls_m": [list(p.exterior.coords) for p in parts]}
+        design = Design({"layout": {"origin_m": [0, 0]}, "areas": [], "structures": [
+            {"id": "sample", "origin_hammer": [0, 0, 0], "angles_hammer": [0, 0, 0],
+             "data": {"shell": shell, "floors": [floor]}}]}, [])
+        solids = []
+        for lo, hi in fill:
+            lo, hi = np.array(lo) * U, np.array(hi) * U
+            solids.append(Solid(axial(lo, hi), lo, hi, C_SOLID, {"kind": "brush"}))
+        report = Report()
+        md = SimpleNamespace(solids=lambda: solids, ents=[], bsp=SimpleNamespace(props=[]))
+        check_geometry(SimpleNamespace(rep=report, vmf_path=None), md, design)
+        return len([f for f in report.findings if f["check"] == "B1"])
+
+    pieces = list(solid_parts(Polygon(band.exterior.coords, holes=[[(14, .36), (16, .36), (16, .46), (14, .46)]])))
+    sill = [((4, .30, 0), (28, .54, .9))]
+    filled = [((4, .30, 0), (28, .54, 3))]
+    # Even when split into pieces under B1's minimum area, a real wall must still be checked.
+    from shapely.geometry import box
+    small_pieces = [box(4 + i * .4, .30, 4 + (i + 1) * .4, .54) for i in range(60)]
+    cases = [
+        ("带孔楼的窗洞三角片不报缺墙", check(pieces, [opening], True, sill) == 0),
+        ("不在采样高度的窗洞不豁免删墙", check(pieces, [{**opening, "sill_m": 1.8}], True, sill) == 1),
+        ("不在本层的窗洞不豁免删墙", check(pieces, [{**opening, "level": 2}], True, sill) == 1),
+        ("贴图窗不豁免删墙", check(pieces, [{**opening, "access": "none"}], True, sill) == 1),
+        ("设计窗洞两侧的墙仍要实心", check(pieces, [{**opening, "w_m": 4}], True, sill) == 1),
+        ("小片合并后仍能检出整段删墙", check(small_pieces, [], True, []) == 1),
+        ("无孔楼完整墙体通过", check([band], [], False, filled) == 0),
+    ]
+    for name, ok in cases:
+        print(("OK   " if ok else "FAIL ") + "B1 " + name)
+    return sum(not ok for _, ok in cases)
 
 
 def blind_space_checks() -> int:
