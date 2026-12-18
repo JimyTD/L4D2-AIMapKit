@@ -947,6 +947,8 @@ def verify_samples(only=None) -> int:
                 _t.sleep(1.1)
                 vm = next((proj / "build" / "L01").glob("*.vmf"))
                 vm.write_text(vm.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            shutil.rmtree(proj / "build" / "L01" / "stamps", ignore_errors=True)
+            (proj / "work" / "L01" / "step-state.json").unlink(missing_ok=True)
             vsamples.sample_ident(name, proj, bsp)
             write_interior_review(proj, bsp)
             code, out = kit(proj, "verify", "1", *(run.get("args") or ["--step", "G6"]))

@@ -177,6 +177,10 @@ def record_stamp(level: int, step: str, passed: bool, vmf_sha: str = "", bsp_sha
     step = step.upper()
     if step not in IDX:
         raise KitError(f"未知步骤：{step}")
+    # Only write chained stamps once sequential tracking is active (starting from G3 or step-state exists)
+    # so legacy one-shot calls at G6/G9 do not create a broken chain missing G3.
+    if step != "G3" and not state_path(r, L).exists() and not stamp_path(r, L, "G3").exists():
+        return {}
     prev_sha = ""
     if IDX[step] > 0:
         prev = load_stamp(r, L, STEPS[IDX[step] - 1])

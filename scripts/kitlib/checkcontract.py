@@ -18,12 +18,12 @@ GROUP_FUNCTIONS = {
     "fresh": ["check_fresh"], "compile": ["check_compile"], "geometry": ["check_geometry", "check_ground"],
     "walk": ["play", "check_walk", "check_corridors"], "doors": ["play", "check_doors"],
     "logic": ["check_logic"], "interact": ["play", "check_interact"],
-    "entities": ["check_entities"], "supply": ["check_supply"], "hazard": ["check_hazard"],
+    "entities": ["check_entities"], "supply": ["check_supply"], "supply_support": ["check_supply_support"], "hazard": ["check_hazard"],
     "level": ["check_level"], "resources": ["check_resources", "check_ident"], "text": ["check_text"],
     "models": ["check_models"], "placement": ["check_visible", "check_placement", "check_mount_heights", "check_orientation"],
     "looks": ["check_looks"], "dressing": ["check_dressing"], "light": ["check_light"], "vis": ["check_vis"],
     # 场景组在 scenery.py 里：规则版本按那个文件的哈希算依赖（见 rule_version）
-    "scenery_plan": [], "scenery_geo": [], "scenery_view": [], "scenery_visual": [],
+    "scenery_plan": [], "scenery_geo": [], "scenery_view": [], "scenery_surface": [], "scenery_visual": [],
 }
 RUNTIME_IDS = {"A7", "H3"}
 
@@ -60,6 +60,8 @@ def rule_version(cid):
         dependencies += ["fmt.py"]
     if group.startswith("scenery_"):
         dependencies += ["scenery.py"]
+    if cid == "DL1":
+        dependencies += ["deliverables.py"]
     if cid in ("A5", "A6", "A7", "P3"):
         dependencies += ["capabilities.py"]
     if cid in ("H1", "H2", "H3"):
