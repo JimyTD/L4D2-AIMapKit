@@ -192,6 +192,15 @@ def cmd(a) -> int:
         if a.sub == "adopt":
             return kb.adopt_cmd(a.id, a.record, a.key, a.mode, a.precondition, a.consumer)
         return kb.show_cmd(a.ids, a.format, a.hash, a.record)
+    if c == "health":
+        import ops
+        return ops.health(a.level, a.stale_minutes, a.json)
+    if c == "brief":
+        import ops
+        return ops.brief(a.role, a.level)
+    if c == "dashboard":
+        import ops
+        return ops.dashboard(a.level, a.json)
     if c == "selftest":
         import selftest
         return selftest.run()
@@ -346,6 +355,16 @@ def parser():
     y.add_argument("--mode", required=True, help="采用方式/变体")
     y.add_argument("--precondition", action="append", required=True, help="已满足前提，重复传入")
     y.add_argument("--consumer", action="append", default=[], help="共用实现的受影响关/消费者")
+    x = s.add_parser("health", help="总控定时看门狗心跳体检：活跃进程、当前步、推进耗时、锁与熔断")
+    x.add_argument("--level", type=int)
+    x.add_argument("--stale-minutes", type=int, default=30)
+    x.add_argument("--json", action="store_true")
+    x = s.add_parser("brief", help="输出本线极简接班包（当前步、未关问题、KB 提醒、日志尾节）")
+    x.add_argument("--role", choices=("controller", "design", "build", "revision"), required=True)
+    x.add_argument("--level", type=int)
+    x = s.add_parser("dashboard", help="按 G3→G4→G5→G6→G7→G9 严格排序展示各关分层状态与最早阻塞步")
+    x.add_argument("--level", type=int)
+    x.add_argument("--json", action="store_true")
     s.add_parser("selftest", help="Kit 自测（改脚本后跑）")
     return p
 

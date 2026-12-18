@@ -242,6 +242,8 @@ def run() -> int:
     bad += ident_tests.run()
     import scenery_tests
     bad += scenery_tests.run()
+    import upgrade_tests
+    bad += upgrade_tests.run()
     bad += ground_slope_checks()
     bad += interior_review_checks()
     print("selftest: " + ("全部通过" if not bad else f"{bad} 项没通过"))
