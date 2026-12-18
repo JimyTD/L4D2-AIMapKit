@@ -265,5 +265,44 @@ def test_u05_prefilter() -> int:
     return bad[0]
 
 
+def test_u06_gtools() -> int:
+    import gtools
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u06_"))
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        (tmp / "standards").mkdir(parents=True)
+        (tmp / "sources").mkdir(parents=True)
+        (tmp / "work" / "L01" / "delivered").mkdir(parents=True)
+        (tmp / "build" / "L01").mkdir(parents=True)
+        (tmp / "sources" / "index.json").write_text(json.dumps([{"id": "S0001", "grade": "官方"}]), encoding="utf-8")
+        (tmp / "standards" / "art.md").write_text("参考 S0001\n", encoding="utf-8")
+        (tmp / "standards" / "decisions.json").write_text(json.dumps({"items": [{"id": "d1", "step": "G0", "value": 1}]}), encoding="utf-8")
+        _expect(bad, "gtools art-check：合法引用与已填 G0 项通过", gtools.art_check(project=tmp) == 0)
+
+        (tmp / "work" / "L01" / "refs.json").write_text(json.dumps({"types": [{"id": "t1", "landmark": True, "refs": ["S0001"]}]}), encoding="utf-8")
+        _expect(bad, "gtools refs-check：地标官方来源通过", gtools.refs_check(1, project=tmp) == 0)
+
+        (tmp / "work" / "models.json").write_text(json.dumps([{"path": "models/custom/a.mdl", "category": "tree", "size_u": [10, 10, 100]}]), encoding="utf-8")
+        _expect(bad, "gtools model-check：合法粗品类通过", gtools.model_check(1, project=tmp) == 0)
+
+        (tmp / "work" / "L01" / "delivered" / "parts.json").write_text(json.dumps([{"key": "a/1", "bbox_u": [[0, 0, 0], [10, 10, 10]], "blocks": True}]), encoding="utf-8")
+        (tmp / "build" / "L01" / "parts.json").write_text(json.dumps([{"key": "a/1", "bbox_u": [[0, 0, 0], [20, 10, 10]], "blocks": True}]), encoding="utf-8")
+        _expect(bad, "gtools invalidate：几何变动自动标导航重做", gtools.invalidate(1, project=tmp) == 0
+                and json.loads((tmp / "work" / "L01" / "invalidated.json").read_text(encoding="utf-8"))["nav_redo"] is True)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            gtools.locate(1, 5.0, 5.0, 5.0, project=tmp)
+        _expect(bad, "gtools locate：坐标精准命中构件 key", "a/1" in buf.getvalue() and "命中" in buf.getvalue(), buf.getvalue())
+
+        _expect(bad, "gtools handover-gen：自动生成人工任务清单", gtools.handover_gen(1, project=tmp) == 0
+                and (tmp / "work" / "L01" / "human-todo.json").exists())
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
-    return test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
+    return test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter() + test_u06_gtools()

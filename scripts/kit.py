@@ -216,6 +216,22 @@ def cmd(a) -> int:
             else:
                 print(f"OK   {fp.name}")
         return 1 if bad else 0
+    if c == "gtools":
+        import gtools
+        if a.sub == "art-check":
+            return gtools.art_check()
+        if a.sub == "refs-check":
+            return gtools.refs_check(a.level)
+        if a.sub == "model-check":
+            return gtools.model_check(a.level)
+        if a.sub == "invalidate":
+            return gtools.invalidate(a.level)
+        if a.sub == "delivery-draft":
+            return gtools.delivery_draft(a.level)
+        if a.sub == "locate":
+            return gtools.locate(a.level, a.x, a.y, a.z)
+        if a.sub == "handover-gen":
+            return gtools.handover_gen(a.level)
     if c == "selftest":
         import selftest
         return selftest.run()
@@ -387,6 +403,24 @@ def parser():
     x.add_argument("--apply", action="store_true")
     x = s.add_parser("prefilter", help="盲审/预览图前置像素健康硬筛（拦截全黑、过曝、纯单色、品红缺材质）")
     x.add_argument("images", nargs="+")
+    x = s.add_parser("gtools", help="生成与交付阶段确定性脚本工具（替代 manual-checks 纯数据核对）")
+    ss = x.add_subparsers(dest="sub", required=True)
+    ss.add_parser("art-check", help="G0 检查 art.md 引用与 G0 待决定项")
+    y = ss.add_parser("refs-check", help="G2 检查 refs.json 引用存在性与地标来源等级")
+    y.add_argument("level", type=int)
+    y = ss.add_parser("model-check", help="G5 检查 models.json 粗品类与尺寸字段")
+    y.add_argument("--level", type=int)
+    y = ss.add_parser("invalidate", help="G9 自动比对新旧 parts.json 生成 invalidated.json")
+    y.add_argument("level", type=int)
+    y = ss.add_parser("delivery-draft", help="G9 自动汇总 verify.json 与交付细目销账生成交付草稿")
+    y.add_argument("level", type=int)
+    y = ss.add_parser("locate", help="G10 按 Hammer 坐标反查最近构件 key")
+    y.add_argument("level", type=int)
+    y.add_argument("x", type=float)
+    y.add_argument("y", type=float)
+    y.add_argument("z", type=float)
+    y = ss.add_parser("handover-gen", help="G10 按 invalidated.json 自动生成 human-todo.json")
+    y.add_argument("level", type=int)
     s.add_parser("selftest", help="Kit 自测（改脚本后跑）")
     return p
 
