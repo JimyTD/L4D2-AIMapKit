@@ -1131,9 +1131,147 @@ def test_u20_watchdog_config_and_counters() -> int:
     return bad[0]
 
 
+def test_u21_authorized_fix_approve() -> int:
+    """KIT-U21: controlled `--fix-of <issue_id>` approval verifies user authorization, enforces core-design
+    blacklist, logs compact diff to REVIEW-LOG, and excludes outdoor `views` from D6 indoor blind-review sha."""
+    import manage
+    import project
+    import subprocess
+    import time
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit-u21-"))
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        (tmp / "standards").mkdir(parents=True, exist_ok=True)
+        (tmp / "standards" / "decisions.json").write_text(json.dumps({"items": []}), encoding="utf-8")
+        ld = tmp / "design" / "detail" / "L01"
+        (ld / "areas").mkdir(parents=True, exist_ok=True)
+        (ld / "structures").mkdir(parents=True, exist_ok=True)
+        (tmp / "design" / "REVIEW-LOG.md").write_text("# 评审与拍板记录\n", encoding="utf-8")
+
+        area_d = {
+            "id": "yard",
+            "route": {"main": [[0, 0], [40, 0]]},
+            "exits": [{"id": "e1", "leads_to": "L02"}],
+            "boundary": [{"id": "b1", "cross": "blocked"}],
+            "views": [{"id": "v1", "at": [10, 0], "yaw": 90, "sees": ["structure:A"]}],
+            "scenery": [],
+        }
+        struct_d = {
+            "id": "A",
+            "shell": {"outer": [[0, 10], [20, 10], [20, 30], [0, 30]], "height_m": 10.0},
+            "route": ["r1"],
+            "floors": [{"floor": 1, "spaces": [{"id": "r1", "kind": "room", "rect": [0, 10, 20, 30]}]}],
+        }
+        spec_d = {
+            "level": 1,
+            "standards": [],
+            "events": [{"id": "ev1", "kind": "horde"}],
+            "layout": {"origin_m": [0, 0], "structures": [{"id": "A", "file": "design/detail/L01/structures/A.json", "shift_m": [0, 0]}]},
+            "structures": [{"id": "A", "data": struct_d}],
+            "areas": [{"id": "yard", "data": area_d}],
+        }
+        (ld / "areas" / "yard.json").write_text(json.dumps(area_d, ensure_ascii=False, indent=2), encoding="utf-8")
+        (ld / "structures" / "A.json").write_text(json.dumps(struct_d, ensure_ascii=False, indent=2), encoding="utf-8")
+        (ld / "layout.json").write_text(json.dumps(spec_d["layout"], ensure_ascii=False, indent=2), encoding="utf-8")
+        (ld / "events.json").write_text(json.dumps({"events": spec_d["events"]}, ensure_ascii=False, indent=2), encoding="utf-8")
+        (ld / "spec.json").write_text(json.dumps(spec_d, ensure_ascii=False, indent=2), encoding="utf-8")
+        (ld / "spec.check.json").write_text(json.dumps({"failed": 0, "checks": []}), encoding="utf-8")
+        (ld / "BLIND-REVIEW.json").write_text(json.dumps({"items": []}), encoding="utf-8")
+        (ld / "PREVIEW-REVIEW.json").write_text(json.dumps({"skipped": "test"}), encoding="utf-8")
+        (tmp / "issues.json").write_text(json.dumps({"items": [
+            {"id": "FIX-NOQUOTE", "to": "L01 修订", "status": "待处理", "problem": "无授权原话"},
+            {"id": "FIX-OK", "to": "L01 修订", "status": "待处理", "problem": "微调视点", "quote": "同意微调视点"},
+        ]}, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        def _git(*args):
+            subprocess.run(["git", "-C", str(tmp), *args], check=True, capture_output=True)
+        _git("init")
+        _git("config", "user.email", "test@example.com")
+        _git("config", "user.name", "Test")
+        _git("add", "-A")
+        _git("commit", "-m", "baseline")
+
+        os.environ["KIT_PROJECT"] = str(tmp)
+        # 1) Never-approved unit cannot use --fix-of
+        try:
+            manage.approve(["L01/areas/yard"], "try bypass", fix_of="FIX-OK")
+            blocked_first = False
+        except project.KitError as e:
+            blocked_first = "首次拍板" in str(e)
+        _expect(bad, "KIT-U21：未首次拍板的单元禁止使用 --fix-of 绕过首次拍板", blocked_first)
+
+        # Record initial normal approvals and commit
+        manage.approve(["L01/areas/yard", "L01/structures/A", "L01/D6"], "initial")
+        _git("add", "-A")
+        _git("commit", "-m", "approved baseline")
+
+        # 2) Edit outdoor `views` only -> area changes, D6 indoor blind-review projection stays unchanged
+        time.sleep(0.05)
+        area_d["views"][0]["yaw"] = 95
+        (ld / "areas" / "yard.json").write_text(json.dumps(area_d, ensure_ascii=False, indent=2), encoding="utf-8")
+        spec_d["areas"][0]["data"] = area_d
+        (ld / "spec.json").write_text(json.dumps(spec_d, ensure_ascii=False, indent=2), encoding="utf-8")
+        (ld / "spec.check.json").write_text(json.dumps({"failed": 0, "checks": []}), encoding="utf-8")
+        d6_b = manage.d6_blockers(ld)
+        _expect(bad, "KIT-U21：仅调室外开放区 views 不误报 D6 室内盲审过期",
+                not any("盲审过期" in x for x in d6_b), d6_b)
+        _expect(bad, "KIT-U21：仅调室外 views 仍令 L01/areas/yard 变为拍板后已修改（不放水）",
+                manage.approval_state("L01/areas/yard", manage.units()["L01/areas/yard"]) == "拍板后已修改")
+
+        # 3) Missing user quote/REVIEW-LOG authorization rejected
+        try:
+            manage.approve(["L01/areas/yard"], "no quote", fix_of="FIX-NOQUOTE")
+            blocked_noq = False
+        except project.KitError as e:
+            blocked_noq = "缺少用户授权依据" in str(e)
+        _expect(bad, "KIT-U21：缺用户授权原话的条目被 --fix-of 拒绝", blocked_noq)
+
+        # 4) Valid authorized fix on `views` succeeds and writes audit diff into approvals & REVIEW-LOG
+        manage.approve(["L01/areas/yard", "L01/D6"], "视点右偏 5 度避树干", fix_of="FIX-OK")
+        ap = manage.approvals()
+        rlog = (tmp / "design" / "REVIEW-LOG.md").read_text(encoding="utf-8")
+        _expect(bad, "KIT-U21：合法授权纠错用 --fix-of 落章并在 approvals 与 REVIEW-LOG 留痕",
+                ap["L01/areas/yard"].get("mode") == "authorized_fix"
+                and ap["L01/areas/yard"].get("fix_of") == "FIX-OK"
+                and "[授权纠错] L01/areas/yard" in rlog
+                and "views" in rlog, (ap.get("L01/areas/yard"), rlog[-200:]))
+        _git("add", "-A")
+        _git("commit", "-m", "after view fix")
+
+        # 5) Blacklist violations: route.main / spaces / events must be rejected even with valid fix_of
+        area_d["route"]["main"] = [[0, 0], [50, 10]]
+        (ld / "areas" / "yard.json").write_text(json.dumps(area_d, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            manage.approve(["L01/areas/yard"], "sneaky route change", fix_of="FIX-OK")
+            blocked_route = False
+        except project.KitError as e:
+            blocked_route = "route.main" in str(e)
+        _expect(bad, "KIT-U21：触碰红线黑名单（route.main）时 --fix-of 硬拦截", blocked_route)
+
+        struct_d["floors"][0]["spaces"].append({"id": "r2", "kind": "room", "rect": [20, 10, 30, 30]})
+        (ld / "structures" / "A.json").write_text(json.dumps(struct_d, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            manage.approve(["L01/structures/A"], "sneaky space add", fix_of="FIX-OK")
+            blocked_space = False
+        except project.KitError as e:
+            blocked_space = "spaces" in str(e)
+        _expect(bad, "KIT-U21：触碰红线黑名单（spaces 增删）时 --fix-of 硬拦截", blocked_space)
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
             + test_u14_real_bsp_deliverables() + test_u15_real_bsp_sky3d() + test_u16_n3_ground_and_area_ref()
             + test_u17_n4_far_structure_tier() + test_u18_scenery_val_callable()
-            + test_u19_scenery_owner_and_n3_labels() + test_u20_watchdog_config_and_counters())
+            + test_u19_scenery_owner_and_n3_labels() + test_u20_watchdog_config_and_counters()
+            + test_u21_authorized_fix_approve())

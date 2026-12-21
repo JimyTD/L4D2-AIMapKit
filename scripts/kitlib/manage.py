@@ -225,8 +225,9 @@ def _spec_design_bytes(p: Path) -> bytes:
 
 def _spec_blind_bytes_from_dict(d: dict) -> bytes:
     """D6 blind-review scope projection: strip pure deliverables metadata plus outdoor areas[].data.scenery
-    (and scenery-only questions), while keeping structures/interiors/routes/events/ground/objects/fixtures intact.
-    Changes to scenery still invalidate L<nn>/site (never bypassed), without forcing a redo of indoor D6 blind review."""
+    and areas[].data.views (and their exclusive questions), while keeping structures/interiors/routes/events/
+    ground/objects/fixtures intact. Changes to scenery/views still invalidate L<nn>/site (never bypassed),
+    without forcing a redo of indoor D6 blind review."""
     d = _strip_deliverables_meta(d, "spec")
     for a in d.get("areas") or []:
         ad = a.get("data") if isinstance(a, dict) else None
@@ -244,6 +245,12 @@ def _spec_blind_bytes_from_dict(d: dict) -> bytes:
                 if isinstance(src, dict) and src.get("question"):
                     sc_qs.add(src["question"])
         ad.pop("scenery", None)
+        for vw in ad.get("views") or []:
+            if isinstance(vw, dict):
+                src = vw.get("src")
+                if isinstance(src, dict) and src.get("question"):
+                    sc_qs.add(src["question"])
+        ad.pop("views", None)
         if sc_qs and isinstance(ad.get("questions"), list):
             rest_blob = json.dumps({k: v for k, v in ad.items() if k != "questions"}, ensure_ascii=False)
             only_sc = {q for q in sc_qs if f'"{q}"' not in rest_blob}
@@ -549,7 +556,233 @@ def _untracked(paths) -> list:
     return ["场地账里有文件还没进版本控制（git add 后提交）：" + (p.stderr.strip().splitlines() or ["?"])[-1][:160]]
 
 
-def approve(names, note: str) -> int:
+def _find_authorized_issue(issue_id: str) -> dict:
+    """Verify that `--fix-of <issue_id>` references an existing ledger entry with recorded user authorization."""
+    r = root()
+    ledgers = [r / "issues.json"] + sorted((r / "work").glob("L*/gaps.json"))
+    found = None
+    for lp in ledgers:
+        if not lp.exists():
+            continue
+        try:
+            raw = rd(lp)
+        except (OSError, ValueError):
+            continue
+        items = raw.get("items", []) if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            continue
+        for it in items:
+            if isinstance(it, dict) and str(it.get("id", "")).strip() == issue_id:
+                found = it
+                break
+        if found is not None:
+            break
+    if found is None:
+        raise KitError(f"--fix-of 指定的条目 {issue_id} 不存在于 issues.json 或 work/L*/gaps.json")
+    has_quote = bool(str(found.get("quote") or "").strip())
+    rlog = r / "design" / "REVIEW-LOG.md"
+    in_rlog = rlog.exists() and (issue_id in rlog.read_text(encoding="utf-8", errors="ignore"))
+    if not (has_quote or in_rlog):
+        raise KitError(f"--fix-of 条目 {issue_id} 缺少用户授权依据（条目未写 quote 原话且 design/REVIEW-LOG.md 无对应批复记录）")
+    return found
+
+
+def _blobs_sha(rels_blobs: list[tuple[str, bytes]], mode: str) -> str:
+    h = hashlib.sha256()
+    for rp, blob in rels_blobs:
+        h.update(rp.encode())
+        if mode == "proj":
+            h.update(_projected_bytes(root() / rp, raw=blob))
+        elif mode == "spec_design" and Path(rp).name == "spec.json":
+            try:
+                d = json.loads(blob.decode("utf-8"))
+                h.update(json.dumps(_strip_deliverables_meta(d, "spec"), ensure_ascii=False, sort_keys=True).encode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                h.update(blob.replace(b"\r\n", b"\n"))
+        else:
+            h.update(blob.replace(b"\r\n", b"\n"))
+    return h.hexdigest()[:16]
+
+
+def _load_approved_blobs(unit: str, files, rec: dict) -> dict[str, bytes]:
+    """Locate the git commit matching a unit's last recorded approval and return {rel_posix: raw_bytes}."""
+    r = root()
+    paths = [Path(f) for f in sorted(files) if Path(f).exists()]
+    if not paths:
+        raise KitError(f"{unit} 没有可核对的源文件，无法使用 --fix-of")
+    rels = [p.relative_to(r).as_posix() for p in paths]
+    want_sha = rec.get("sha") or ""
+    want_proj = rec.get("proj_sha") or ""
+    try:
+        revs = subprocess.run(["git", "-C", str(r), "log", "--format=%H", "--", *rels],
+                              capture_output=True, text=True, timeout=20).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        revs = []
+    for rev in revs[:200]:
+        rels_blobs = []
+        ok_all = True
+        for rp in rels:
+            try:
+                res = subprocess.run(["git", "-C", str(r), "show", f"{rev}:{rp}"], capture_output=True, timeout=15)
+            except (OSError, subprocess.SubprocessError):
+                ok_all = False
+                break
+            if res.returncode != 0:
+                ok_all = False
+                break
+            rels_blobs.append((rp, res.stdout))
+        if not ok_all:
+            continue
+        if want_sha and (_blobs_sha(rels_blobs, "raw") == want_sha or _blobs_sha(rels_blobs, "spec_design") == want_sha):
+            return dict(rels_blobs)
+        if want_proj and _blobs_sha(rels_blobs, "proj") == want_proj:
+            return dict(rels_blobs)
+    raise KitError(f"{unit} 找不到上次拍板（sha:{want_sha}）对应的 git 历史版本，无法核验实质设计红线；请交用户常规拍板")
+
+
+def _space_signatures(s: dict) -> dict:
+    out = {}
+    for fl in s.get("floors") or []:
+        if not isinstance(fl, dict):
+            continue
+        fno = fl.get("floor", fl.get("level", "?"))
+        for sp in fl.get("spaces") or []:
+            if not isinstance(sp, dict):
+                continue
+            sid = str(sp.get("id") or sp.get("key") or "?")
+            out[(fno, sid)] = {k: sp.get(k) for k in ("kind", "rect", "poly", "rects", "rects_m", "poly_m") if k in sp}
+    return out
+
+
+def _check_structure_blacklist(old_s: dict, new_s: dict, prefix: str) -> list[str]:
+    bad = []
+    oshell = old_s.get("shell") if isinstance(old_s.get("shell"), dict) else {}
+    nshell = new_s.get("shell") if isinstance(new_s.get("shell"), dict) else {}
+    for k in ("outer", "outer_m", "holes", "holes_m"):
+        if oshell.get(k) != nshell.get(k):
+            bad.append(f"{prefix} 外壳轮廓（shell.{k}）发生变更")
+            break
+    if old_s.get("route") != new_s.get("route"):
+        bad.append(f"{prefix} 主路线（route）发生变更")
+    if _space_signatures(old_s) != _space_signatures(new_s):
+        bad.append(f"{prefix} 空间增删或房间几何（floors[].spaces）发生变更")
+    return bad
+
+
+def _check_area_blacklist(old_a: dict, new_a: dict, prefix: str) -> list[str]:
+    bad = []
+    oroute = old_a.get("route") if isinstance(old_a.get("route"), dict) else {}
+    nroute = new_a.get("route") if isinstance(new_a.get("route"), dict) else {}
+    if oroute.get("main") != nroute.get("main"):
+        bad.append(f"{prefix} 主路线（route.main）发生变更")
+    if old_a.get("exits") != new_a.get("exits"):
+        bad.append(f"{prefix} 关卡出口（exits）发生变更")
+    ob = [(b.get("id"), b.get("cross")) for b in (old_a.get("boundary") or []) if isinstance(b, dict)]
+    nb = [(b.get("id"), b.get("cross")) for b in (new_a.get("boundary") or []) if isinstance(b, dict)]
+    if ob != nb:
+        bad.append(f"{prefix} 边界段或通行属性（boundary.cross）发生变更")
+    return bad
+
+
+def _check_layout_blacklist(old_l: dict, new_l: dict, prefix: str) -> list[str]:
+    bad = []
+    for k in ("origin_m", "north_deg"):
+        if old_l.get(k) != new_l.get(k):
+            bad.append(f"{prefix} 原点/朝向（{k}）发生变更")
+    def _struct_shifts(lay):
+        st = lay.get("structures")
+        if isinstance(st, list):
+            return [(x.get("id") if isinstance(x, dict) else x, x.get("shift_m") if isinstance(x, dict) else None) for x in st]
+        if isinstance(st, dict):
+            return sorted((k, v.get("shift_m") if isinstance(v, dict) else None) for k, v in st.items())
+        return st
+    if _struct_shifts(old_l) != _struct_shifts(new_l):
+        bad.append(f"{prefix} 结构体清单或压缩平移（shift_m）发生变更")
+    return bad
+
+
+def _json_diff_keys(old_d: dict, new_d: dict) -> list[str]:
+    keys = sorted(set(old_d.keys()) | set(new_d.keys()))
+    changed = []
+    for k in keys:
+        if old_d.get(k) == new_d.get(k):
+            continue
+        if k == "shell" and isinstance(old_d.get(k), dict) and isinstance(new_d.get(k), dict):
+            sub = sorted(sk for sk in (set(old_d[k]) | set(new_d[k])) if old_d[k].get(sk) != new_d[k].get(sk))
+            changed.extend(f"shell.{sk}" for sk in sub)
+        else:
+            changed.append(k)
+    return changed
+
+
+def _check_fix_blacklist_and_diff(unit: str, files, old_blobs: dict[str, bytes]) -> tuple[list[str], str]:
+    """Check core-design blacklist for `--fix-of` and return (violations, compact_diff_summary)."""
+    r = root()
+    violations: list[str] = []
+    diff_parts: list[str] = []
+    for f in sorted(files):
+        p = Path(f)
+        if not p.exists():
+            continue
+        rp = p.relative_to(r).as_posix()
+        old_raw = old_blobs.get(rp)
+        cur_raw = p.read_bytes()
+        if old_raw is not None and old_raw.replace(b"\r\n", b"\n") == cur_raw.replace(b"\r\n", b"\n"):
+            continue
+        if p.suffix.lower() != ".json" or old_raw is None:
+            diff_parts.append(p.name)
+            continue
+        try:
+            old_d = json.loads(old_raw.decode("utf-8"))
+            new_d = json.loads(cur_raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            diff_parts.append(p.name)
+            continue
+        if not (isinstance(old_d, dict) and isinstance(new_d, dict)):
+            diff_parts.append(p.name)
+            continue
+        if p.name == "spec.json":
+            old_cmp = {k: v for k, v in old_d.items() if k != "standards"}
+            new_cmp = {k: v for k, v in new_d.items() if k != "standards"}
+            if old_cmp.get("events") != new_cmp.get("events"):
+                violations.append("spec.json 玩法事件（events）发生变更")
+            if isinstance(old_cmp.get("layout"), dict) and isinstance(new_cmp.get("layout"), dict):
+                violations += _check_layout_blacklist(old_cmp["layout"], new_cmp["layout"], "spec.layout")
+            old_sts = {s.get("id"): s.get("data") for s in (old_cmp.get("structures") or []) if isinstance(s, dict) and isinstance(s.get("data"), dict)}
+            new_sts = {s.get("id"): s.get("data") for s in (new_cmp.get("structures") or []) if isinstance(s, dict) and isinstance(s.get("data"), dict)}
+            if set(old_sts) != set(new_sts):
+                violations.append("spec.structures 结构体集合增删")
+            for sid in sorted(set(old_sts) & set(new_sts)):
+                violations += _check_structure_blacklist(old_sts[sid], new_sts[sid], f"structure:{sid}")
+            old_ars = {a.get("id"): a.get("data") for a in (old_cmp.get("areas") or []) if isinstance(a, dict) and isinstance(a.get("data"), dict)}
+            new_ars = {a.get("id"): a.get("data") for a in (new_cmp.get("areas") or []) if isinstance(a, dict) and isinstance(a.get("data"), dict)}
+            if set(old_ars) != set(new_ars):
+                violations.append("spec.areas 开放区集合增删")
+            for aid in sorted(set(old_ars) & set(new_ars)):
+                violations += _check_area_blacklist(old_ars[aid], new_ars[aid], f"area:{aid}")
+            ch = _json_diff_keys(old_cmp, new_cmp)
+        elif p.name == "events.json":
+            if old_d.get("events") != new_d.get("events"):
+                violations.append(f"{rp} 玩法事件（events）发生变更")
+            ch = _json_diff_keys(old_d, new_d)
+        elif p.name == "layout.json":
+            violations += _check_layout_blacklist(old_d, new_d, rp)
+            ch = _json_diff_keys(old_d, new_d)
+        elif "/structures/" in rp:
+            violations += _check_structure_blacklist(old_d, new_d, rp)
+            ch = _json_diff_keys(old_d, new_d)
+        elif "/areas/" in rp:
+            violations += _check_area_blacklist(old_d, new_d, rp)
+            ch = _json_diff_keys(old_d, new_d)
+        else:
+            ch = _json_diff_keys(old_d, new_d)
+        if ch:
+            diff_parts.append(f"{p.name}({','.join(ch[:6])}{'…' if len(ch) > 6 else ''})")
+    summary = "; ".join(diff_parts[:6]) + ("…" if len(diff_parts) > 6 else "")
+    return violations, (summary or "无字段差异")
+
+
+def approve(names, note: str, fix_of: str = "") -> int:
     u = units()
     names = [names] if isinstance(names, str) else list(names)
     # L<nn>/detail: the whole-level detail review (every structure and area of that level at once)
@@ -567,6 +800,21 @@ def approve(names, note: str) -> int:
     bad = [n for n in names if n not in u]
     if bad:
         raise KitError(f"没有单元 {', '.join(bad)}；kit status 列出全部单元")
+    fix_of = (fix_of or "").strip()
+    fix_diffs: dict[str, str] = {}
+    if fix_of:
+        _find_authorized_issue(fix_of)
+        prev_a = approvals()
+        all_violations = []
+        for unit in names:
+            if unit not in prev_a:
+                raise KitError(f"{unit} 尚未首次拍板，禁止使用 --fix-of 绕过首次拍板")
+            old_blobs = _load_approved_blobs(unit, u[unit], prev_a[unit])
+            viols, summary = _check_fix_blacklist_and_diff(unit, u[unit], old_blobs)
+            all_violations.extend(f"[{unit}] {v}" for v in viols)
+            fix_diffs[unit] = summary
+        if all_violations:
+            raise KitError("以下改动触及实质设计红线，禁止用 --fix-of 自动落章，请交用户二次拍板：\n- " + "\n- ".join(all_violations))
     blocked = []
     for unit in names:
         if re.fullmatch(r"L\d+/site", unit):
@@ -591,15 +839,28 @@ def approve(names, note: str) -> int:
             rec["proj_sha"] = _projected_sha(u[unit])
         if re.fullmatch(r"L\d+/D6", unit) and len(u[unit]) == 1:
             rec["blind_sha"] = _spec_blind_sha(u[unit][0])
+        if fix_of:
+            rec["mode"] = "authorized_fix"
+            rec["fix_of"] = fix_of
+            rec["diff_summary"] = fix_diffs.get(unit, "")
         a[unit] = rec
-        print(f"已记录拍板：{unit}（{a[unit]['sha']}）")
+        if fix_of:
+            print(f"已记录授权纠错落章：{unit}（fix_of={fix_of}，{a[unit]['sha']}，改动：{rec['diff_summary']}）")
+        else:
+            print(f"已记录拍板：{unit}（{a[unit]['sha']}）")
     wr(root() / "design" / "approvals.json", a)
     # Atomic REVIEW-LOG append + TODO refresh
     rlog = root() / "design" / "REVIEW-LOG.md"
     if rlog.parent.exists():
         existing = rlog.read_text(encoding="utf-8") if rlog.exists() else "# 评审与拍板记录\n"
         today = datetime.date.today().isoformat()
-        add_lines = [f"- [拍板] {unit} {today} sha:{a[unit]['sha']}：{note or '已拍板'}" for unit in names]
+        if fix_of:
+            add_lines = [
+                f"- [授权纠错] {unit} {today} fix_of:{fix_of} sha:{a[unit]['sha']}（改动：{fix_diffs.get(unit, '')}）：{note or '按已批条目纠错落章'}"
+                for unit in names
+            ]
+        else:
+            add_lines = [f"- [拍板] {unit} {today} sha:{a[unit]['sha']}：{note or '已拍板'}" for unit in names]
         sep = "" if existing.endswith("\n") else "\n"
         rlog.write_text(existing + sep + "\n".join(add_lines) + "\n", encoding="utf-8")
     try:

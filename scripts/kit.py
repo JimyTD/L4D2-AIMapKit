@@ -51,7 +51,7 @@ def cmd(a) -> int:
     if c == "status":
         return manage.ack() if a.ack else manage.status()
     if c == "approve":
-        return manage.approve(a.unit, a.note)
+        return manage.approve(a.unit, a.note, fix_of=a.fix_of)
     if c == "sources":
         if a.sub == "check":
             return manage.sources_check()
@@ -287,6 +287,7 @@ def parser():
     x = s.add_parser("approve", help="记录用户拍板（单元名见 kit status，可一次写多个）")
     x.add_argument("unit", nargs="+")
     x.add_argument("--note", default="")
+    x.add_argument("--fix-of", default="", help="受控授权纠错落章：填写已获用户批准的台账条目 ID（仅限已拍板单元且未触及核心设计红线）")
     x = s.add_parser("sources", help="P2 资料索引")
     ss = x.add_subparsers(dest="sub", required=True)
     ss.add_parser("check")

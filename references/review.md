@@ -36,6 +36,7 @@
 
 1. 用户说可以后，跑 `kit approve <单元> [<单元> …]`（单元名见 `kit status`），它会记下文件指纹。整关详设用 `kit approve L<nn>/detail`，一次登记这一关全部结构体和开放区。
    - **交付细目表独立拍板投影**：增补纯交付元数据（`shell.features`、`shell_features`、`interiors[].must_props`、`group_tol`、`deliver_step`、`category`、`layout.environment` 及仅为 `group_tol` 独占的 `questions` 条目）不影响既有 `D6` 与 `L<nn>/site` 拍板，也不触发盲审过期，只需单独拍板 `L<nn>/deliverables`。但若新增或改动 `scenery` 几何大场景对象，仍须按常规重跑 `kit scene audit` 并重新拍板 `L<nn>/site`。
+   - **已授权修订受控落章（`--fix-of`）**：已拍板单元经用户批准开修订后，若改动严格在批准条目范围内、脚本核验全过且未触及核心设计红线（主路线、玩法事件、空间增删、外壳轮廓、整关原点/平移），用 `kit approve <单元> --fix-of <条目ID>` 落章并在 `REVIEW-LOG.md` 自动留痕 `[授权纠错]` 与字段摘要，于下次强制停顿点带过，不再二次打扰用户签字；触及红线或超出授权范围的必须停下走常规二次拍板。仅调整室外开放区 `views` 不触发 D6 室内盲审过期（但仍令 `L<nn>/site` 失效，须走上述落章）。
 2. 把用户意见写进 `design/REVIEW-LOG.md`，每条标“AI 本可避免”或“只有用户知道”。“AI 本可避免”的越多，说明前面的步骤越需要改进。
 3. 提交（只提交自己改的文件），更新 `PROJECT.md`。
 

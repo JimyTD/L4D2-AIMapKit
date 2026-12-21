@@ -2155,7 +2155,7 @@ def _site_approval(c, rep, design, dec):
             rep.object_checked("N7", unit)
         elif state == "拍板后已修改":
             rep.add("N7", "场地账拍板后改过（远景、景物、地面、视点、开阔声明）", "改过的场地账没有重新拍板，等于生成线按一个没批的版本建。",
-                    "重新跑 kit page、交负责人，然后 kit approve L<nn>/site。")
+                    "重新跑 kit page、交负责人，然后 kit approve L<nn>/site（若为已获授权的条目内纠错且未触及核心设计红线，可用 kit approve L<nn>/site --fix-of <条目ID> 落章）。")
         else:
             rep.uncovered("N7", unit, "场地账还没拍板：kit approve L<nn>/site")
     except Exception as e:  # noqa: BLE001  —— 拍板状态读不了不能把技术检查整体带崩
