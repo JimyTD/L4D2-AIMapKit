@@ -684,7 +684,6 @@ class Tris:
     def __init__(self, md, reg=None):
         import numpy as np
         import vmap
-        from srctools.bsp import VisLeafFlags
         chunks, mats, kinds, objs, fids = [], [], [], [], []
         # brush entity 的面在 BSP 里是局部坐标（vmap.faces 直接读 bsp.faces）；
         # 不搬的话，一整座 func_brush 的墙会落在世界原点附近，射线判成“那里没东西”。
@@ -699,10 +698,8 @@ class Tris:
                 o, M = vmap.vec(ent["origin"]), vmap.rot(ent["angles"] or "0 0 0")
                 for f in bm.faces:
                     moved[id(f)] = (o, M)
-            world = md.bsp.bmodels.get(md.bsp.ents.spawn)
-            for leaf in (world.node.iter_leafs() if world is not None else ()):
-                if leaf.flags & VisLeafFlags.SKY_3D:
-                    skybox.update(id(f) for f in leaf.faces)
+            for leaf in _skybox_leafs(md):
+                skybox.update(id(f) for f in leaf.faces)
         except (AttributeError, KeyError, ValueError):
             moved = {}
         for f, pts, _nout, ti in md.faces():
@@ -973,10 +970,86 @@ def _shift_xy(design, x, y):
     return x - ox, y - oy
 
 
+def _skybox_leafs(md):
+    """Identify visleafs physically inside the sealed 3D skybox room (around sky_camera).
+
+    Never use VisLeafFlags.SKY_3D: in Source BSPs that flag means 'can see the 3D skybox',
+    so nearly every outdoor leaf in the main playable world carries SKY_3D.
+    """
+    import vmap
+    world = md.bsp.bmodels.get(md.bsp.ents.spawn)
+    if world is None:
+        return []
+    sky_cams = [e for e in md.ents if str(e["classname"]).lower() == "sky_camera"]
+    if not sky_cams:
+        return []
+    cam_o = vmap.vec(sky_cams[0]["origin"])
+    all_leafs = [lf for lf in world.node.iter_leafs() if getattr(lf, "cluster_id", -1) >= 0]
+    if not all_leafs:
+        return []
+    cam_leaf = next((lf for lf in all_leafs if all(lf.mins[i] <= cam_o[i] <= lf.maxes[i] for i in range(3))), None)
+    if cam_leaf is None:
+        return []
+    # Guard: main world player start clusters must never be classified as 3D skybox (e.g. if a leak merged PVS)
+    start_clusters = set()
+    for e in md.ents:
+        if str(e["classname"]).lower() in ("info_player_start", "info_survivor_position"):
+            so = vmap.vec(e["origin"])
+            for lf in all_leafs:
+                if all(lf.mins[i] <= so[i] <= lf.maxes[i] for i in range(3)):
+                    start_clusters.add(lf.cluster_id)
+                    break
+    vis = getattr(md.bsp, "visibility", None)
+    pv = getattr(vis, "potentially_visible", None) if vis is not None else None
+    if pv is not None and 0 <= cam_leaf.cluster_id < len(pv):
+        n = len(pv)
+        seen = {cam_leaf.cluster_id}
+        q = [cam_leaf.cluster_id]
+        while q:
+            c = q.pop()
+            row = pv[c]
+            for b_idx, byte in enumerate(row):
+                if not byte:
+                    continue
+                for bit in range(8):
+                    if byte & (1 << bit):
+                        nb = b_idx * 8 + bit
+                        if nb < n and nb not in seen:
+                            seen.add(nb)
+                            q.append(nb)
+        if not (seen & start_clusters):
+            return [lf for lf in all_leafs if lf.cluster_id in seen]
+    # Fallback when vvis has not run (vbsp-only): spatial connected island around cam_leaf by touching AABBs
+    seen_idx = {all_leafs.index(cam_leaf)}
+    q = [all_leafs.index(cam_leaf)]
+    tol = 1.0
+    while q:
+        cur = all_leafs[q.pop()]
+        for j, lf in enumerate(all_leafs):
+            if j in seen_idx:
+                continue
+            if all(cur.mins[k] - tol <= lf.maxes[k] and lf.mins[k] - tol <= cur.maxes[k] for k in range(3)):
+                seen_idx.add(j)
+                q.append(j)
+    island = [all_leafs[j] for j in seen_idx]
+    if any(lf.cluster_id in start_clusters for lf in island):
+        return []
+    return island
+
+
 def _registry_design(design):
     """登记对象，设计坐标。只给 registry() 用。"""
     out = []
     seen = set()
+    ox, oy = _origin(design)
+    max_main_u = 16384.0 - 1024.0
+
+    def _outside_main(poly_d):
+        if poly_d.is_empty:
+            return False
+        x0, y0, x1, y1 = poly_d.bounds
+        return any(abs((v - o) * U) > max_main_u for v, o in ((x0, ox), (x1, ox), (y0, oy), (y1, oy)))
+
     for a in design.areas.values():
         data = a["data"]
         for st in data.get("structures") or []:
@@ -1003,6 +1076,7 @@ def _registry_design(design):
                     h = 0.0
             out.append({"id": f"structure:{key[1]}", "kind": "structure", "poly": p, "z0": -8.0, "z1": h or 40.0,
                         "tier": GRADE_TIER.get(st.get("grade"), "near"), "grade": st.get("grade"),
+                        "place": str(st.get("place") or ("skybox" if st.get("tier") == "sky" else "main")).lower(),
                         "landmark": bool(st.get("landmark")),
                         "declared_h": float(st.get("height_m") or 0) or None, "declared_area": p.area,
                         # 地图侧量的是面的外包盒，只能和设计的外包盒比：L 形楼按多边形面积比会永远对不上。
@@ -1013,8 +1087,17 @@ def _registry_design(design):
                 if p.is_empty:
                     continue
                 h = height_of(sc) or 1.0
+                raw_pl = str(sc.get("place") or "").strip().lower()
+                tier_s = str(sc.get("tier") or "").lower()
+                if raw_pl:
+                    sc_place = raw_pl
+                elif tier_s == "sky" or (tier_s == "far" and _outside_main(p)):
+                    sc_place = "skybox"
+                else:
+                    sc_place = "main"
                 out.append({"id": f"scenery:{sc.get('id')}", "kind": "scenery", "type": sc.get("type"), "poly": p,
                             "z0": -2.0, "z1": h, "tier": sc.get("tier"), "count": int(sc.get("count") or 1),
+                            "place": sc_place,
                             "boundary_kind": sc.get("boundary_kind"), "material": sc.get("material"),
                             "group_tol": sc.get("group_tol"),
                             "declared_h": height_of(sc) or None, "declared_area": p.area})
@@ -1535,7 +1618,7 @@ def _reverse(c, rep, tris, reg, design, dec):
         if o and o.get("id"):
             inst.setdefault(o["id"], set()).add(tuple(o["origin"]))
     for r in reg:
-        if r["kind"] not in ("structure", "scenery") or r.get("tier") == "sky":
+        if r["kind"] not in ("structure", "scenery") or r.get("tier") == "sky" or r.get("place") == "skybox":
             continue
         if r.get("no_footprint"):
             rep.add("N8", f"{r['id']} 没写占地（footprint_m）", "没有占地就没法核它建没建、在哪、多大。",
@@ -1819,15 +1902,12 @@ def _budget(c, rep, md, dec):
 def _sky_extent(md, cam, scale):
     """天空盒覆盖半径（米）：天空盒里离相机最远的一块几何，按相机缩放折算回主图。"""
     import numpy as np
-    from srctools.bsp import VisLeafFlags
-    world = md.bsp.bmodels.get(md.bsp.ents.spawn)
-    if world is None:
+    sb_leafs = _skybox_leafs(md)
+    if not sb_leafs:
         return None
     origin = np.array([float(x) for x in str(cam["origin"]).split()] or [0, 0, 0])
     far = 0.0
-    for leaf in world.node.iter_leafs():
-        if not (leaf.flags & VisLeafFlags.SKY_3D):
-            continue
+    for leaf in sb_leafs:
         for corner in (leaf.mins, leaf.maxes):
             far = max(far, float(np.linalg.norm(np.array(list(corner)) - origin)))
     return far / U * scale if far else None

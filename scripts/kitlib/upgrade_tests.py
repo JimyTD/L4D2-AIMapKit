@@ -709,7 +709,68 @@ def test_u14_real_bsp_deliverables() -> int:
     return bad[0]
 
 
+def test_u15_real_bsp_sky3d() -> int:
+    """KIT-U15: real vbsp+vvis BSP with a sealed 3D skybox + outdoor main world (carrying VisLeafFlags.SKY_3D).
+    Main-world faces must stay kind='face' while only sealed skybox faces are kind='skybox'."""
+    import scenery
+    import selftest
+    import vmap
+    import vsamples
+    from srctools.bsp import VisLeafFlags
+
+    g = selftest.game_dir()
+    if not g or not (Path(g) / "bin" / "vbsp.exe").exists():
+        print("NOTE KIT-U15：本机无 vbsp，跳过真实 BSP 测例")
+        return 0
+    bad = [0]
+    tmp, proj = selftest.fresh()
+    try:
+        selftest.chain(proj)
+        selftest.chain(proj)
+        def add_skybox(m):
+            m.box((500, 300, 0), (620, 420, 160), mat="brick/brick_ext_07")
+            sx, sy, sz = 4096, 4096, 4096
+            t = 16
+            x0, x1, y0, y1, z0, z1 = sx - 128, sx + 128, sy - 128, sy + 128, sz - 64, sz + 128
+            for lo, hi in (
+                ((x0 - t, y0 - t, z0 - t), (x1 + t, y1 + t, z0)),
+                ((x0 - t, y0 - t, z1), (x1 + t, y1 + t, z1 + t)),
+                ((x0 - t, y0 - t, z0), (x0, y1 + t, z1)),
+                ((x1, y0 - t, z0), (x1 + t, y1 + t, z1)),
+                ((x0, y0 - t, z0), (x1, y0, z1)),
+                ((x0, y1, z0), (x1, y1 + t, z1)),
+            ):
+                m.box(lo, hi, mat="tools/toolsskybox")
+            m.box((sx - 32, sy - 32, sz - 64), (sx + 32, sy + 32, sz - 16), mat="concrete/wall_ext_01")
+            m.ent("sky_camera", origin=f"{sx} {sy} {sz}", scale="32")
+        bsp = vsamples.build(proj, "u15_sky3d", add_skybox, Path(g) / "bin" / "vbsp.exe", Path(g))
+        vsamples.compile_rest(bsp, Path(g), fast=True)
+        md = vmap.MapData(bsp)
+        world = md.bsp.bmodels.get(md.bsp.ents.spawn)
+        # Real large outdoor maps have VisLeafFlags.SKY_3D set on every outdoor main-world leaf;
+        # ensure even when all main-world leafs carry SKY_3D, Tris & _sky_extent still isolate only the skybox room.
+        for lf in world.node.iter_leafs():
+            if lf.cluster_id >= 0:
+                lf.flags |= VisLeafFlags.SKY_3D
+        flag_faces = {id(f) for lf in world.node.iter_leafs() if lf.flags & VisLeafFlags.SKY_3D for f in lf.faces}
+        sb_leafs = scenery._skybox_leafs(md)
+        sb_faces = {id(f) for lf in sb_leafs for f in lf.faces}
+        tris = scenery.Tris(md)
+        main_faces = sum(1 for k in tris.kind if k == "face")
+        sb_tris = sum(1 for k in tris.kind if k == "skybox")
+        _expect(bad, "KIT-U15 真实 BSP：主世界含 SKY_3D 标志的面保持 face（不误标为 skybox）",
+                len(flag_faces) > len(sb_faces) and len(sb_faces) > 0 and main_faces > 50 and sb_tris > 0,
+                f"flag_faces={len(flag_faces)}, sb_faces={len(sb_faces)}, main_faces={main_faces}, sb_tris={sb_tris}")
+        cam = next(e for e in md.ents if e["classname"] == "sky_camera")
+        ext = scenery._sky_extent(md, cam, 32.0)
+        _expect(bad, "KIT-U15 真实 BSP：_sky_extent 按真实天空盒叶计算而非主世界叶",
+                ext is not None and 50.0 < ext < 500.0, f"ext={ext}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
-            + test_u14_real_bsp_deliverables())
+            + test_u14_real_bsp_deliverables() + test_u15_real_bsp_sky3d())
