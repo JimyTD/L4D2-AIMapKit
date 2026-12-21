@@ -35,6 +35,7 @@
 ## 拍板
 
 1. 用户说可以后，跑 `kit approve <单元> [<单元> …]`（单元名见 `kit status`），它会记下文件指纹。整关详设用 `kit approve L<nn>/detail`，一次登记这一关全部结构体和开放区。
+   - **交付细目表独立拍板投影**：增补纯交付元数据（`shell.features`、`shell_features`、`interiors[].must_props`、`group_tol`、`deliver_step`、`category`、`layout.environment` 及仅为 `group_tol` 独占的 `questions` 条目）不影响既有 `D6` 与 `L<nn>/site` 拍板，也不触发盲审过期，只需单独拍板 `L<nn>/deliverables`。但若新增或改动 `scenery` 几何大场景对象，仍须按常规重跑 `kit scene audit` 并重新拍板 `L<nn>/site`。
 2. 把用户意见写进 `design/REVIEW-LOG.md`，每条标“AI 本可避免”或“只有用户知道”。“AI 本可避免”的越多，说明前面的步骤越需要改进。
 3. 提交（只提交自己改的文件），更新 `PROJECT.md`。
 

@@ -109,6 +109,106 @@ def doctor(write: bool) -> int:
 
 # ---------------------------------------------------------------- fingerprints and approvals
 
+DELIV_META_ITEM_KEYS = ("group_tol", "deliver_step", "category")
+
+
+def _strip_deliverables_meta(obj, kind: str = "auto"):
+    """Return a deep copy of design JSON with pure deliverables-only metadata stripped so adding
+    shell.features / shell_features / must_props / group_tol / deliver_step / category / environment
+    never invalidates approved D6/site geometry & gameplay fingerprints."""
+    if not isinstance(obj, dict):
+        return obj
+    d = json.loads(json.dumps(obj))
+    if kind == "spec" or d.get("schema") == "detail.spec/1.0":
+        d.pop("standards", None)
+        d.pop("environment", None)
+        if isinstance(d.get("layout"), dict):
+            d["layout"].pop("environment", None)
+        for s in d.get("structures") or []:
+            if isinstance(s, dict) and isinstance(s.get("data"), dict):
+                s["data"] = _strip_deliverables_meta(s["data"], "structure")
+        for a in d.get("areas") or []:
+            if isinstance(a, dict) and isinstance(a.get("data"), dict):
+                a["data"] = _strip_deliverables_meta(a["data"], "area")
+        return d
+    # Structure or extension file
+    if kind == "structure" or "shell" in d or "shell_features" in d or "interiors" in d:
+        d.pop("shell_features", None)
+        if isinstance(d.get("shell"), dict):
+            d["shell"].pop("features", None)
+            for t in d["shell"].get("tiers") or []:
+                if isinstance(t, dict):
+                    t.pop("features", None)
+        for it in d.get("interiors") or []:
+            if isinstance(it, dict):
+                it.pop("must_props", None)
+                it.pop("group_tol", None)
+        for coll in ("fixtures", "objects"):
+            for item in d.get(coll) or []:
+                if isinstance(item, dict):
+                    for mk in DELIV_META_ITEM_KEYS:
+                        item.pop(mk, None)
+    # Area file
+    if kind == "area" or "scenery" in d or "ground" in d:
+        gtol_qs = set()
+        for sc in d.get("scenery") or []:
+            if isinstance(sc, dict):
+                gt = sc.get("group_tol")
+                if isinstance(gt, dict):
+                    if isinstance(gt.get("src"), dict) and gt["src"].get("question"):
+                        gtol_qs.add(gt["src"]["question"])
+                    if gt.get("question"):
+                        gtol_qs.add(gt["question"])
+                sc.pop("group_tol", None)
+                sc.pop("deliver_step", None)
+        for coll in ("fixtures", "objects"):
+            for item in d.get(coll) or []:
+                if isinstance(item, dict):
+                    gt = item.get("group_tol")
+                    if isinstance(gt, dict):
+                        if isinstance(gt.get("src"), dict) and gt["src"].get("question"):
+                            gtol_qs.add(gt["src"]["question"])
+                        if gt.get("question"):
+                            gtol_qs.add(gt["question"])
+                    for mk in DELIV_META_ITEM_KEYS:
+                        item.pop(mk, None)
+        for st in d.get("structures") or []:
+            if isinstance(st, dict):
+                st.pop("deliver_step", None)
+        if gtol_qs and isinstance(d.get("questions"), list):
+            rest_blob = json.dumps({k: v for k, v in d.items() if k != "questions"}, ensure_ascii=False)
+            only_gtol = {q for q in gtol_qs if f'"{q}"' not in rest_blob}
+            if only_gtol:
+                d["questions"] = [q for q in d["questions"] if not (isinstance(q, dict) and q.get("id") in only_gtol)]
+    # Layout file
+    if kind == "layout" or "origin_m" in d:
+        d.pop("environment", None)
+    return d
+
+
+def _projected_bytes(p: Path, raw: bytes | None = None) -> bytes:
+    blob = raw if raw is not None else p.read_bytes()
+    if p.suffix.lower() == ".json":
+        try:
+            d = json.loads(blob.decode("utf-8"))
+            if isinstance(d, dict):
+                d = _strip_deliverables_meta(d)
+                return json.dumps(d, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
+    return blob.replace(b"\r\n", b"\n")
+
+
+def _projected_sha(paths) -> str:
+    h = hashlib.sha256()
+    for p in sorted(paths):
+        p = Path(p)
+        if p.exists():
+            h.update(p.relative_to(root()).as_posix().encode())
+            h.update(_projected_bytes(p))
+    return h.hexdigest()[:16]
+
+
 def _spec_design_bytes(p: Path) -> bytes:
     """spec.json without its embedded standards: the D6 approval covers the design, not the standards list
     (a changed standard is tracked by the check reports, and would otherwise reopen every level's D6)."""
@@ -116,7 +216,7 @@ def _spec_design_bytes(p: Path) -> bytes:
         d = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return p.read_bytes()
-    d.pop("standards", None)
+    d = _strip_deliverables_meta(d, "spec")
     return json.dumps(d, ensure_ascii=False, sort_keys=True).encode("utf-8")
 
 
@@ -224,7 +324,8 @@ def d6_blockers(ld: Path) -> list:
     if not blind.exists():
         out.append("缺 BLIND-REVIEW.json：D6 盲审没做")
     elif not _newer(blind, ins):
-        out.append("盲审过期：设计改过，重做盲审")
+        if approval_state(f"{ld.name}/D6", [ld / "spec.json"]) != "已拍板":
+            out.append("盲审过期：设计改过，重做盲审")
     else:
         try:
             bv = rd(blind)
@@ -406,7 +507,10 @@ def approve(names, note: str) -> int:
         raise KitError("；".join(f"{unit} 不能登记：\n- " + "\n- ".join(why) for unit, why in blocked))
     a = approvals()
     for unit in names:
-        a[unit] = {"sha": _sha(u[unit]), "date": datetime.date.today().isoformat(), "note": note}
+        rec = {"sha": _sha(u[unit]), "date": datetime.date.today().isoformat(), "note": note}
+        if any(Path(f).suffix.lower() == ".json" for f in u[unit]):
+            rec["proj_sha"] = _projected_sha(u[unit])
+        a[unit] = rec
         print(f"已记录拍板：{unit}（{a[unit]['sha']}）")
     wr(root() / "design" / "approvals.json", a)
     # Atomic REVIEW-LOG append + TODO refresh
@@ -449,13 +553,84 @@ def approval_state(unit, files):
         return "待拍板"
     if a["sha"] == _sha(files):
         return "已拍板"
+    if a.get("proj_sha") and a["proj_sha"] == _projected_sha(files):
+        return "已拍板"
     if any(Path(f).name == "spec.json" for f in files):
         # recorded before D6 stopped covering the embedded standards (the whole file was hashed)
         if a["sha"] == _sha(files, legacy=True):
             return "已拍板"
         if _legacy_design_unchanged(a["sha"], files):
             return "已拍板"
+    if any(Path(f).suffix.lower() == ".json" for f in files) and _legacy_projected_unchanged(a["sha"], files):
+        return "已拍板"
     return "拍板后已修改"
+
+
+def _legacy_projected_unchanged(sha: str, files) -> bool:
+    """Backward-compatible projection check for units approved before proj_sha existed (e.g. L01/site, L02/site):
+    locate the git commit whose raw _sha matched `sha`, then compare _projected_sha of that commit with current files."""
+    paths = [Path(f) for f in sorted(files) if Path(f).exists()]
+    if not paths:
+        return False
+    rels = [p.relative_to(root()).as_posix() for p in paths]
+
+    def git(*args, text=True):
+        return subprocess.run(["git", "-C", str(root()), *args], capture_output=True, text=text, timeout=20).stdout
+    try:
+        gd = git("rev-parse", "--absolute-git-dir").strip()
+        latest = git("log", "-1", "--format=%H", "--", *rels).strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if not gd or not latest:
+        return False
+    cache_p = Path(gd) / "kit-legacy-approvals.json"
+    try:
+        cache = json.loads(cache_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        cache = {}
+    key = "proj:" + "|".join(rels) + f"@{sha}"
+    cur_proj = _projected_sha(paths)
+    hit = cache.get(key)
+    if hit and hit.get("proj"):
+        return hit["proj"] == cur_proj
+    if hit and hit.get("missing_as_of") == latest:
+        return False
+    found_proj = None
+    try:
+        revs = git("log", "--format=%H", "--", *rels).split()
+    except (OSError, subprocess.SubprocessError):
+        revs = []
+    for rev in revs[:200]:
+        h_raw = hashlib.sha256()
+        blobs = []
+        ok_all = True
+        for rp in rels:
+            try:
+                p_res = subprocess.run(["git", "-C", str(root()), "show", f"{rev}:{rp}"], capture_output=True, timeout=15)
+            except (OSError, subprocess.SubprocessError):
+                ok_all = False
+                break
+            if p_res.returncode != 0:
+                ok_all = False
+                break
+            blob = p_res.stdout
+            h_raw.update(rp.encode())
+            h_raw.update(blob.replace(b"\r\n", b"\n"))
+            blobs.append((rp, blob))
+        if not ok_all or h_raw.hexdigest()[:16] != sha:
+            continue
+        h_proj = hashlib.sha256()
+        for rp, blob in blobs:
+            h_proj.update(rp.encode())
+            h_proj.update(_projected_bytes(root() / rp, raw=blob))
+        found_proj = h_proj.hexdigest()[:16]
+        break
+    cache[key] = {"proj": found_proj} if found_proj else {"missing_as_of": latest}
+    try:
+        cache_p.write_text(json.dumps(cache, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+    return bool(found_proj) and found_proj == cur_proj
 
 
 def _legacy_design_unchanged(sha: str, files) -> bool:
@@ -521,7 +696,7 @@ def _legacy_search(rel: str, sha: str, git):
             d = json.loads(blob.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return None
-        d.pop("standards", None)
+        d = _strip_deliverables_meta(d, "spec")
         return hashlib.sha256(rel.encode() + json.dumps(d, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     return None
 
