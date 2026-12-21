@@ -1050,7 +1050,8 @@ def _registry_design(design):
         x0, y0, x1, y1 = poly_d.bounds
         return any(abs((v - o) * U) > max_main_u for v, o in ((x0, ox), (x1, ox), (y0, oy), (y1, oy)))
 
-    for a in design.areas.values():
+    for area_key, a in design.areas.items():
+        aid = a.get("id") or area_key
         data = a["data"]
         for st in data.get("structures") or []:
             fp = st.get("footprint_m")
@@ -1107,7 +1108,7 @@ def _registry_design(design):
                 out.append({"id": f"scenery:{sc.get('id')}", "kind": "scenery", "type": sc.get("type"), "poly": p,
                             "z0": -2.0, "z1": h, "tier": sc.get("tier"), "count": int(sc.get("count") or 1),
                             "place": sc_place,
-                            "area_id": a["id"],
+                            "area_id": aid,
                             "boundary_kind": sc.get("boundary_kind"), "material": sc.get("material"),
                             "group_tol": sc.get("group_tol"),
                             "declared_h": height_of(sc) or None, "declared_area": p.area})
@@ -1118,7 +1119,7 @@ def _registry_design(design):
             # 地面的高度带要有界：不然广场中间一个灰盒子会被算成“地面”，N6 的材质对账也永远对不上。
             z = float(g.get("elev_m") or 0)
             out.append({"id": f"ground:{g.get('id')}", "kind": "ground", "poly": p, "z0": z - 0.5, "z1": z + 3.0,
-                        "area_id": a["id"],
+                        "area_id": aid,
                         "surface": canon_surface(g.get("surface")), "material": g.get("material"), "detail": g.get("detail"),
                         "declared_area": p.area})
     return out
@@ -1935,8 +1936,8 @@ def _views(c, rep, tris, idx, occl, reg, design, dec):
     reach_u = float(val(dec, "scene_view_reach_m")) * U
     reach_m = reach_u / U
     hit_share_min = float(val(dec, "scene_view_hit_share_min"))
-    for a in design.areas.values():
-        aid = a["id"]
+    for area_key, a in design.areas.items():
+        aid = a.get("id") or area_key
         data = a["data"]
         for v in data.get("views") or []:
             at, fov = v.get("at"), v.get("fov_deg")
