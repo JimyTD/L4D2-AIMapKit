@@ -1016,6 +1016,7 @@ def _registry_design(design):
                 out.append({"id": f"scenery:{sc.get('id')}", "kind": "scenery", "type": sc.get("type"), "poly": p,
                             "z0": -2.0, "z1": h, "tier": sc.get("tier"), "count": int(sc.get("count") or 1),
                             "boundary_kind": sc.get("boundary_kind"), "material": sc.get("material"),
+                            "group_tol": sc.get("group_tol"),
                             "declared_h": height_of(sc) or None, "declared_area": p.area})
         for g in data.get("ground") or []:
             p = ground_polys(g)
@@ -1516,6 +1517,12 @@ def _reverse(c, rep, tris, reg, design, dec):
     """N8 反向账：设计写的每一件都要在图上找得到，件数对得上。只查“图上有出处”会把空场地全放过。"""
     import numpy as np
     tol = float(_opt(dec, "scene_instances_tol", 0.2))
+    has_deliv = False
+    try:
+        from project import level_dir as _ld
+        has_deliv = (_ld(int(c.level)) / "deliverables.json").exists()
+    except Exception:
+        has_deliv = False
     faces = {}
     is_face = np.array([k == "face" for k in tris.kind], bool) if tris.n else np.zeros(0, bool)
     for j in np.flatnonzero(is_face):
@@ -1545,8 +1552,15 @@ def _reverse(c, rep, tris, reg, design, dec):
         # 写了 count 的成组景物（树、树带、车、停车位）按件数核：拿笔刷捏一整块“树带”时模型件数是 0，
         # 原来 `n_i and …` 直接跳过，24 棵树变成一堵绿墙也过。
         countable = r["kind"] == "scenery" and (r.get("count") or 1) > 1
-        if countable and n_i < want * (1 - tol):
-            rep.add("N8", f"{r['id']} 设计写了 {want} 件，地图里只找到 {n_i} 件",
+        gtol = r.get("group_tol") if isinstance(r.get("group_tol"), dict) else None
+        if gtol and "min_ratio" in gtol:
+            min_need = max(1, int(math.ceil(want * float(gtol["min_ratio"]))))
+        elif has_deliv:
+            min_need = want
+        else:
+            min_need = want * (1 - tol)
+        if countable and n_i < min_need:
+            rep.add("N8", f"{r['id']} 设计写了 {want} 件（最低要求 {min_need:g} 件），地图里只找到 {n_i} 件",
                     "一棵巨型树、或者一整块笔刷捏的“树带”，能盖满冠幅，但盖不住“这里该有这么多件”。",
                     "按设计的件数和间距逐件摆模型；密度不够就用更省面的模型，不是少摆、不是用笔刷顶替。",
                     extra={"want": want, "found": n_i, "brush_faces": n_f})

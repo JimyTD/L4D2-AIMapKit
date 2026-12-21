@@ -206,6 +206,7 @@ def export(spec, placed, ents):
             "origin_hammer": [round(m2u(fx + sx - ox), 1), round(m2u(fy + sy - oy), 1), round(m2u(b["z0_m"]), 1)],
             "angles_hammer": [0, round(data["frame"]["u_angle_deg"] % 360, 3), 0],
             "z0_m": b["z0_m"],
+            **({"shift_m": [sx, sy]} if (abs(sx) > 1e-6 or abs(sy) > 1e-6) else {}),
         })
     return {
         "schema": "detail.layout/1.0",
@@ -215,6 +216,7 @@ def export(spec, placed, ents):
                       "开放区文件的坐标是世界米，按同一公式换算，" + ground_note,
         "origin_m": spec["origin_m"], "origin_why": spec.get("origin_why", ""), "default_ground_m": spec["default_ground_m"],
         "compression": spec["compression"],
+        **({"environment": spec["environment"]} if "environment" in spec else {}),
         "instances": insts,
         "entrances": ents,
         "areas": spec["areas"],

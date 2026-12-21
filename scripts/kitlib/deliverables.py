@@ -19,6 +19,7 @@ import re
 from pathlib import Path
 
 from shapely.geometry import Point, Polygon, box as sbox
+from shapely.ops import unary_union
 
 from project import rd, root, wr
 
@@ -163,24 +164,80 @@ def is_degenerate_box_mesh(tris: int | None, category: str) -> bool:
     return tris is not None and tris <= 12
 
 
-def _poly_pts(poly) -> list[list[float]]:
-    if isinstance(poly, dict):
-        poly = poly.get("shell") or []
-    if isinstance(poly, list) and poly and isinstance(poly[0], list) and poly[0] and isinstance(poly[0][0], list):
-        pts = [pt for sub in poly for pt in _poly_pts(sub)]
-        return pts
-    if isinstance(poly, list) and len(poly) >= 3 and isinstance(poly[0], (list, tuple)) and len(poly[0]) >= 2:
-        return [[float(p[0]), float(p[1])] for p in poly]
+def _clean_ring(ring) -> list[list[float]]:
+    if isinstance(ring, list) and len(ring) >= 3 and isinstance(ring[0], (list, tuple)) and len(ring[0]) >= 2:
+        try:
+            return [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in ring]
+        except (TypeError, ValueError):
+            return []
     return []
 
 
-def _struct_world_poly(s: dict, local_pts: list[list[float]]) -> list[list[float]]:
+def _extract_regions(poly) -> list[dict]:
+    """Parse single ring, dict(shell, holes), [dict], mixed [dict, ring, ...], or multi-ring list into
+    faithful [{"shell": [[x,y],...], "holes": [[[x,y],...]]}, ...] without ever concatenating rings."""
+    if not poly:
+        return []
+    if isinstance(poly, dict):
+        sh = _clean_ring(poly.get("shell"))
+        if not sh:
+            return []
+        holes = [h for h in (_clean_ring(hr) for hr in (poly.get("holes") or [])) if h]
+        return [{"shell": sh, **({"holes": holes} if holes else {})}]
+    if isinstance(poly, list):
+        # Single ring: [[x, y], [x, y], ...]
+        if len(poly) >= 3 and isinstance(poly[0], (list, tuple)) and len(poly[0]) >= 2 and isinstance(poly[0][0], (int, float)):
+            sh = _clean_ring(poly)
+            return [{"shell": sh}] if sh else []
+        # List of sub-polygons (each may be a dict{shell,holes} or a ring list)
+        out: list[dict] = []
+        for sub in poly:
+            out.extend(_extract_regions(sub))
+        return out
+    return []
+
+
+def _poly_pts(poly) -> list[list[float]]:
+    regs = _extract_regions(poly)
+    return regs[0]["shell"] if regs else []
+
+
+def _regions_to_shapely(regions: list[dict]):
+    geoms = []
+    for rg in regions or []:
+        sh = rg.get("shell") or []
+        if len(sh) < 3:
+            continue
+        holes = [h for h in (rg.get("holes") or []) if len(h) >= 3]
+        p = Polygon(sh, holes)
+        if not p.is_valid:
+            p = p.buffer(0)
+        if not p.is_empty:
+            geoms.append(p)
+    return unary_union(geoms) if geoms else Polygon()
+
+
+def _struct_world_origin(s: dict, layout_origin_m: list[float] | None = None) -> tuple[float, float]:
     d = s.get("data", {})
     frame = d.get("frame") or {}
     orig = frame.get("origin") or [0.0, 0.0]
+    ox, oy = float(orig[0]), float(orig[1])
+    sh = s.get("shift_m")
+    if isinstance(sh, (list, tuple)) and len(sh) >= 2:
+        return ox + float(sh[0]), oy + float(sh[1])
+    # Fallback for compressed levels whose spec.json has origin_hammer (already includes shift_m)
+    oh = s.get("origin_hammer")
+    if isinstance(oh, (list, tuple)) and len(oh) >= 2 and isinstance(layout_origin_m, (list, tuple)) and len(layout_origin_m) >= 2:
+        return float(layout_origin_m[0]) + float(oh[0]) * U, float(layout_origin_m[1]) + float(oh[1]) * U
+    return ox, oy
+
+
+def _struct_world_poly(s: dict, local_pts: list[list[float]], layout_origin_m: list[float] | None = None) -> list[list[float]]:
+    d = s.get("data", {})
+    frame = d.get("frame") or {}
     ang = math.radians(float(frame.get("u_angle_deg", 0.0)))
     ca, sa = math.cos(ang), math.sin(ang)
-    ox, oy = float(orig[0]), float(orig[1])
+    ox, oy = _struct_world_origin(s, layout_origin_m)
     out = []
     for u, v in local_pts:
         wx = ox + u * ca - v * sa
@@ -189,7 +246,7 @@ def _struct_world_poly(s: dict, local_pts: list[list[float]]) -> list[list[float
     return out
 
 
-def _struct_footprint_world(s: dict) -> list[list[float]]:
+def _struct_footprint_world(s: dict, layout_origin_m: list[float] | None = None) -> list[list[float]]:
     d = s.get("data", {})
     shell = d.get("shell") or {}
     edges = shell.get("edges") or []
@@ -199,7 +256,7 @@ def _struct_footprint_world(s: dict) -> list[list[float]]:
         if isinstance(fm, (list, tuple)) and len(fm) >= 2:
             pts.append([float(fm[0]), float(fm[1])])
     if len(pts) >= 3:
-        return _struct_world_poly(s, pts)
+        return _struct_world_poly(s, pts, layout_origin_m)
     return []
 
 
@@ -238,8 +295,13 @@ def _validate_group_tol(ok, label: str, count: int, gtol, max_tol: float, single
 def derive(spec: dict, dec: dict, ok=None) -> dict:
     level = int(spec.get("level", 1))
     max_tol = float(dec.get("deliverable_group_tol_max", 0.25))
+    layout_origin_m = (spec.get("layout") or {}).get("origin_m")
     items: list[dict] = []
     seen_ids: set[str] = set()
+    spec_outlines: set[str] = set()
+    scenery_bldg_outlines: set[str] = set()
+    scenery_bldg_geoms: list = []
+    far_shown_by_outline: dict[str, dict] = {}
 
     def add_item(item: dict):
         base = item["id"]
@@ -254,8 +316,10 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
     for s in spec.get("structures", []):
         sid = s["id"]
         d = s.get("data", {})
+        if d.get("outline"):
+            spec_outlines.add(str(d["outline"]).strip())
         z0 = float(s.get("z0_m", 0.0))
-        fp = _struct_footprint_world(s)
+        fp = _struct_footprint_world(s, layout_origin_m)
         h = _struct_height_m(s)
         if fp:
             add_item({
@@ -271,7 +335,11 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
                 "group_tol": None,
                 "done_criteria": {"no_whitebox": True, "min_faces": 1},
             })
-        for feat in (d.get("shell") or {}).get("features", []) or []:
+        all_feats = list((d.get("shell") or {}).get("features", []) or [])
+        for tier in (d.get("shell") or {}).get("tiers", []) or []:
+            if isinstance(tier, dict) and tier.get("features"):
+                all_feats.extend(tier["features"])
+        for feat in all_feats:
             if not isinstance(feat, dict):
                 continue
             fid = str(feat.get("id") or "feat")
@@ -281,7 +349,7 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
             cat = str(feat.get("category") or "").strip().lower()
             if cat and ok:
                 ok("交付细目", f"{sid}/shell/features/{fid} 品类合法", cat in CATEGORIES, cat)
-            f_region = _struct_world_poly(s, feat["poly"]) if feat.get("poly") else fp
+            f_region = _struct_world_poly(s, feat["poly"], layout_origin_m) if feat.get("poly") else fp
             add_item({
                 "id": f"B-{_slug(sid)}-{_slug(fid)}",
                 "step": str(feat.get("deliver_step") or "G5").upper(),
@@ -309,7 +377,12 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
             for sp in fl.get("spaces", []):
                 if sp.get("kind") in ("void", "visible_only"):
                     continue
-                rects = sp.get("rects") or []
+                poly_local = _clean_ring(sp.get("poly_m"))
+                if poly_local:
+                    poly_w = _struct_world_poly(s, poly_local, layout_origin_m)
+                    space_geom[(lv, sp.get("id"))] = (poly_w, [round(z0 + elev - 0.2, 3), round(z0 + elev + fh + 0.2, 3)])
+                    continue
+                rects = sp.get("rects_m") or sp.get("rects") or []
                 pts = []
                 for rc in rects:
                     if isinstance(rc, (list, tuple)) and len(rc) == 4:
@@ -318,10 +391,12 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
                 if pts:
                     xs = [p[0] for p in pts]
                     ys = [p[1] for p in pts]
-                    poly_w = _struct_world_poly(s, [[min(xs), min(ys)], [max(xs), min(ys)], [max(xs), max(ys)], [min(xs), max(ys)]])
+                    poly_w = _struct_world_poly(s, [[min(xs), min(ys)], [max(xs), min(ys)], [max(xs), max(ys)], [min(xs), max(ys)]], layout_origin_m)
                     space_geom[(lv, sp.get("id"))] = (poly_w, [round(z0 + elev - 0.2, 3), round(z0 + elev + fh + 0.2, 3)])
         for it in d.get("interiors", []) or []:
-            if not isinstance(it, dict) or it.get("empty"):
+            if not isinstance(it, dict):
+                continue
+            if it.get("empty") is True and not it.get("must_props"):
                 continue
             sp_ref = it.get("space")
             if not (isinstance(sp_ref, list) and len(sp_ref) == 2):
@@ -364,8 +439,8 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
             if not isinstance(g, dict):
                 continue
             gid = str(g.get("id") or "ground")
-            pts = _poly_pts(g.get("polys"))
-            if not pts:
+            regs = _extract_regions(g.get("polys"))
+            if not regs:
                 continue
             elev = float(g.get("elev_m", 0.0) or 0.0)
             add_item({
@@ -375,7 +450,8 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
                 "name": f"{aid} 地面 {gid}（{g.get('surface', '')}）",
                 "source_keys": [f"{aid}/ground/-/{gid}"],
                 "place": "main",
-                "region_m": pts,
+                "region_m": regs[0]["shell"],
+                "regions_m": regs,
                 "z_band_m": [round(elev - 1.5, 3), round(elev + 3.0, 3)],
                 "count": 1,
                 "group_tol": None,
@@ -393,8 +469,9 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
             req_cat = "tree" if stype in ("tree", "tree_line") else ("bush" if stype == "hedge" else ("vehicle" if stype == "parking" else None))
             singleton = (stype == "building_row") or (cnt <= 1)
             gtol = _validate_group_tol(ok, f"{aid}/scenery/{scid}", cnt, sc.get("group_tol"), max_tol, singleton=singleton)
-            pts = _poly_pts(sc.get("poly"))
-            if not pts and sc.get("line"):
+            sc_regs = _extract_regions(sc.get("poly"))
+            pts = sc_regs[0]["shell"] if sc_regs else []
+            if not sc_regs and sc.get("line"):
                 ln = sc["line"]
                 if isinstance(ln, list) and len(ln) >= 2:
                     xs = [float(p[0]) for p in ln]
@@ -402,13 +479,24 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
                     pad = 2.0
                     pts = [[min(xs) - pad, min(ys) - pad], [max(xs) + pad, min(ys) - pad],
                            [max(xs) + pad, max(ys) + pad], [min(xs) - pad, max(ys) + pad]]
-            if not pts and sc.get("at"):
+                    sc_regs = [{"shell": pts}]
+            if not sc_regs and sc.get("at"):
                 x, y = float(sc["at"][0]), float(sc["at"][1])
                 sx, sy = (sc.get("size_m") or [4.0, 4.0])[:2]
                 hx, hy = max(float(sx) / 2, 1.5), max(float(sy) / 2, 1.5)
                 pts = [[x - hx, y - hy], [x + hx, y - hy], [x + hx, y + hy], [x - hx, y + hy]]
-            if not pts:
+                sc_regs = [{"shell": pts}]
+            if not sc_regs:
                 continue
+            if stype in ("building_row", "building", "landmark"):
+                if sc.get("outline"):
+                    scenery_bldg_outlines.add(str(sc["outline"]).strip())
+                m_out = re.match(r"^out_(\d+)$", scid)
+                if m_out:
+                    scenery_bldg_outlines.add(f"way/{m_out.group(1)}")
+                sg = _regions_to_shapely(sc_regs)
+                if not sg.is_empty:
+                    scenery_bldg_geoms.append(sg)
             elev = float(sc.get("elev_m", 0.0) or 0.0)
             sz = sc.get("size_m") or [4.0, 4.0, 10.0]
             h_m = float(sz[2]) if len(sz) >= 3 else 12.0
@@ -420,6 +508,7 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
                 "source_keys": [f"{aid}/scenery/-/{scid}"],
                 "place": place,
                 "region_m": pts,
+                **({"regions_m": sc_regs} if len(sc_regs) > 1 or any(rg.get("holes") for rg in sc_regs) else {}),
                 "z_band_m": [round(elev - 2.0, 3), round(elev + h_m + 6.0, 3)],
                 "count": cnt,
                 "group_tol": gtol,
@@ -458,6 +547,106 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
                     **({"required_category": cat, "model_only": cat in MODEL_ONLY_CATEGORIES} if cat in CATEGORIES else {"min_faces": 1}),
                 },
             })
+        # Outdoor area.objects with explicit deliver_step / category / count > 1
+        for obj in ad.get("objects", []) or []:
+            if not isinstance(obj, dict):
+                continue
+            oid = str(obj.get("id") or "obj")
+            cnt = int(obj.get("count", 1) or 1)
+            gtol = _validate_group_tol(ok, f"{aid}/object/{oid}", cnt, obj.get("group_tol"), max_tol, singleton=(cnt <= 1))
+            cat = str(obj.get("category") or "").strip().lower()
+            if cat and ok:
+                ok("交付细目", f"{aid}/object/{oid} 品类合法", cat in CATEGORIES, cat)
+            if not (cat or obj.get("deliver_step") or cnt > 1):
+                continue
+            sz = obj.get("size_m") or [2.0, 2.0, 3.0]
+            pts_o = []
+            if obj.get("at"):
+                x, y = float(obj["at"][0]), float(obj["at"][1])
+                hx, hy = max(float(sz[0]) / 2, 1.0), max(float(sz[1]) / 2, 1.0)
+                pts_o = [[x - hx, y - hy], [x + hx, y - hy], [x + hx, y + hy], [x - hx, y + hy]]
+            elif obj.get("path_m") and len(obj["path_m"]) >= 2:
+                xs = [float(p[0]) for p in obj["path_m"]]
+                ys = [float(p[1]) for p in obj["path_m"]]
+                pts_o = [[min(xs) - 2.0, min(ys) - 2.0], [max(xs) + 2.0, min(ys) - 2.0],
+                         [max(xs) + 2.0, max(ys) + 2.0], [min(xs) - 2.0, max(ys) + 2.0]]
+            if not pts_o:
+                continue
+            add_item({
+                "id": f"P-{_slug(aid)}-{_slug(oid)}",
+                "step": str(obj.get("deliver_step") or "G5").upper(),
+                "kind": "site_object",
+                "name": str(obj.get("what") or oid),
+                "source_keys": [f"{aid}/object/-/{oid}"],
+                "place": "main",
+                "region_m": pts_o,
+                "z_band_m": [-2.0, round(float(sz[2]) + 4.0, 3) if len(sz) >= 3 else 6.0],
+                "count": cnt,
+                "group_tol": gtol,
+                "done_criteria": {
+                    "no_whitebox": True,
+                    **({"required_category": cat, "model_only": cat in MODEL_ONLY_CATEGORIES} if cat in CATEGORIES else {"min_faces": 1}),
+                },
+            })
+        # Collect distant structures from area.structures (deduped across areas below)
+        for st in ad.get("structures", []) or []:
+            if not isinstance(st, dict) or st.get("grade") != "远景":
+                continue
+            outline = str(st.get("outline") or "").strip()
+            if not outline:
+                continue
+            fp_far = _clean_ring(st.get("footprint_m"))
+            if not fp_far:
+                continue
+            src_key = f"{aid}/shown_structure/-/{outline}"
+            if outline in far_shown_by_outline:
+                if src_key not in far_shown_by_outline[outline]["source_keys"]:
+                    far_shown_by_outline[outline]["source_keys"].append(src_key)
+            else:
+                far_shown_by_outline[outline] = {
+                    "outline": outline,
+                    "name": str(st.get("name") or outline),
+                    "footprint_m": fp_far,
+                    "height_m": float(st.get("height_m") or (float(st.get("levels") or 4) * 3.3)),
+                    "place": str(st.get("place") or ("skybox" if st.get("tier") == "sky" else "main")).lower(),
+                    "deliver_step": st.get("deliver_step"),
+                    "source_keys": [src_key],
+                }
+
+    # Emit deduplicated distant area.structures while preventing double-counting with spec.structures or scenery buildings
+    for outline, info in far_shown_by_outline.items():
+        if outline in spec_outlines or outline in scenery_bldg_outlines:
+            continue
+        fg = Polygon(info["footprint_m"])
+        if not fg.is_valid:
+            fg = fg.buffer(0)
+        if not fg.is_empty and scenery_bldg_geoms:
+            dup_iou = False
+            for sg in scenery_bldg_geoms:
+                if not fg.intersects(sg):
+                    continue
+                inter = fg.intersection(sg).area
+                union = fg.union(sg).area
+                if union > 1e-6 and (inter / union) >= 0.5:
+                    dup_iou = True
+                    break
+            if dup_iou:
+                continue
+        place = info["place"]
+        step = "G7" if place == "skybox" else str(info.get("deliver_step") or "G5").upper()
+        add_item({
+            "id": f"V-far-{_slug(outline)}",
+            "step": step,
+            "kind": "distant_building",
+            "name": info["name"],
+            "source_keys": info["source_keys"],
+            "place": place,
+            "region_m": info["footprint_m"],
+            "z_band_m": [-2.0, round(info["height_m"] + 4.0, 3)],
+            "count": 1,
+            "group_tol": None,
+            "done_criteria": {"no_whitebox": True, "min_faces": 1},
+        })
 
     env = (spec.get("layout") or {}).get("environment") or spec.get("environment")
     if isinstance(env, dict) and env:
@@ -579,24 +768,41 @@ def _bsp_visible_face_points(md, whitebox: list[str]) -> list[tuple[float, float
 
 
 def _poly_hammer(region_m: list[list[float]], origin_m: list[float], place: str,
-                 sky_cam: tuple[tuple[float, float, float], float] | None) -> tuple[Polygon | None, float, float]:
-    if not region_m or len(region_m) < 3:
+                 sky_cam: tuple[tuple[float, float, float], float] | None,
+                 regions_m: list[dict] | None = None):
+    regs = regions_m if regions_m else ([{"shell": region_m}] if region_m and len(region_m) >= 3 else [])
+    if not regs:
         return None, 0.0, 1.0
     ox, oy = float(origin_m[0]), float(origin_m[1])
-    pts = [((float(p[0]) - ox) / U, (float(p[1]) - oy) / U) for p in region_m]
     scale = 1.0
     z_off = 0.0
+    sx = sy = 0.0
     if place == "skybox":
         if sky_cam is None:
             return None, 0.0, 1.0
-        (sx, sy, sz), sc = sky_cam
+        (sx, sy, z_off), sc = sky_cam
         scale = 1.0 / max(sc, 1.0)
-        pts = [(sx + x * scale, sy + y * scale) for x, y in pts]
-        z_off = sz
-    poly = Polygon(pts)
-    if not poly.is_valid:
-        poly = poly.buffer(0)
-    return poly, z_off, scale
+
+    def xform(ring):
+        out = [((float(p[0]) - ox) / U, (float(p[1]) - oy) / U) for p in ring]
+        if place == "skybox":
+            out = [(sx + x * scale, sy + y * scale) for x, y in out]
+        return out
+
+    polys = []
+    for rg in regs:
+        sh = rg.get("shell") or []
+        if len(sh) < 3:
+            continue
+        holes = [xform(h) for h in (rg.get("holes") or []) if len(h) >= 3]
+        p = Polygon(xform(sh), holes)
+        if not p.is_valid:
+            p = p.buffer(0)
+        if not p.is_empty:
+            polys.append(p)
+    if not polys:
+        return None, 0.0, 1.0
+    return unary_union(polys), z_off, scale
 
 
 def _spatial_coverage(poly: Polygon, hit_xy: list[tuple[float, float]], target_count: int = 4) -> float:
@@ -677,7 +883,7 @@ def check_bsp(c, md, design, step: str, project: Path | None = None, work_dir: P
             elif crit.get("require_light") and not any(str(e.get("classname", "")).lower().startswith("light") for e in ents):
                 ok_item, reason = False, "缺少光源实体"
         else:
-            poly, z_off, scale = _poly_hammer(it.get("region_m") or [], origin_m, place, sky_cam)
+            poly, z_off, scale = _poly_hammer(it.get("region_m") or [], origin_m, place, sky_cam, regions_m=it.get("regions_m"))
             if poly is None:
                 ok_item, reason = False, "3D 天空盒缺少 sky_camera 或区域无效" if place == "skybox" else "细目区域多边形无效"
             else:

@@ -512,6 +512,34 @@ def check(spec, world, dec, srcs, plan_level):
             ok("物件", f"{r['ref']} 有物件点位", r["ref"] in obj_plan)
     for dv in spec.get("plan_deviations", []):
         ok("规划落点", f"偏差 {dv['id']} 写清了问题和提议", all(dv.get(k) for k in ("refs", "problem", "proposal")))
+    # Collect question references from scenery.src and group_tol.src (on scenery/fixtures/objects) before checking questions
+    def _collect_q(src_val, label_q):
+        if isinstance(src_val, str) and src_val.startswith("@"):
+            src_val = defs.get(src_val[1:])
+        if isinstance(src_val, dict) and src_val.get("question"):
+            qid = src_val["question"]
+            used_q.add(qid)
+            if qid not in qids:
+                ok("来源", f"{label_q} 引用的问题 {qid} 存在", False, "questions 中找不到该编号")
+
+    for sc in spec.get("scenery") or []:
+        if not isinstance(sc, dict):
+            continue
+        _collect_q(sc.get("src"), f"scenery/{sc.get('id', '?')}")
+        gt = sc.get("group_tol")
+        if isinstance(gt, dict):
+            _collect_q(gt.get("src"), f"scenery/{sc.get('id', '?')}.group_tol")
+            if gt.get("question"):
+                _collect_q({"question": gt["question"]}, f"scenery/{sc.get('id', '?')}.group_tol")
+    for coll_name in ("fixtures", "objects"):
+        for it in spec.get(coll_name) or []:
+            if not isinstance(it, dict):
+                continue
+            gt = it.get("group_tol")
+            if isinstance(gt, dict):
+                _collect_q(gt.get("src"), f"{coll_name}/{it.get('id', '?')}.group_tol")
+                if gt.get("question"):
+                    _collect_q({"question": gt["question"]}, f"{coll_name}/{it.get('id', '?')}.group_tol")
     for qq in spec.get("questions", []):
         ok("问题", f"{qq['id']} 有判断且被引用", bool(qq.get("judgment")) and qq["id"] in used_q)
     raw = json.dumps({k: v for k, v in spec.items() if k != "src_defs"}, ensure_ascii=False)

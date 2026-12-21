@@ -86,5 +86,5 @@ H1 保持每个 XY 的真实竖直截面 `hi_z > z+4u` 且 `lo_z <= z+36u` 的�
 - 范围内的刷怪口不能在结构体里，离路线至少 15 m；范围外的刷怪口，35 m 内要有感染者能翻的封路。
 - `links` 的门点和结构体文件里那扇门的位置相差不超过 0.5 m。
 - 载具：路线在范围内；车体按宽度沿路线扫过不碰楼、封路和围挡；停车点和经过点都在路线上（1.5 m 内），停车点按行驶顺序，最后一个在路线末端；沿途触发和等待的事件都在事件表里，并算作“有东西触发”。
-- 交付细目与群组允差：`scenery` 及成片室外设施由 `kit spec` 自动派生进 `deliverables.json`（与 N8 合账）。没写 `group_tol` 默认 100% 全做；单体（建筑、地标、单件设施）禁止设 `group_tol`；同类复数群组（树林、行道树、车阵、路灯列等）可写 `group_tol: {"min_ratio": 0.8, "min_area_cover": 0.6}`，受 `decisions.json` 的 `deliverable_group_tol_max` 上限与空间分布覆盖双重约束。
+- 交付细目与群组允差：`scenery`、远景 `structures`（按 `outline` 整关去重且自动排除与 `spec.structures` / `scenery` 建筑重复项）、室外 `fixtures` 与显式标注 `deliver_step`/`category` 的 `objects` 均由 `kit spec` 自动派生进 `deliverables.json`（与 N8 合账，N8 优先读取条目级 `group_tol.min_ratio`）。没写 `group_tol` 默认 100% 全做；单体（建筑、地标、单件设施）禁止设 `group_tol`；同类复数群组（树林、行道树、车阵、路灯列等）可写 `group_tol: {"min_ratio": 0.8, "min_area_cover": 0.6, "src": ...}`，`scenery.src` 与 `group_tol.src` 的 `question` 引用均纳入 D3 `questions` 核验。
 

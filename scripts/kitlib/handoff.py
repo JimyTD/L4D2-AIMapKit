@@ -246,7 +246,7 @@ def handoff(spec: dict, level_dir: Path, fups: list, spec_failed: int) -> dict:
         "level": spec["level"],
         "generated": datetime.datetime.now().isoformat(timespec="seconds"),
         "spec_passed": spec_failed == 0,
-        "read": [rel(level_dir / "spec.json"), "standards/decisions.json", rel(level_dir / "elements.json"), rel(level_dir / "followups.json")],
+        "read": [rel(level_dir / "spec.json"), "standards/decisions.json", rel(level_dir / "elements.json"), rel(level_dir / "deliverables.json"), rel(level_dir / "followups.json")],
         "sources_by_piece": {pid: [{"id": r, "use": srcs[r].get("use") or [], "grade": srcs[r].get("grade"),
                                     "path": srcs[r].get("path"), "note": (srcs[r].get("note") or "")[:80]} for r in ids]
                              for pid, ids in by_piece.items()},

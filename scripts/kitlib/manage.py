@@ -705,6 +705,16 @@ def _handoff_current(ld: Path) -> bool:
             new = {k: v for k, v in new.items() if k != "generated"}
         if old != new:
             return False
+    dp = ld / "deliverables.json"
+    if dp.exists():
+        try:
+            import deliverables
+            dec = {i["id"]: i.get("value") for i in rd(root() / "standards" / "decisions.json").get("items", []) if isinstance(i, dict) and "id" in i}
+            fresh_dl = deliverables.derive(spec, dec)
+            if rd(dp).get("sha") != fresh_dl.get("sha"):
+                return False
+        except Exception:
+            return False
     return True
 
 
@@ -900,7 +910,7 @@ def status() -> int:
         elif nxt is None and lv_todo:
             nxt = (f"{L} 整关详设", f"全部画完、核验全过：跑 kit page {_level_no(L)}，用整关页交用户；说可以后 kit approve {L}/detail", "D2-structures")
         spec = ld / "spec.json"
-        ins = [f for k in u if k.startswith(f"{L}/") and "/D" not in k for f in u[k]] + [ld / "layout.json", ld / "events.json"]
+        ins = _detail_inputs(ld)
         if not spec.exists():
             rows.append((f"{L} D5 合成", "未合成"))
         elif not _newer(spec, ins) or not _newer(ld / "spec.check.json", ins):

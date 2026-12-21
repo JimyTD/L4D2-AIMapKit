@@ -407,7 +407,10 @@ def run(level_dir: Path):
         "schema": "detail.spec/1.0",
         "level": level, "name": lvl["name"],
         "note": "整关搭建规格（给生成器读）。字段含义见 Kit 的 references/format/；结构体数据在模块局部坐标，开放区数据在项目坐标（米），换算见 layout.convention。",
-        "layout": {k: layb[k] for k in ("convention", "origin_m", "origin_why", "default_ground_m", "compression")},
+        "layout": {
+            **{k: layb[k] for k in ("convention", "origin_m", "origin_why", "default_ground_m", "compression")},
+            **({"environment": layb["environment"]} if "environment" in layb else ({"environment": lay["environment"]} if "environment" in lay else {})),
+        },
         "start_room": {"id": lvl["start_room"], **rooms[lvl["start_room"]], "piece": start_n[1] if start_n else None},
         "end_room": {"id": lvl["end_room"], **rooms[lvl["end_room"]], "piece": end_n[1] if end_n else None},
         "piece_order": path,
@@ -446,6 +449,8 @@ def run(level_dir: Path):
     sp = level_dir / "spec.json"
     if not sp.exists() or sp.read_text(encoding="utf-8") != text:  # unchanged content keeps its time, readers see no change
         sp.write_text(text, encoding="utf-8")
+    import deliverables
+    dl = deliverables.write(spec, level_dir, dec, ok=ok)
     failed = [r for r in res if not r["pass"]]
     (level_dir / "spec.check.json").write_text(json.dumps({"passed": len(res) - len(failed), "failed": len(failed), **decisions_stamp(level), "results": res,
                                                            **({"warnings": warns} if warns else {})},
@@ -460,13 +465,6 @@ def run(level_dir: Path):
         print("设计元素 key 重复：交接清单没写，先改重名")
         return len(failed)
     h = handoff.write(spec, level_dir, len(failed))
-    import deliverables
-    dl = deliverables.write(spec, level_dir, dec, ok=ok)
-    failed = [r for r in res if not r["pass"]]
-    if failed:
-        (level_dir / "spec.check.json").write_text(json.dumps({"passed": len(res) - len(failed), "failed": len(failed), **decisions_stamp(level), "results": res,
-                                                               **({"warnings": warns} if warns else {})},
-                                                              ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"elements.json: {h['elements']} 个设计元素；deliverables.json: {dl['count']} 条交付细目；followups.json: {h['followups_open']} 条待跟进；handoff.json")
     return len(failed)
 

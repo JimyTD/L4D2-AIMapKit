@@ -130,6 +130,9 @@ def load_spec(path) -> dict:
         if k == "ident" and k not in base and k not in spec:
             continue
         out[k] = _merge_by_id(base.get(k, []), spec.get(k, []), drop)
+    if "shell_features" in spec and "shell" in out:
+        base_feats = out["shell"].get("features", []) or []
+        out["shell"]["features"] = _merge_by_id(base_feats, spec.get("shell_features") or [], drop)
     if "ident_why" in spec:
         out["ident_why"] = spec["ident_why"]
     if drop:
@@ -663,6 +666,23 @@ def check(spec, m, dec, srcs, plan_level):
             ok("外壳", f"{pfx}出入口 {e['id']} 不和立面窗重叠", not clash, ",".join(o["id"] for o in clash))
 
     check_shell_part(sh, fp, m["openings"], main_levels)
+    if sh.get("features") is not None:
+        feats = sh.get("features")
+        ok("外壳", "shell.features 是数组", isinstance(feats, list))
+        if isinstance(feats, list):
+            import deliverables as _dl
+            seen_fids = set()
+            for idx_f, ft in enumerate(feats):
+                if not isinstance(ft, dict):
+                    ok("外壳", f"shell.features[{idx_f}] 是对象", False)
+                    continue
+                fid = ft.get("id")
+                ok("外壳", f"shell.features[{idx_f}] 有唯一 id", bool(fid) and fid not in seen_fids, str(fid or ""))
+                if fid:
+                    seen_fids.add(fid)
+                cat = str(ft.get("category") or "").strip().lower()
+                if cat:
+                    ok("外壳", f"shell.features/{fid} 品类合法", cat in _dl.CATEGORIES, cat)
     for t in m.get("tiers", []):
         if t["fp"] is not None:
             check_shell_part(t["raw"], t["fp"], t["openings"], set(t["levels"]), pfx=f"tier {t['id']} ")
@@ -1604,6 +1624,11 @@ def export(spec, m, dec):
         "entrances": [{**e, "src": resolve_src(spec, e.get("src"))} for e in sh.get("entrances", [])],
         "facade_src": {f["edge"]: resolve_src(spec, f.get("src")) for f in sh["facades"]},
     }
+    if sh.get("features"):
+        shell["features"] = [
+            {**ft, **({"src": resolve_src(spec, ft.get("src"))} if "src" in ft else {})}
+            for ft in sh["features"] if isinstance(ft, dict)
+        ]
     if m["bld"].geom.interiors:
         shell["holes_m"] = courtyard_rings(m["bld"].geom)
     if sh.get("tiers"):
@@ -1623,6 +1648,10 @@ def export(spec, m, dec):
                 "roof_boxes": [{**rb, "src": resolve_src(spec, rb.get("src"))} for rb in tr.get("roof_boxes", [])],
                 "entrances": [{**e, "src": resolve_src(spec, e.get("src"))} for e in tr.get("entrances", [])],
                 "facade_src": {f["edge"]: resolve_src(spec, f.get("src")) for f in tr.get("facades", [])},
+                **({"features": [
+                    {**ft, **({"src": resolve_src(spec, ft.get("src"))} if "src" in ft else {})}
+                    for ft in tr["features"] if isinstance(ft, dict)
+                ]} if tr.get("features") else {}),
             })
             if t["fp"] is not None and t["fp"].interiors:
                 shell["tiers"][-1]["holes_m"] = courtyard_rings(t["bld"].geom)
