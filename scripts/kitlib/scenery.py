@@ -73,6 +73,14 @@ def val(dec, key):
     """一条标准值：项目写了用项目的，没写用 Kit 模板起始值（与 kit verify 的 Ctx.dec 同一口径）。
 
     新加的条目在老项目里还没人填，不能让 `kit detail area` 因为缺一项就抛异常；缺到连起始值都没有才是错。"""
+    from project import KitError
+    if callable(dec):
+        try:
+            got = dec(key)
+            if got is not None:
+                return got
+        except (KeyError, KitError):
+            pass
     if isinstance(dec, dict) and dec.get(key) is not None:
         return dec[key]
     it = _template().get(key) or {}
@@ -83,7 +91,7 @@ def val(dec, key):
 
 def vocab(dec):
     """scenery_types：type -> {"min_h_m", "min_area_m2", "tiers", "photo"}。"""
-    v = val(dec, "scenery_types") if not isinstance(dec, dict) or dec.get("scenery_types") is None else dec["scenery_types"]
+    v = val(dec, "scenery_types")
     return v if isinstance(v, dict) else {}
 
 
@@ -1183,9 +1191,10 @@ def _dec(c):
 
 def _opt(dec, key, default=None):
     """可选标准值：项目没写、模板也没有起始值时用 default（不能因为一条新加的账把整条检查抛崩）。"""
+    from project import KitError
     try:
         v = val(dec, key)
-    except KeyError:
+    except (KeyError, KitError):
         return default
     return default if v is None else v
 

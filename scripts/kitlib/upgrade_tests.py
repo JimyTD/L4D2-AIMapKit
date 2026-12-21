@@ -904,8 +904,105 @@ def test_u17_n4_far_structure_tier() -> int:
     return bad[0]
 
 
+def test_u18_scenery_val_callable() -> int:
+    """KIT-U18: scenery.val/_opt must call verify.Ctx.dec (callable) so project decisions.json & --set apply
+    and c.used tracks every scenery decision key on a real compiled BSP."""
+    import scenery
+    import selftest
+    import vdesign
+    import verify
+    import vmap
+    import vsamples
+    from shapely.geometry import LineString
+    import project as pr_mod
+
+    g = selftest.game_dir()
+    if not g or not (Path(g) / "bin" / "vbsp.exe").exists():
+        print("NOTE KIT-U18：本机无 vbsp，跳过真实 BSP 测例")
+        return 0
+    bad = [0]
+    tmp, proj = selftest.fresh()
+    old_env = os.environ.get("KIT_PROJECT")
+    try:
+        os.environ["KIT_PROJECT"] = str(proj)
+        for fn in (pr_mod.root, pr_mod.decision_items, pr_mod.decisions, pr_mod.local, pr_mod.campaign, pr_mod.sources):
+            fn.cache_clear()
+        selftest.chain(proj)
+        selftest.chain(proj)
+        def add_two_mat_bldg(m):
+            # Play-tier building with 2 distinct visible materials inside its footprint
+            m.box((500, 300, 0), (620, 420, 96), mat="brick/brick_ext_07")
+            m.box((500, 300, 96), (620, 420, 160), mat="concrete/wall_ext_01")
+        bsp = vsamples.build(proj, "u18_dec", add_two_mat_bldg, Path(g) / "bin" / "vbsp.exe", Path(g))
+        md = vmap.MapData(bsp)
+        U = scenery.U
+        spec = {
+            "level": 1,
+            "layout": {"origin_m": [0.0, 0.0]},
+            "structures": [],
+            "areas": [{"id": "a1", "data": {
+                "route": {"main": [[400 / U, 360 / U], [500 / U, 360 / U]]},
+                "structures": [{"outline": "way/play1", "name": "双材质楼", "grade": "可进入", "height_m": 4.06,
+                                "footprint_m": [[500 / U, 300 / U], [620 / U, 300 / U], [620 / U, 420 / U], [500 / U, 420 / U]]}],
+                "scenery": [], "ground": [],
+            }}],
+        }
+        design = vdesign.Design(spec, [])
+        reg = scenery.registry(design)
+        tris = scenery.Tris(md, reg)
+        route = LineString([(400 / U, 360 / U), (500 / U, 360 / U)])
+
+        # Case 1: tight override play=1 via Ctx overrides (--set) MUST fail N4 and record object_materials_max in c.used
+        c_tight = verify.Ctx(1, bsp, bsp.with_suffix(".vmf"), bsp.with_suffix(".log"),
+                             {"object_materials_max": {"play": 1, "near": 12, "mid": 6, "far": 3}}, [])
+        c_tight.spec = spec
+        scenery._tiers(c_tight, c_tight.rep, tris, reg, route, scenery._dec(c_tight))
+        tight_n4 = [f for f in c_tight.rep.findings if f["check"] == "N4" and "种材质" in f["what"]]
+        _expect(bad, "KIT-U18 真实 BSP：scenery.val 调用 Ctx.dec 使 --set play=1 生效并登记 c.used",
+                bool(tight_n4) and "object_materials_max" in c_tight.used, (tight_n4, sorted(c_tight.used)))
+
+        # Case 2: project decisions.json play=1 (stricter than template=12) MUST fail N4, then play=64 MUST pass
+        dec_p = proj / "standards" / "decisions.json"
+        dec_data = json.loads(dec_p.read_text(encoding="utf-8"))
+        found_it = next((i for i in dec_data["items"] if i.get("id") == "object_materials_max"), None)
+        if found_it is not None:
+            found_it["value"] = {"play": 1, "near": 12, "mid": 6, "far": 3}
+        else:
+            dec_data["items"].append({"id": "object_materials_max", "step": "G0",
+                                      "value": {"play": 1, "near": 12, "mid": 6, "far": 3}})
+        dec_p.write_text(json.dumps(dec_data, ensure_ascii=False, indent=1), encoding="utf-8")
+        pr_mod.decision_items.cache_clear()
+        pr_mod.decisions.cache_clear()
+        c_proj_tight = verify.Ctx(1, bsp, bsp.with_suffix(".vmf"), bsp.with_suffix(".log"), {}, [])
+        c_proj_tight.spec = spec
+        scenery._tiers(c_proj_tight, c_proj_tight.rep, tris, reg, route, scenery._dec(c_proj_tight))
+        proj_tight_n4 = [f for f in c_proj_tight.rep.findings if f["check"] == "N4" and "种材质" in f["what"]]
+        _expect(bad, "KIT-U18 真实 BSP：项目 decisions.json 设 play=1（严于模板 12）真实生效并报 N4",
+                bool(proj_tight_n4) and "object_materials_max" in c_proj_tight.used, (proj_tight_n4, sorted(c_proj_tight.used)))
+
+        next(i for i in dec_data["items"] if i.get("id") == "object_materials_max")["value"] = {"play": 64, "near": 12, "mid": 6, "far": 3}
+        dec_p.write_text(json.dumps(dec_data, ensure_ascii=False, indent=1), encoding="utf-8")
+        pr_mod.decision_items.cache_clear()
+        pr_mod.decisions.cache_clear()
+        c_wide = verify.Ctx(1, bsp, bsp.with_suffix(".vmf"), bsp.with_suffix(".log"), {}, [])
+        c_wide.spec = spec
+        scenery._tiers(c_wide, c_wide.rep, tris, reg, route, scenery._dec(c_wide))
+        wide_n4 = [f for f in c_wide.rep.findings if f["check"] == "N4" and "种材质" in f["what"]]
+        _expect(bad, "KIT-U18 真实 BSP：项目 decisions.json 设 play=64 后 N4 材质检查通过且登记 c.used",
+                not wide_n4 and "object_materials_max" in c_wide.used, (wide_n4, sorted(c_wide.used)))
+    finally:
+        if old_env is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_env
+        for fn in (pr_mod.root, pr_mod.decision_items, pr_mod.decisions, pr_mod.local, pr_mod.campaign, pr_mod.sources):
+            fn.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
             + test_u14_real_bsp_deliverables() + test_u15_real_bsp_sky3d() + test_u16_n3_ground_and_area_ref()
-            + test_u17_n4_far_structure_tier())
+            + test_u17_n4_far_structure_tier() + test_u18_scenery_val_callable())
