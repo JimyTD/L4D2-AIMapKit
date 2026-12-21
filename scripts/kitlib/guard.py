@@ -105,7 +105,7 @@ def _allowed_for_role(role: str, level: int | None, path_str: str) -> bool:
         return True
     L = f"L{level:02d}" if level is not None else None
     if role == "controller":
-        return p.startswith(("design/plan/", "PROJECT.md", "HUMAN.md", "kit.local.json", "logs/"))
+        return p.startswith(("design/plan/", "PROJECT.md", "HUMAN.md", "kit.local.json", "logs/", "standards/decisions.json"))
     if role in ("design", "revision"):
         if L and p.startswith((f"design/detail/{L}/", f"logs/{L}-design.md")):
             return True

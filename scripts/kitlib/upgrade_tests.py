@@ -1079,7 +1079,10 @@ def test_u20_watchdog_config_and_counters() -> int:
 
     bad = [0]
     tmp = Path(tempfile.mkdtemp(prefix="kit_u20_"))
+    orig_procs = ops.active_work_processes
     try:
+        # Isolate unit test from concurrent vbsp/vrad/blender processes running elsewhere on host
+        ops.active_work_processes = lambda: []
         (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
         (tmp / "design" / "detail" / "L01").mkdir(parents=True)
         (tmp / "work" / "L01").mkdir(parents=True)
@@ -1127,6 +1130,7 @@ def test_u20_watchdog_config_and_counters() -> int:
         _expect(bad, "KIT-U20：kit agents 同步包含看门狗开工自启与 30 分钟默认间隔条文",
                 "开工自启" in blk and "watchdog_interval_min=30" in blk and "--record-wake" in blk)
     finally:
+        ops.active_work_processes = orig_procs
         shutil.rmtree(tmp, ignore_errors=True)
     return bad[0]
 
@@ -1268,10 +1272,55 @@ def test_u21_authorized_fix_approve() -> int:
     return bad[0]
 
 
+def test_u22_decisions_scope_and_guard() -> int:
+    """KIT-U22: decisions-template carries 4-tier `scope` (`engine`/`engineering`/`experience`/`quality_floor`),
+    guard allows controller to edit `standards/decisions.json`, and kit agents syncs the narrowed rules."""
+    import agents
+    import guard
+    import project
+
+    bad = [0]
+    dt = json.loads((project.KIT / "assets" / "decisions-template.json").read_text(encoding="utf-8"))
+    items = dt.get("items") or []
+    valid_scopes = {"engine", "engineering", "experience", "quality_floor"}
+    by_id = {it["id"]: it for it in items if isinstance(it, dict) and "id" in it}
+    missing_scope = [it.get("id") for it in items if it.get("scope") not in valid_scopes]
+    _expect(bad, "KIT-U22：decisions-template.json 全部条目均标注合法 scope（engine/engineering/experience/quality_floor）",
+            len(items) >= 100 and not missing_scope, missing_scope[:10])
+    _expect(bad, "KIT-U22：核心工程参数归 engineering、引擎事实归 engine、体验尺度归 experience、验收底线归 quality_floor",
+            by_id["brushside_cap"]["scope"] == "engine"
+            and by_id["object_materials_max"]["scope"] == "engineering"
+            and by_id["near_object_brushsides_max"]["scope"] == "engineering"
+            and by_id["corridor_min"]["scope"] == "experience"
+            and by_id["supply_base"]["scope"] == "experience"
+            and by_id["deliverable_group_tol_max"]["scope"] == "quality_floor"
+            and by_id["scene_sector_cover_min"]["scope"] == "quality_floor"
+            and by_id["map_budget_ratio"]["scope"] == "quality_floor")
+
+    tmp = Path(tempfile.mkdtemp(prefix="kit-u22-"))
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        (tmp / "standards").mkdir(parents=True, exist_ok=True)
+        (tmp / "standards" / "decisions.json").write_text(json.dumps({"items": []}), encoding="utf-8")
+        rc_ok = guard.guard_commit("controller", paths=["standards/decisions.json", "PROJECT.md"], project=tmp)
+        rc_bad = guard.guard_commit("controller", paths=["design/detail/L01/spec.json"], project=tmp)
+        _expect(bad, "KIT-U22：guard 允许总控提交 standards/decisions.json 且仍拦截越权改详设",
+                rc_ok == 0 and rc_bad != 0, (rc_ok, rc_bad))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    blk = agents.block()
+    _expect(bad, "KIT-U22：kit agents 同步包含收窄后的新方案边界与 decisions 四档权限规则",
+            "纯工程参数微调与同步骤返工不属于新方案" in blk
+            and "quality_floor" in blk
+            and "严禁请示用户拍板" in blk)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
             + test_u14_real_bsp_deliverables() + test_u15_real_bsp_sky3d() + test_u16_n3_ground_and_area_ref()
             + test_u17_n4_far_structure_tier() + test_u18_scenery_val_callable()
             + test_u19_scenery_owner_and_n3_labels() + test_u20_watchdog_config_and_counters()
-            + test_u21_authorized_fix_approve())
+            + test_u21_authorized_fix_approve() + test_u22_decisions_scope_and_guard())

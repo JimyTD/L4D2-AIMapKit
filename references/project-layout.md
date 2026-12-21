@@ -71,7 +71,7 @@
 
 ## 待决定列表 `standards/decisions.json`
 
-`{"items": [{"id", "value", "unit", "status", "step", "why", "verify", "ref"}]}`。`status`：引擎事实、暂定、已定。`value` 为 `null` 表示还没定，由 `step` 那一步来定；脚本一旦读到没定的项就会停下，并报出该由哪一步定。暂定的项写 `verify`：什么时候、怎么验证。初始条目来自 Kit 的 `assets/decisions-template.json`。
+`{"items": [{"id", "value", "unit", "status", "step", "scope", "why", "verify", "ref"}]}`。`status`：引擎事实、暂定、已定；`scope`：`engine`（引擎事实，不可改）、`engineering`（纯工程阈值，不破全局硬顶由执行线首填/总控定案，严禁请示用户）、`experience`（玩家体验尺度，交用户拍板）、`quality_floor`（视觉/交付及格线与例外豁免，收严内部定、放宽降级须交用户拍板）；旧项目缺省 `scope` 时可按模板对号。`value` 为 `null` 表示还没定，由 `step` 那一步来定；脚本一旦读到没定的项就会停下，并报出该由哪一步定。暂定的项写 `verify`：什么时候、怎么验证。初始条目来自 Kit 的 `assets/decisions-template.json`。
 
 ## 仓库
 

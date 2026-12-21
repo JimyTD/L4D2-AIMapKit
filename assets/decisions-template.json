@@ -1,1183 +1,1306 @@
 {
- "note": "待决定列表。脚本从这里读数值，不写死。status：引擎事实（Kit 预填，不讨论）| 暂定 | 已定。value 为 null 的项由 step 那一步定：写 value、why，改 status；暂定项写 verify（什么时候、怎么验证）。hint 是填法提示，不是答案。单位 u = Hammer 单位。 start 是 kit verify 在项目还没填这一项时用的起始值（报告里列为待补），不是答案。",
- "items": [
-  {
-   "id": "unit_cm",
-   "value": 2.54,
-   "unit": "cm/u",
-   "status": "引擎事实",
-   "step": "P0",
-   "why": "1 单位 = 1 英寸。依据见 Kit references/engine-facts.md"
-  },
-  {
-   "id": "step_max",
-   "value": 18,
-   "unit": "u",
-   "status": "引擎事实",
-   "step": "P0",
-   "why": "能直接走上去的台阶高（sv_stepsize）"
-  },
-  {
-   "id": "jump_h",
-   "value": 21,
-   "unit": "u",
-   "status": "引擎事实",
-   "step": "P0",
-   "why": "跳跃高度（GAMEMOVEMENT_JUMP_HEIGHT）"
-  },
-  {
-   "id": "brushside_cap",
-   "value": 65536,
-   "unit": "个",
-   "status": "引擎事实",
-   "step": "P0",
-   "why": "MAX_MAP_BRUSHSIDES，超了 vbsp 直接失败"
-  },
-  {
-   "id": "brush_cap",
-   "value": 8192,
-   "unit": "个",
-   "status": "引擎事实",
-   "step": "P0",
-   "why": "MAX_MAP_BRUSHES"
-  },
-  {
-   "id": "supply_base",
-   "value": null,
-   "unit": "种类和数量",
-   "status": "暂定",
-   "step": "P1",
-   "hint": "安全屋和每个大事件前最少放什么基础补给（通关下限；P1 问卷第 8 题定）。写法：{\"safe_room\": [{\"kind\": \"primary\"|\"secondary\"|\"medkit\"|\"ammo\"|\"throwable\"|\"pill\"|\"melee\" 或实体类名, \"count\": 数量}], \"before_event\": [...]}；可加 start_room / end_room 分别要求、radius_m 指定大事件前判定半径（默认 15 m）"
-  },
-  {
-   "id": "supply_match_r_u",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "G4",
-   "start": 256,
-   "hint": "kit verify 补给（S1）：地图里的补给实体离设计点位多少单位内算对上号"
-  },
-  {
-   "id": "map_margin_u",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "P3",
-   "hint": "坐标 ±16384 里每边留给天空盒和边界外远景的余量。可用边长 = 2 ×（16384 − 余量）单位"
-  },
-  {
-   "id": "plan_route_pad_m",
-   "value": null,
-   "unit": "m",
-   "status": "暂定",
-   "step": "P3",
-   "hint": "规划时路线两侧算进范围的宽度（估范围框用）"
-  },
-  {
-   "id": "compress_max",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "P3",
-   "hint": "核验阈值：D1 压缩方案里一段路最多缩掉的比例，超过就报警。由 agent 填默认值、标暂定，不问用户；压不压、压多少由用户在 D1 看对照图决定"
-  },
-  {
-   "id": "compress_bearing_max_deg",
-   "value": null,
-   "unit": "°",
-   "status": "暂定",
-   "step": "P3",
-   "hint": "核验阈值：压缩后结构体之间方位最多偏多少度，超过就报警。由 agent 填默认值、标暂定，不问用户"
-  },
-  {
-   "id": "map_budget_ratio",
-   "value": null,
-   "unit": "占上限比例",
-   "status": "暂定",
-   "step": "P3",
-   "hint": "{\"goal\": 设计估算目标, \"warn\": 警告线, \"fail\": 失败线, \"request_max\": 准予申请例外的最高比例（建议 0.70）, \"approved\": [{\"level\": 关号, \"ratio\": 批准的估算比例, \"date\": \"YYYY-MM-DD\", \"by\": \"负责人\", \"why\": \"负责人原话\"}]}，都是 brushside_cap 的比例。超 goal 先缩范围或降级；缩不下去且不超 request_max 的，在停顿点申请负责人批准，批准后写入 approved 再重跑。技术值，由 agent 填默认值、标暂定，生成线实测后调"
-  },
-  {
-   "id": "brushside_estimate",
-   "value": null,
-   "unit": "面",
-   "status": "暂定",
-   "step": "P3",
-   "hint": "设计阶段估面数的系数 {base, per_edge, per_space, per_door, per_core, per_cut_balcony, per_cut_window, bevel_ratio, per_site_m2}。取决于生成器怎么出笔刷：有生成线实测后用实测拟合，之前先填一组初值并标暂定"
-  },
-  {
-   "id": "corridor_min",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "D0",
-   "hint": "路线上走廊的最低净宽。只给有意做窄的地方用；常规走廊按 kit game measure 量到的原版同类空间定目标"
-  },
-  {
-   "id": "squeeze_min",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "D0",
-   "hint": "有意做窄的一人通道最低净宽（站立碰撞体宽 32 加余量）"
-  },
-  {
-   "id": "route_door_w_min",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "D0",
-   "hint": "路线上门的最低宽度，量原版门定"
-  },
-  {
-   "id": "route_door_h_min",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "D0",
-   "hint": "路线上门的最低高度，量原版门定"
-  },
-  {
-   "id": "headroom_min",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "D0",
-   "hint": "路线上的最低净高"
-  },
-  {
-   "id": "stair_flight_w_min",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "D0",
-   "hint": "楼梯梯段最低宽度，量原版楼梯定"
-  },
-  {
-   "id": "block_min_h_u",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "D0",
-   "hint": "幸存者翻不过的封路最低高度，量原版封路定"
-  },
-  {
-   "id": "ground_types",
-   "value": null,
-   "unit": "",
-   "status": "暂定",
-   "step": "D0",
-   "hint": "本项目的地面类型清单 [{\"id\", \"name\", \"walkable\": true|false, \"elev_m\", 可选 \"move\": 移速倍率(0~1), 可选 \"hazard\": {\"trigger\": \"trigger_hurt\", \"damage\": 500, \"damagetype\": 16384}}]。例：城市有车行路、铺装、草地、树池、水面；雪山可能是雪、冰、岩石"
-  },
-  {
-   "id": "strength_table",
-   "value": null,
-   "unit": "",
-   "status": "暂定",
-   "step": "D5",
-   "hint": "导演脚本尸潮的强度档 {\"small\": {...}, \"medium\": {...}, \"large\": {...}}，每档几波、每波多少只、额外几只特感；没有试玩依据时标暂定，交给用户试玩后调"
-  },
-  {
-   "id": "walk_drop_max_u",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "G3",
-   "start": 120,
-   "hint": "kit verify 走路检查：一步最多往下跳多高还算能走（不受伤、能回头的另说）。原版楼梯和台阶都在 step_max 以内，路线上不该靠跳崖前进"
-  },
-  {
-   "id": "walk_corridor_m",
-   "value": null,
-   "unit": "m",
-   "status": "暂定",
-   "step": "G3",
-   "start": 6,
-   "hint": "kit verify 走路检查：设计路线两侧各算多宽是玩家可以走的范围（只在这个范围和建出来的空间里找路，不绕到范围外）"
-  },
-  {
-   "id": "model_overlap_max_u",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "G6",
-   "start": 2,
-   "hint": "kit verify 摆放：两个模型的碰撞体最多互相插进多深"
-  },
-  {
-   "id": "model_brush_intersect_max_u",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "G9",
-   "start": 2,
-   "hint": "kit verify 摆放：模型碰撞体最多插进墙、结构多深"
-  },
-  {
-   "id": "max_ground_slope_pct",
-   "value": null,
-   "unit": "%",
-   "status": "暂定",
-   "step": "D3",
-   "start": 25,
-   "hint": "坡面分区的最大坡度（100 × 竖向高差 / 水平距离）"
-  },
-  {
-   "id": "max_route_slope_pct",
-   "value": null,
-   "unit": "%",
-   "status": "暂定",
-   "step": "G3",
-   "start": 15,
-   "hint": "kit verify 地面：主路线经过坡面分区时的最大纵坡"
-  },
-  {
-   "id": "ground_slope_tol_m",
-   "value": null,
-   "unit": "m",
-   "status": "暂定",
-   "step": "G3",
-   "start": 0.05,
-   "hint": "kit verify 地面：设计坡面与最终 BSP 采样的最大高度差"
-  },
-  {
-   "id": "ground_snap_tol_u",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "G9",
-   "start": 4,
-   "hint": "kit verify 摆放：落地的模型底面和下面的地面、台面最多差多少（悬空或陷地）"
-  },
-  {
-   "id": "hanging_models",
-   "value": null,
-   "unit": "模型路径通配及挂高声明",
-   "status": "暂定",
-   "step": "G6",
-   "start": [],
-   "hint": "kit verify 摆放：每条写 model（可通配）及 mount（kind 和 bottom_m 或 bottom_range_m，见 G6）；旧字符串仅提示缺挂高声明。仍须紧贴墙、顶棚或已落位支撑模型。"
-  },
-  {
-   "id": "placement_yaw_tol_deg",
-   "value": null,
-   "unit": "度",
-   "status": "暂定",
-   "step": "G6",
-   "start": 5,
-   "hint": "kit verify 朝向：成品正面与设计的 face_deg 最多相差多少度"
-  },
-  {
-   "id": "hang_min_clear_m",
-   "value": null,
-   "unit": "m",
-   "status": "暂定",
-   "step": "G6",
-   "start": 0.15,
-   "hint": "kit verify 挂高：墙挂件的可见底边在连续地面上应至少离地这么高"
-  },
-  {
-   "id": "text_materials",
-   "value": null,
-   "unit": "材质路径通配",
-   "status": "暂定",
-   "step": "G5",
-   "start": [
-    "*sign*",
-    "*text*",
-    "*label*",
-    "*poster*",
-    "*banner*",
-    "*menu*",
-    "*plate*",
-    "*/doors/room_*"
-   ],
-   "hint": "kit verify 文字：哪些材质带文字（查镜像、缩放、贴花大小）。项目按自己的材质命名补"
-  },
-  {
-   "id": "texture_stretch_max",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G5",
-   "start": 0.25,
-   "hint": "kit verify 贴图：一个面上横竖缩放最多差多少"
-  },
-  {
-   "id": "model_tris_tiers",
-   "value": null,
-   "unit": "三角面",
-   "status": "暂定",
-   "step": "G5",
-   "start": {
-    "远景级": {
-     "max": 1500
+  "note": "待决定列表。脚本从这里读数值，不写死。status：引擎事实（Kit 预填，不讨论）| 暂定 | 已定。value 为 null 的项由 step 那一步定：写 value、why，改 status；暂定项写 verify（什么时候、怎么验证）。hint 是填法提示，不是答案。单位 u = Hammer 单位。 start 是 kit verify 在项目还没填这一项时用的起始值（报告里列为待补），不是答案。",
+  "items": [
+    {
+      "id": "unit_cm",
+      "value": 2.54,
+      "unit": "cm/u",
+      "status": "引擎事实",
+      "step": "P0",
+      "why": "1 单位 = 1 英寸。依据见 Kit references/engine-facts.md",
+      "scope": "engine"
     },
-    "近景级": {
-     "max": 5000
+    {
+      "id": "step_max",
+      "value": 18,
+      "unit": "u",
+      "status": "引擎事实",
+      "step": "P0",
+      "why": "能直接走上去的台阶高（sv_stepsize）",
+      "scope": "engine"
     },
-    "地标级": {
-     "max": 10000
+    {
+      "id": "jump_h",
+      "value": 21,
+      "unit": "u",
+      "status": "引擎事实",
+      "step": "P0",
+      "why": "跳跃高度（GAMEMOVEMENT_JUMP_HEIGHT）",
+      "scope": "engine"
+    },
+    {
+      "id": "brushside_cap",
+      "value": 65536,
+      "unit": "个",
+      "status": "引擎事实",
+      "step": "P0",
+      "why": "MAX_MAP_BRUSHSIDES，超了 vbsp 直接失败",
+      "scope": "engine"
+    },
+    {
+      "id": "brush_cap",
+      "value": 8192,
+      "unit": "个",
+      "status": "引擎事实",
+      "step": "P0",
+      "why": "MAX_MAP_BRUSHES",
+      "scope": "engine"
+    },
+    {
+      "id": "supply_base",
+      "value": null,
+      "unit": "种类和数量",
+      "status": "暂定",
+      "step": "P1",
+      "hint": "安全屋和每个大事件前最少放什么基础补给（通关下限；P1 问卷第 8 题定）。写法：{\"safe_room\": [{\"kind\": \"primary\"|\"secondary\"|\"medkit\"|\"ammo\"|\"throwable\"|\"pill\"|\"melee\" 或实体类名, \"count\": 数量}], \"before_event\": [...]}；可加 start_room / end_room 分别要求、radius_m 指定大事件前判定半径（默认 15 m）",
+      "scope": "experience"
+    },
+    {
+      "id": "supply_match_r_u",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "G4",
+      "start": 256,
+      "hint": "kit verify 补给（S1）：地图里的补给实体离设计点位多少单位内算对上号",
+      "scope": "engineering"
+    },
+    {
+      "id": "map_margin_u",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "P3",
+      "hint": "坐标 ±16384 里每边留给天空盒和边界外远景的余量。可用边长 = 2 ×（16384 − 余量）单位",
+      "scope": "engineering"
+    },
+    {
+      "id": "plan_route_pad_m",
+      "value": null,
+      "unit": "m",
+      "status": "暂定",
+      "step": "P3",
+      "hint": "规划时路线两侧算进范围的宽度（估范围框用）",
+      "scope": "engineering"
+    },
+    {
+      "id": "compress_max",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "P3",
+      "hint": "核验阈值：D1 压缩方案里一段路最多缩掉的比例，超过就报警。由 agent 填默认值、标暂定，不问用户；压不压、压多少由用户在 D1 看对照图决定",
+      "scope": "engineering"
+    },
+    {
+      "id": "compress_bearing_max_deg",
+      "value": null,
+      "unit": "°",
+      "status": "暂定",
+      "step": "P3",
+      "hint": "核验阈值：压缩后结构体之间方位最多偏多少度，超过就报警。由 agent 填默认值、标暂定，不问用户",
+      "scope": "engineering"
+    },
+    {
+      "id": "map_budget_ratio",
+      "value": null,
+      "unit": "占上限比例",
+      "status": "暂定",
+      "step": "P3",
+      "hint": "{\"goal\": 设计估算目标, \"warn\": 警告线, \"fail\": 失败线, \"request_max\": 准予申请例外的最高比例（建议 0.70）, \"approved\": [{\"level\": 关号, \"ratio\": 批准的估算比例, \"date\": \"YYYY-MM-DD\", \"by\": \"负责人\", \"why\": \"负责人原话\"}]}，都是 brushside_cap 的比例。超 goal 先缩范围或降级；缩不下去且不超 request_max 的，在停顿点申请负责人批准，批准后写入 approved 再重跑。技术值，由 agent 填默认值、标暂定，生成线实测后调",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "brushside_estimate",
+      "value": null,
+      "unit": "面",
+      "status": "暂定",
+      "step": "P3",
+      "hint": "设计阶段估面数的系数 {base, per_edge, per_space, per_door, per_core, per_cut_balcony, per_cut_window, bevel_ratio, per_site_m2}。取决于生成器怎么出笔刷：有生成线实测后用实测拟合，之前先填一组初值并标暂定",
+      "scope": "engineering"
+    },
+    {
+      "id": "corridor_min",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "D0",
+      "hint": "路线上走廊的最低净宽。只给有意做窄的地方用；常规走廊按 kit game measure 量到的原版同类空间定目标",
+      "scope": "experience"
+    },
+    {
+      "id": "squeeze_min",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "D0",
+      "hint": "有意做窄的一人通道最低净宽（站立碰撞体宽 32 加余量）",
+      "scope": "experience"
+    },
+    {
+      "id": "route_door_w_min",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "D0",
+      "hint": "路线上门的最低宽度，量原版门定",
+      "scope": "experience"
+    },
+    {
+      "id": "route_door_h_min",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "D0",
+      "hint": "路线上门的最低高度，量原版门定",
+      "scope": "experience"
+    },
+    {
+      "id": "headroom_min",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "D0",
+      "hint": "路线上的最低净高",
+      "scope": "experience"
+    },
+    {
+      "id": "stair_flight_w_min",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "D0",
+      "hint": "楼梯梯段最低宽度，量原版楼梯定",
+      "scope": "experience"
+    },
+    {
+      "id": "block_min_h_u",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "D0",
+      "hint": "幸存者翻不过的封路最低高度，量原版封路定",
+      "scope": "experience"
+    },
+    {
+      "id": "ground_types",
+      "value": null,
+      "unit": "",
+      "status": "暂定",
+      "step": "D0",
+      "hint": "本项目的地面类型清单 [{\"id\", \"name\", \"walkable\": true|false, \"elev_m\", 可选 \"move\": 移速倍率(0~1), 可选 \"hazard\": {\"trigger\": \"trigger_hurt\", \"damage\": 500, \"damagetype\": 16384}}]。例：城市有车行路、铺装、草地、树池、水面；雪山可能是雪、冰、岩石",
+      "scope": "experience"
+    },
+    {
+      "id": "strength_table",
+      "value": null,
+      "unit": "",
+      "status": "暂定",
+      "step": "D5",
+      "hint": "导演脚本尸潮的强度档 {\"small\": {...}, \"medium\": {...}, \"large\": {...}}，每档几波、每波多少只、额外几只特感；没有试玩依据时标暂定，交给用户试玩后调",
+      "scope": "experience"
+    },
+    {
+      "id": "walk_drop_max_u",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "G3",
+      "start": 120,
+      "hint": "kit verify 走路检查：一步最多往下跳多高还算能走（不受伤、能回头的另说）。原版楼梯和台阶都在 step_max 以内，路线上不该靠跳崖前进",
+      "scope": "engineering"
+    },
+    {
+      "id": "walk_corridor_m",
+      "value": null,
+      "unit": "m",
+      "status": "暂定",
+      "step": "G3",
+      "start": 6,
+      "hint": "kit verify 走路检查：设计路线两侧各算多宽是玩家可以走的范围（只在这个范围和建出来的空间里找路，不绕到范围外）",
+      "scope": "engineering"
+    },
+    {
+      "id": "model_overlap_max_u",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "G6",
+      "start": 2,
+      "hint": "kit verify 摆放：两个模型的碰撞体最多互相插进多深",
+      "scope": "engineering"
+    },
+    {
+      "id": "model_brush_intersect_max_u",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "G9",
+      "start": 2,
+      "hint": "kit verify 摆放：模型碰撞体最多插进墙、结构多深",
+      "scope": "engineering"
+    },
+    {
+      "id": "max_ground_slope_pct",
+      "value": null,
+      "unit": "%",
+      "status": "暂定",
+      "step": "D3",
+      "start": 25,
+      "hint": "坡面分区的最大坡度（100 × 竖向高差 / 水平距离）",
+      "scope": "experience"
+    },
+    {
+      "id": "max_route_slope_pct",
+      "value": null,
+      "unit": "%",
+      "status": "暂定",
+      "step": "G3",
+      "start": 15,
+      "hint": "kit verify 地面：主路线经过坡面分区时的最大纵坡",
+      "scope": "experience"
+    },
+    {
+      "id": "ground_slope_tol_m",
+      "value": null,
+      "unit": "m",
+      "status": "暂定",
+      "step": "G3",
+      "start": 0.05,
+      "hint": "kit verify 地面：设计坡面与最终 BSP 采样的最大高度差",
+      "scope": "engineering"
+    },
+    {
+      "id": "ground_snap_tol_u",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "G9",
+      "start": 4,
+      "hint": "kit verify 摆放：落地的模型底面和下面的地面、台面最多差多少（悬空或陷地）",
+      "scope": "engineering"
+    },
+    {
+      "id": "hanging_models",
+      "value": null,
+      "unit": "模型路径通配及挂高声明",
+      "status": "暂定",
+      "step": "G6",
+      "start": [],
+      "hint": "kit verify 摆放：每条写 model（可通配）及 mount（kind 和 bottom_m 或 bottom_range_m，见 G6）；旧字符串仅提示缺挂高声明。仍须紧贴墙、顶棚或已落位支撑模型。",
+      "scope": "engineering"
+    },
+    {
+      "id": "placement_yaw_tol_deg",
+      "value": null,
+      "unit": "度",
+      "status": "暂定",
+      "step": "G6",
+      "start": 5,
+      "hint": "kit verify 朝向：成品正面与设计的 face_deg 最多相差多少度",
+      "scope": "engineering"
+    },
+    {
+      "id": "hang_min_clear_m",
+      "value": null,
+      "unit": "m",
+      "status": "暂定",
+      "step": "G6",
+      "start": 0.15,
+      "hint": "kit verify 挂高：墙挂件的可见底边在连续地面上应至少离地这么高",
+      "scope": "engineering"
+    },
+    {
+      "id": "text_materials",
+      "value": null,
+      "unit": "材质路径通配",
+      "status": "暂定",
+      "step": "G5",
+      "start": [
+        "*sign*",
+        "*text*",
+        "*label*",
+        "*poster*",
+        "*banner*",
+        "*menu*",
+        "*plate*",
+        "*/doors/room_*"
+      ],
+      "hint": "kit verify 文字：哪些材质带文字（查镜像、缩放、贴花大小）。项目按自己的材质命名补",
+      "scope": "engineering"
+    },
+    {
+      "id": "texture_stretch_max",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G5",
+      "start": 0.25,
+      "hint": "kit verify 贴图：一个面上横竖缩放最多差多少",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "model_tris_tiers",
+      "value": null,
+      "unit": "三角面",
+      "status": "暂定",
+      "step": "G5",
+      "start": {
+        "远景级": {
+          "max": 1500
+        },
+        "近景级": {
+          "max": 5000
+        },
+        "地标级": {
+          "max": 10000
+        }
+      },
+      "hint": "kit verify 模型：每档三角面上限；离路线 25 m 以内按最高档，以外按最低档",
+      "scope": "engineering"
+    },
+    {
+      "id": "vehicle_path_tol_u",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "G4",
+      "start": 120,
+      "hint": "kit verify 载具：path_track 链离设计路线每个点最多多远",
+      "scope": "engineering"
+    },
+    {
+      "id": "verify_allow_classes",
+      "value": null,
+      "unit": "类名",
+      "status": "暂定",
+      "step": "G4",
+      "start": [],
+      "hint": "kit verify 原版战役没用过、但项目写了理由要用的实体类型",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "vis_ratio_max",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G3",
+      "start": 0.5,
+      "hint": "kit verify 可见性：每个分区平均看得到的分区比例上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "vrad_patch_max",
+      "value": null,
+      "unit": "个",
+      "status": "暂定",
+      "step": "G7",
+      "start": 600000,
+      "hint": "kit verify 光照：vrad 补丁数上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "light_gap_max_u",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "G7",
+      "start": 1200,
+      "hint": "kit verify 光照：沿路线相邻两个光源的最大间距。G2 沿路线折线每 1/8 间距取一点，每点离最近光源不超过它的一半（references/verify.md 的 G2，只有这一套口径）",
+      "scope": "engineering"
+    },
+    {
+      "id": "event_light_r_u",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "G7",
+      "start": 400,
+      "hint": "kit verify 光照：互动物多远内要有光源",
+      "scope": "engineering"
+    },
+    {
+      "id": "light_fixture_models",
+      "value": null,
+      "unit": "模型路径通配",
+      "status": "暂定",
+      "step": "G7",
+      "start": [],
+      "hint": "kit verify 光照：哪些模型是灯具（空列表时不查有光没灯）",
+      "scope": "engineering"
+    },
+    {
+      "id": "light_fixture_r_u",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "G7",
+      "start": 48,
+      "hint": "kit verify 光照：光源离灯具最多多远",
+      "scope": "engineering"
+    },
+    {
+      "id": "verify_dark_keys",
+      "value": null,
+      "unit": "设计元素 key 前缀",
+      "status": "暂定",
+      "step": "G7",
+      "start": [],
+      "hint": "kit verify 光照：设计本该暗的地方（不查灯距），每条在 manual-checks 写理由",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "door_leaf_fit_tol_u",
+      "value": null,
+      "unit": "u",
+      "status": "暂定",
+      "step": "G9",
+      "start": 4,
+      "hint": "kit verify 门：设计本身就窄的门（squeeze、窗洞）量出的净宽、净高最多比设计小多少",
+      "scope": "engineering"
+    },
+    {
+      "id": "whitebox_materials",
+      "value": null,
+      "unit": "材质路径通配",
+      "status": "暂定",
+      "step": "G5",
+      "start": [
+        "dev/*",
+        "tools/toolsgray*",
+        "tools/toolswhite*"
+      ],
+      "hint": "kit verify 外观（Q1）：哪些材质算白盒。G5 起看得见的面不能用；快速编译也要带外观。项目白盒阶段用了别的材质就补进来",
+      "scope": "engineering"
+    },
+    {
+      "id": "verify_bare_keys",
+      "value": null,
+      "unit": "设计元素 key 前缀",
+      "status": "暂定",
+      "step": "G6",
+      "start": [],
+      "hint": "kit verify 摆件（Q2）：设计本来就空的房间、大厅、设备间（不查有没有模型），每条在 manual-checks 写理由",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "ident_preview_views_max",
+      "value": null,
+      "unit": "个",
+      "status": "暂定",
+      "step": "D6",
+      "start": 12,
+      "hint": "D6 生图对比：每关最多几个视点（站位和朝向尽量接近照片拍摄位置）",
+      "scope": "engineering"
+    },
+    {
+      "id": "ident_preview_diff_max",
+      "value": null,
+      "unit": "条",
+      "status": "暂定",
+      "step": "D6",
+      "start": 5,
+      "hint": "D6 生图对比：每个视点最多列几样“实景一眼能看到、生成图里没有”的东西",
+      "scope": "engineering"
+    },
+    {
+      "id": "ident_preview_range_m",
+      "value": null,
+      "unit": "m",
+      "status": "暂定",
+      "step": "D6",
+      "start": 150,
+      "hint": "kit detail describe 从视点往前取多远的设计内容；kit spec 判外墙从路线上看不看得到也用这个距离",
+      "scope": "engineering"
+    },
+    {
+      "id": "ident_place_tol_m",
+      "value": null,
+      "unit": "m",
+      "status": "暂定",
+      "step": "G3",
+      "start": 2,
+      "hint": "kit ident：材质、模型、实体离要素位置多远以内算落在这一条上",
+      "scope": "engineering"
+    },
+    {
+      "id": "ident_density_tol",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G5",
+      "start": 0.3,
+      "hint": "kit ident：成片要素（树林、草地）范围内的模型疏密和设计 density 最多差多少",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_extent_min_m",
+      "value": null,
+      "unit": "米",
+      "status": "暂定",
+      "step": "D3",
+      "start": 150,
+      "hint": "场地要建到多大：visible_extent 离路线/室外采样点至少这么远，或者由允许的 boundary_kind 连续遮住（缺口 ≤15°）。纯 wall 不算",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "scene_paved_empty_run_m",
+      "value": null,
+      "unit": "米",
+      "status": "暂定",
+      "step": "D3",
+      "start": 40,
+      "hint": "一整片铺装连续多长就必须写标线或车位：空沥青在原版里只靠标线、路缘、停车和贴花撑住",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_vista_share_max",
+      "value": null,
+      "unit": "占 360° 比例",
+      "status": "暂定",
+      "step": "D3",
+      "start": 0.15,
+      "hint": "室外声明敞开（vista）的方位合计上限；每个扇区要有 why 和资料库里的照片",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "scene_vista_sector_max_deg",
+      "value": null,
+      "unit": "度",
+      "status": "暂定",
+      "step": "D3",
+      "start": 60,
+      "hint": "单个 vista 扇区上限",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "scene_vista_photo_tol_deg",
+      "value": null,
+      "unit": "度",
+      "status": "暂定",
+      "step": "D3",
+      "start": 15,
+      "hint": "vista 照片方位与该扇区中心的允许偏差",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_vista_max_count",
+      "value": null,
+      "unit": "块",
+      "status": "暂定",
+      "step": "D3",
+      "start": 4,
+      "hint": "一段开放区最多几块开阔声明。挑真的开阔的写；拆成十几块小块绕总量上限的一律报",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "scene_vista_min_gap_deg",
+      "value": null,
+      "unit": "度",
+      "status": "暂定",
+      "step": "D3",
+      "start": 60,
+      "hint": "开阔声明以外至少留多少度不是开阔地。整圈都声明敞开等于没有边界，往外还是空",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "scene_view_sees_min",
+      "value": null,
+      "unit": "件",
+      "status": "暂定",
+      "step": "D3",
+      "start": 3,
+      "hint": "每个视点至少看到几件登记对象",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "scene_view_types_min",
+      "value": null,
+      "unit": "种",
+      "status": "暂定",
+      "step": "D3",
+      "start": 2,
+      "hint": "每个视点至少几种来源（结构体/景物/地面）",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "scene_view_cover_min",
+      "value": null,
+      "unit": "占 fov 比例",
+      "status": "暂定",
+      "step": "D3",
+      "start": 0.2,
+      "hint": "sees 合计角覆盖占视场比例下限",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "scene_sector_deg",
+      "value": null,
+      "unit": "度",
+      "status": "暂定",
+      "step": "D3",
+      "start": 30,
+      "hint": "扇区宽度（扇区账表与 N3b 共用）",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_view_every_m",
+      "value": null,
+      "unit": "米",
+      "status": "暂定",
+      "step": "D3",
+      "start": 40,
+      "hint": "Kit 沿路线每隔多远生成一个固定视点",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_sector_cover_min",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G6",
+      "start": 0.6,
+      "hint": "每个 30° 扇区累计角覆盖下限（1° 栅格去重后）",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "scene_sector_gap_max_deg",
+      "value": null,
+      "unit": "度",
+      "status": "暂定",
+      "step": "G6",
+      "start": 10,
+      "hint": "扇区里允许的最大单缺口",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "scene_depth_bands_m",
+      "value": null,
+      "unit": "[米]",
+      "status": "暂定",
+      "step": "G6",
+      "start": [
+        25,
+        60,
+        120,
+        150
+      ],
+      "hint": "纵深环带：每个室外采样点在这些距离上取第一命中",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_segment_min_deg",
+      "value": null,
+      "unit": "度",
+      "status": "暂定",
+      "step": "G6",
+      "start": 3,
+      "hint": "每段环带里登记竖物体的角宽下限",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_near_band_min_deg",
+      "value": null,
+      "unit": "度",
+      "status": "暂定",
+      "step": "G6",
+      "start": 10,
+      "hint": "近带（≤60 m）只认建筑与树带：角宽下限",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_near_band_min_h_m",
+      "value": null,
+      "unit": "米",
+      "status": "暂定",
+      "step": "G6",
+      "start": 3.0,
+      "hint": "近带竖物体的实体高下限",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_object_floor_m2",
+      "value": null,
+      "unit": "平方米",
+      "status": "暂定",
+      "step": "D3",
+      "start": 0.25,
+      "hint": "登记对象的绝对最小占地",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_object_floor_h_m",
+      "value": null,
+      "unit": "米",
+      "status": "暂定",
+      "step": "D3",
+      "start": 0.5,
+      "hint": "登记对象的绝对最小高度",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_size_tol",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G6",
+      "start": 0.1,
+      "hint": "实体高度与设计偏差上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_footprint_tol",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G6",
+      "start": 0.15,
+      "hint": "实体占地与设计偏差上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_ray_step_m",
+      "value": null,
+      "unit": "米",
+      "status": "暂定",
+      "step": "G6",
+      "start": 12.5,
+      "hint": "室外采样点网格间距",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_yaw_step_deg",
+      "value": null,
+      "unit": "度",
+      "status": "暂定",
+      "step": "G6",
+      "start": 5,
+      "hint": "采样方位步长（垂直按 5°）",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_shelter_m",
+      "value": null,
+      "unit": "米",
+      "status": "暂定",
+      "step": "G6",
+      "start": 6,
+      "hint": "采样点正上方这么高以内有顶面就算半室外，不采样",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_outdoor_min_samples",
+      "value": null,
+      "unit": "个",
+      "status": "暂定",
+      "step": "G6",
+      "start": 8,
+      "hint": "非纯室内关的室外采样点下限；0 个 = FAIL",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_outdoor_sample_area_m2",
+      "value": null,
+      "unit": "平方米",
+      "status": "暂定",
+      "step": "G6",
+      "start": 2500,
+      "hint": "每这么多室外面积至少一个采样点",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_standable_share_min",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G6",
+      "start": 0.5,
+      "hint": "near/mid 楼每层可站面积占占地比例下限",
+      "scope": "engineering"
+    },
+    {
+      "id": "detail_coverage_min",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G7",
+      "start": 0.3,
+      "hint": "planting/bare 的可见格 detail 覆盖下限",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "detail_grid_m2",
+      "value": null,
+      "unit": "平方米",
+      "status": "暂定",
+      "step": "G7",
+      "start": 4,
+      "hint": "detail 统计栅格",
+      "scope": "engineering"
+    },
+    {
+      "id": "detail_per_cell_min",
+      "value": null,
+      "unit": "个",
+      "status": "暂定",
+      "step": "G7",
+      "start": 3,
+      "hint": "每格可见 detail 下限",
+      "scope": "engineering"
+    },
+    {
+      "id": "detail_grid_cover_paved",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G7",
+      "start": 0.15,
+      "hint": "paved 格的 detail 覆盖下限（裂缝、落叶、污渍）",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "detail_empty_block_m",
+      "value": null,
+      "unit": "米",
+      "status": "暂定",
+      "step": "G7",
+      "start": 25,
+      "hint": "任意这么大见方的区块内不得没有 detail",
+      "scope": "engineering"
+    },
+    {
+      "id": "detail_z_max_m",
+      "value": null,
+      "unit": "米",
+      "status": "暂定",
+      "step": "G7",
+      "start": 3,
+      "hint": "detail 精灵原点离地高度上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "overlay_area_div_m2",
+      "value": null,
+      "unit": "平方米",
+      "status": "暂定",
+      "step": "G7",
+      "start": 400,
+      "hint": "每这么多室外地面至少 1 个 overlay",
+      "scope": "engineering"
+    },
+    {
+      "id": "overlay_beyond_25m",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G7",
+      "start": 0.5,
+      "hint": "至少这么多 overlay 面积在路线 25 m 之外",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "overlay_cell_max",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G7",
+      "start": 0.4,
+      "hint": "单个格子里 overlay 面积占比上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "overlay_material_share",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G7",
+      "start": 0.1,
+      "hint": "≥3 种 overlay 材质各占比例下限",
+      "scope": "engineering"
+    },
+    {
+      "id": "planting_coverage_min",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G7",
+      "start": 0.6,
+      "hint": "planting 冠幅覆盖下限",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "planting_bare_share_max",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G7",
+      "start": 0.25,
+      "hint": "裸地占室外面积上限",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "paved_share_max",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "D3",
+      "start": 0.6,
+      "hint": "铺装占室外面积上限；超了要 hardscape: true + 照片 + why",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "tree_line_transparency",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G6",
+      "start": 0.25,
+      "hint": "树带在 1.5 m 与 5 m 两个高度的透空率下限",
+      "scope": "engineering"
+    },
+    {
+      "id": "tree_line_crown_hit",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G6",
+      "start": 0.5,
+      "hint": "5 m 高度树冠命中率下限",
+      "scope": "engineering"
+    },
+    {
+      "id": "tree_spacing_cap_crown_ratio",
+      "value": null,
+      "unit": "倍冠幅",
+      "status": "暂定",
+      "step": "G6",
+      "start": 1.5,
+      "hint": "树带间距上限 = 这个倍数 × 冠幅",
+      "scope": "engineering"
+    },
+    {
+      "id": "crown_component_share",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G6",
+      "start": 0.8,
+      "hint": "独立冠层数 ≥ count × 这个比例",
+      "scope": "engineering"
+    },
+    {
+      "id": "boundary_opening_hit",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G6",
+      "start": 0.7,
+      "hint": "建筑立面窗列打射线命中非实体（真洞口）的比例下限",
+      "scope": "engineering"
+    },
+    {
+      "id": "boundary_opening_depth_m",
+      "value": null,
+      "unit": "米",
+      "status": "暂定",
+      "step": "G6",
+      "start": 3.0,
+      "hint": "洞口内这么深的立方体里要有朝上的水平面（楼板）",
+      "scope": "engineering"
+    },
+    {
+      "id": "play_object_brushsides_max",
+      "value": null,
+      "unit": "面",
+      "status": "暂定",
+      "step": "G6",
+      "start": 12000,
+      "hint": "单个 play 对象（可进入的楼、地标）brushside 上限。分级只管做法和面数，不豁免：play 也有上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "sky_object_brushsides_max",
+      "value": null,
+      "unit": "面",
+      "status": "暂定",
+      "step": "G6",
+      "start": 12,
+      "hint": "单个 sky 档对象（天空盒里的楼、山）brushside 上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_instances_tol",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G6",
+      "start": 0.2,
+      "hint": "N8：景物写了 count 时，地图里找到的件数最多比设计少这么多",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "far_object_brushsides_max",
+      "value": null,
+      "unit": "面",
+      "status": "暂定",
+      "step": "G6",
+      "start": 12,
+      "hint": "单个 far 对象 brushside 上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "mid_object_brushsides_max",
+      "value": null,
+      "unit": "面",
+      "status": "暂定",
+      "step": "G6",
+      "start": 40,
+      "hint": "单个 mid 对象 brushside 上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "near_object_brushsides_max",
+      "value": null,
+      "unit": "面",
+      "status": "暂定",
+      "step": "G6",
+      "start": 150,
+      "hint": "单个 near 对象 brushside 上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "far_group_brushsides_max",
+      "value": null,
+      "unit": "[米, 面]",
+      "status": "暂定",
+      "step": "G6",
+      "start": [
+        100,
+        240
+      ],
+      "hint": "每 100 m 边界上 far 组总量上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "fence_blocked_max",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G6",
+      "start": 0.8,
+      "hint": "写了“视线能看穿”的栅栏：沿段每 1 m、两种眼高平视穿过去，被实心面挡住的视线比例上限。超过就是拿墙当栅栏",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_view_reach_m",
+      "value": null,
+      "unit": "米",
+      "status": "暂定",
+      "step": "G6",
+      "start": 400,
+      "hint": "N3 视点往外看的最远距离（views[].sees 在这个范围里找）",
+      "scope": "engineering"
+    },
+    {
+      "id": "scene_view_hit_share_min",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G6",
+      "start": 0.4,
+      "hint": "N3：views[].sees 的每一件在它应占的方位里，至少这么多方位的第一命中是它",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "scene_vertical_reach_m",
+      "value": null,
+      "unit": "米",
+      "status": "暂定",
+      "step": "G6",
+      "start": 150,
+      "hint": "N2：撑住视线的登记高物体最远算到多少米（更远的只算远景，不算“这个方向有东西”）",
+      "scope": "engineering"
+    },
+    {
+      "id": "outdoor_site_min_m2",
+      "value": null,
+      "unit": "平方米",
+      "status": "暂定",
+      "step": "G6",
+      "start": 200,
+      "hint": "室外地面达到这么多就要求 sky_camera，且 C7 要求快速档先到 G7",
+      "scope": "engineering"
+    },
+    {
+      "id": "overlay_min_count",
+      "value": null,
+      "unit": "张",
+      "status": "暂定",
+      "step": "G7",
+      "start": 20,
+      "hint": "overlay 数量下限的地板值（实际下限取它和 室外面积 / overlay_area_div_m2 的较大者）",
+      "scope": "engineering"
+    },
+    {
+      "id": "overlay_material_min",
+      "value": null,
+      "unit": "种",
+      "status": "暂定",
+      "step": "G7",
+      "start": 3,
+      "hint": "overlay 至少几种材质",
+      "scope": "engineering"
+    },
+    {
+      "id": "ground_material_mismatch_max",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G7",
+      "start": 0.2,
+      "hint": "地面分区里顶面材质和设计 material 不符的面数比例上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "object_materials_max",
+      "value": null,
+      "unit": "种",
+      "status": "暂定",
+      "step": "G6",
+      "start": {
+        "far": 3,
+        "mid": 6,
+        "near": 12,
+        "play": 12
+      },
+      "hint": "单对象材质数上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "sky_camera_min_scale",
+      "value": null,
+      "unit": "倍",
+      "status": "暂定",
+      "step": "G7",
+      "start": 32,
+      "hint": "有 ≥200 m² 室外地面时，3D 天空盒缩放不得小于这个值。官方 24 张图实测全是 32",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "sky_camera_min_extent_m",
+      "value": null,
+      "unit": "米",
+      "status": "暂定",
+      "step": "G7",
+      "start": 150,
+      "hint": "天空盒覆盖半径下限：天空盒里最远一块几何离 sky_camera 的距离 × 缩放（12 m 的旧值作废）",
+      "scope": "quality_floor"
+    },
+    {
+      "id": "static_prop_tris_max",
+      "value": null,
+      "unit": "三角面",
+      "status": "暂定",
+      "step": "G7",
+      "start": 4500000,
+      "hint": "全关静态道具三角面上限（含原版模型）。官方 24 张图实测 0.82–3.94 M，留一成余量",
+      "scope": "engineering"
+    },
+    {
+      "id": "displacement_tris_max",
+      "value": null,
+      "unit": "三角面",
+      "status": "暂定",
+      "step": "G7",
+      "start": 100000,
+      "hint": "全关位移三角面上限。官方实测 ≤55 k，两倍余量",
+      "scope": "engineering"
+    },
+    {
+      "id": "model_tris_total_max",
+      "value": null,
+      "unit": "三角面",
+      "status": "暂定",
+      "step": "G7",
+      "start": 4500000,
+      "hint": "全关可见模型三角面上限（静态道具 + prop 实体）。官方实测最高约 4 M",
+      "scope": "engineering"
+    },
+    {
+      "id": "scenery_types",
+      "value": null,
+      "unit": "表",
+      "status": "暂定",
+      "step": "D0",
+      "start": {
+        "tree": {
+          "min_h_m": 3.0,
+          "min_area_m2": 1.0
+        },
+        "tree_line": {
+          "min_h_m": 3.0,
+          "min_area_m2": 20.0
+        },
+        "hedge": {
+          "min_h_m": 1.0,
+          "min_area_m2": 2.0
+        },
+        "fence": {
+          "min_h_m": 1.2,
+          "min_area_m2": 4.0
+        },
+        "building_row": {
+          "min_h_m": 3.0,
+          "min_area_m2": 60.0
+        },
+        "terrain": {
+          "min_h_m": 8.0,
+          "min_area_m2": 400.0
+        },
+        "car": {
+          "min_h_m": 1.2,
+          "min_area_m2": 4.0,
+          "tiers": [
+            "play",
+            "near"
+          ]
+        },
+        "parking": {
+          "min_h_m": 0.05,
+          "min_area_m2": 20.0,
+          "tiers": [
+            "play",
+            "near"
+          ]
+        },
+        "clutter": {
+          "min_h_m": 1.0,
+          "min_area_m2": 1.0
+        },
+        "sign": {
+          "min_h_m": 1.0,
+          "min_area_m2": 1.0
+        },
+        "water": {
+          "min_h_m": 0.05,
+          "min_area_m2": 20.0
+        },
+        "bare": {
+          "min_h_m": 0.05,
+          "min_area_m2": 20.0
+        }
+      },
+      "hint": "景物 type 的闭集：type -> {min_h_m, min_area_m2, tiers}。项目可扩，扩展要过 G0 那道审",
+      "scope": "engineering"
+    },
+    {
+      "id": "deliverable_group_tol_max",
+      "step": "D0",
+      "start": 0.25,
+      "value": 0.25,
+      "status": "暂定",
+      "hint": "交付细目表同类复数群组（树林、车阵、路灯列等）允许的最大数量允差比例上限（默认 0.25，即 min_ratio ≥ 0.75）；单体禁止设允差",
+      "scope": "quality_floor"
     }
-   },
-   "hint": "kit verify 模型：每档三角面上限；离路线 25 m 以内按最高档，以外按最低档"
-  },
-  {
-   "id": "vehicle_path_tol_u",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "G4",
-   "start": 120,
-   "hint": "kit verify 载具：path_track 链离设计路线每个点最多多远"
-  },
-  {
-   "id": "verify_allow_classes",
-   "value": null,
-   "unit": "类名",
-   "status": "暂定",
-   "step": "G4",
-   "start": [],
-   "hint": "kit verify 原版战役没用过、但项目写了理由要用的实体类型"
-  },
-  {
-   "id": "vis_ratio_max",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G3",
-   "start": 0.5,
-   "hint": "kit verify 可见性：每个分区平均看得到的分区比例上限"
-  },
-  {
-   "id": "vrad_patch_max",
-   "value": null,
-   "unit": "个",
-   "status": "暂定",
-   "step": "G7",
-   "start": 600000,
-   "hint": "kit verify 光照：vrad 补丁数上限"
-  },
-  {
-   "id": "light_gap_max_u",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "G7",
-   "start": 1200,
-   "hint": "kit verify 光照：沿路线相邻两个光源的最大间距。G2 沿路线折线每 1/8 间距取一点，每点离最近光源不超过它的一半（references/verify.md 的 G2，只有这一套口径）"
-  },
-  {
-   "id": "event_light_r_u",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "G7",
-   "start": 400,
-   "hint": "kit verify 光照：互动物多远内要有光源"
-  },
-  {
-   "id": "light_fixture_models",
-   "value": null,
-   "unit": "模型路径通配",
-   "status": "暂定",
-   "step": "G7",
-   "start": [],
-   "hint": "kit verify 光照：哪些模型是灯具（空列表时不查有光没灯）"
-  },
-  {
-   "id": "light_fixture_r_u",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "G7",
-   "start": 48,
-   "hint": "kit verify 光照：光源离灯具最多多远"
-  },
-  {
-   "id": "verify_dark_keys",
-   "value": null,
-   "unit": "设计元素 key 前缀",
-   "status": "暂定",
-   "step": "G7",
-   "start": [],
-   "hint": "kit verify 光照：设计本该暗的地方（不查灯距），每条在 manual-checks 写理由"
-  },
-  {
-   "id": "door_leaf_fit_tol_u",
-   "value": null,
-   "unit": "u",
-   "status": "暂定",
-   "step": "G9",
-   "start": 4,
-   "hint": "kit verify 门：设计本身就窄的门（squeeze、窗洞）量出的净宽、净高最多比设计小多少"
-  },
-  {
-   "id": "whitebox_materials",
-   "value": null,
-   "unit": "材质路径通配",
-   "status": "暂定",
-   "step": "G5",
-   "start": [
-    "dev/*",
-    "tools/toolsgray*",
-    "tools/toolswhite*"
-   ],
-   "hint": "kit verify 外观（Q1）：哪些材质算白盒。G5 起看得见的面不能用；快速编译也要带外观。项目白盒阶段用了别的材质就补进来"
-  },
-  {
-   "id": "verify_bare_keys",
-   "value": null,
-   "unit": "设计元素 key 前缀",
-   "status": "暂定",
-   "step": "G6",
-   "start": [],
-   "hint": "kit verify 摆件（Q2）：设计本来就空的房间、大厅、设备间（不查有没有模型），每条在 manual-checks 写理由"
-  },
-  {
-   "id": "ident_preview_views_max",
-   "value": null,
-   "unit": "个",
-   "status": "暂定",
-   "step": "D6",
-   "start": 12,
-   "hint": "D6 生图对比：每关最多几个视点（站位和朝向尽量接近照片拍摄位置）"
-  },
-  {
-   "id": "ident_preview_diff_max",
-   "value": null,
-   "unit": "条",
-   "status": "暂定",
-   "step": "D6",
-   "start": 5,
-   "hint": "D6 生图对比：每个视点最多列几样“实景一眼能看到、生成图里没有”的东西"
-  },
-  {
-   "id": "ident_preview_range_m",
-   "value": null,
-   "unit": "m",
-   "status": "暂定",
-   "step": "D6",
-   "start": 150,
-   "hint": "kit detail describe 从视点往前取多远的设计内容；kit spec 判外墙从路线上看不看得到也用这个距离"
-  },
-  {
-   "id": "ident_place_tol_m",
-   "value": null,
-   "unit": "m",
-   "status": "暂定",
-   "step": "G3",
-   "start": 2,
-   "hint": "kit ident：材质、模型、实体离要素位置多远以内算落在这一条上"
-  },
-  {
-   "id": "ident_density_tol",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G5",
-   "start": 0.3,
-   "hint": "kit ident：成片要素（树林、草地）范围内的模型疏密和设计 density 最多差多少"
-  },
-  {
-   "id": "scene_extent_min_m",
-   "value": null,
-   "unit": "米",
-   "status": "暂定",
-   "step": "D3",
-   "start": 150,
-   "hint": "场地要建到多大：visible_extent 离路线/室外采样点至少这么远，或者由允许的 boundary_kind 连续遮住（缺口 ≤15°）。纯 wall 不算"
-  },
-  {
-   "id": "scene_paved_empty_run_m",
-   "value": null,
-   "unit": "米",
-   "status": "暂定",
-   "step": "D3",
-   "start": 40,
-   "hint": "一整片铺装连续多长就必须写标线或车位：空沥青在原版里只靠标线、路缘、停车和贴花撑住"
-  },
-  {
-   "id": "scene_vista_share_max",
-   "value": null,
-   "unit": "占 360° 比例",
-   "status": "暂定",
-   "step": "D3",
-   "start": 0.15,
-   "hint": "室外声明敞开（vista）的方位合计上限；每个扇区要有 why 和资料库里的照片"
-  },
-  {
-   "id": "scene_vista_sector_max_deg",
-   "value": null,
-   "unit": "度",
-   "status": "暂定",
-   "step": "D3",
-   "start": 60,
-   "hint": "单个 vista 扇区上限"
-  },
-  {
-   "id": "scene_vista_photo_tol_deg",
-   "value": null,
-   "unit": "度",
-   "status": "暂定",
-   "step": "D3",
-   "start": 15,
-   "hint": "vista 照片方位与该扇区中心的允许偏差"
-  },
-  {
-   "id": "scene_vista_max_count",
-   "value": null,
-   "unit": "块",
-   "status": "暂定",
-   "step": "D3",
-   "start": 4,
-   "hint": "一段开放区最多几块开阔声明。挑真的开阔的写；拆成十几块小块绕总量上限的一律报"
-  },
-  {
-   "id": "scene_vista_min_gap_deg",
-   "value": null,
-   "unit": "度",
-   "status": "暂定",
-   "step": "D3",
-   "start": 60,
-   "hint": "开阔声明以外至少留多少度不是开阔地。整圈都声明敞开等于没有边界，往外还是空"
-  },
-  {
-   "id": "scene_view_sees_min",
-   "value": null,
-   "unit": "件",
-   "status": "暂定",
-   "step": "D3",
-   "start": 3,
-   "hint": "每个视点至少看到几件登记对象"
-  },
-  {
-   "id": "scene_view_types_min",
-   "value": null,
-   "unit": "种",
-   "status": "暂定",
-   "step": "D3",
-   "start": 2,
-   "hint": "每个视点至少几种来源（结构体/景物/地面）"
-  },
-  {
-   "id": "scene_view_cover_min",
-   "value": null,
-   "unit": "占 fov 比例",
-   "status": "暂定",
-   "step": "D3",
-   "start": 0.2,
-   "hint": "sees 合计角覆盖占视场比例下限"
-  },
-  {
-   "id": "scene_sector_deg",
-   "value": null,
-   "unit": "度",
-   "status": "暂定",
-   "step": "D3",
-   "start": 30,
-   "hint": "扇区宽度（扇区账表与 N3b 共用）"
-  },
-  {
-   "id": "scene_view_every_m",
-   "value": null,
-   "unit": "米",
-   "status": "暂定",
-   "step": "D3",
-   "start": 40,
-   "hint": "Kit 沿路线每隔多远生成一个固定视点"
-  },
-  {
-   "id": "scene_sector_cover_min",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G6",
-   "start": 0.6,
-   "hint": "每个 30° 扇区累计角覆盖下限（1° 栅格去重后）"
-  },
-  {
-   "id": "scene_sector_gap_max_deg",
-   "value": null,
-   "unit": "度",
-   "status": "暂定",
-   "step": "G6",
-   "start": 10,
-   "hint": "扇区里允许的最大单缺口"
-  },
-  {
-   "id": "scene_depth_bands_m",
-   "value": null,
-   "unit": "[米]",
-   "status": "暂定",
-   "step": "G6",
-   "start": [
-    25,
-    60,
-    120,
-    150
-   ],
-   "hint": "纵深环带：每个室外采样点在这些距离上取第一命中"
-  },
-  {
-   "id": "scene_segment_min_deg",
-   "value": null,
-   "unit": "度",
-   "status": "暂定",
-   "step": "G6",
-   "start": 3,
-   "hint": "每段环带里登记竖物体的角宽下限"
-  },
-  {
-   "id": "scene_near_band_min_deg",
-   "value": null,
-   "unit": "度",
-   "status": "暂定",
-   "step": "G6",
-   "start": 10,
-   "hint": "近带（≤60 m）只认建筑与树带：角宽下限"
-  },
-  {
-   "id": "scene_near_band_min_h_m",
-   "value": null,
-   "unit": "米",
-   "status": "暂定",
-   "step": "G6",
-   "start": 3.0,
-   "hint": "近带竖物体的实体高下限"
-  },
-  {
-   "id": "scene_object_floor_m2",
-   "value": null,
-   "unit": "平方米",
-   "status": "暂定",
-   "step": "D3",
-   "start": 0.25,
-   "hint": "登记对象的绝对最小占地"
-  },
-  {
-   "id": "scene_object_floor_h_m",
-   "value": null,
-   "unit": "米",
-   "status": "暂定",
-   "step": "D3",
-   "start": 0.5,
-   "hint": "登记对象的绝对最小高度"
-  },
-  {
-   "id": "scene_size_tol",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G6",
-   "start": 0.1,
-   "hint": "实体高度与设计偏差上限"
-  },
-  {
-   "id": "scene_footprint_tol",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G6",
-   "start": 0.15,
-   "hint": "实体占地与设计偏差上限"
-  },
-  {
-   "id": "scene_ray_step_m",
-   "value": null,
-   "unit": "米",
-   "status": "暂定",
-   "step": "G6",
-   "start": 12.5,
-   "hint": "室外采样点网格间距"
-  },
-  {
-   "id": "scene_yaw_step_deg",
-   "value": null,
-   "unit": "度",
-   "status": "暂定",
-   "step": "G6",
-   "start": 5,
-   "hint": "采样方位步长（垂直按 5°）"
-  },
-  {
-   "id": "scene_shelter_m",
-   "value": null,
-   "unit": "米",
-   "status": "暂定",
-   "step": "G6",
-   "start": 6,
-   "hint": "采样点正上方这么高以内有顶面就算半室外，不采样"
-  },
-  {
-   "id": "scene_outdoor_min_samples",
-   "value": null,
-   "unit": "个",
-   "status": "暂定",
-   "step": "G6",
-   "start": 8,
-   "hint": "非纯室内关的室外采样点下限；0 个 = FAIL"
-  },
-  {
-   "id": "scene_outdoor_sample_area_m2",
-   "value": null,
-   "unit": "平方米",
-   "status": "暂定",
-   "step": "G6",
-   "start": 2500,
-   "hint": "每这么多室外面积至少一个采样点"
-  },
-  {
-   "id": "scene_standable_share_min",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G6",
-   "start": 0.5,
-   "hint": "near/mid 楼每层可站面积占占地比例下限"
-  },
-  {
-   "id": "detail_coverage_min",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G7",
-   "start": 0.3,
-   "hint": "planting/bare 的可见格 detail 覆盖下限"
-  },
-  {
-   "id": "detail_grid_m2",
-   "value": null,
-   "unit": "平方米",
-   "status": "暂定",
-   "step": "G7",
-   "start": 4,
-   "hint": "detail 统计栅格"
-  },
-  {
-   "id": "detail_per_cell_min",
-   "value": null,
-   "unit": "个",
-   "status": "暂定",
-   "step": "G7",
-   "start": 3,
-   "hint": "每格可见 detail 下限"
-  },
-  {
-   "id": "detail_grid_cover_paved",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G7",
-   "start": 0.15,
-   "hint": "paved 格的 detail 覆盖下限（裂缝、落叶、污渍）"
-  },
-  {
-   "id": "detail_empty_block_m",
-   "value": null,
-   "unit": "米",
-   "status": "暂定",
-   "step": "G7",
-   "start": 25,
-   "hint": "任意这么大见方的区块内不得没有 detail"
-  },
-  {
-   "id": "detail_z_max_m",
-   "value": null,
-   "unit": "米",
-   "status": "暂定",
-   "step": "G7",
-   "start": 3,
-   "hint": "detail 精灵原点离地高度上限"
-  },
-  {
-   "id": "overlay_area_div_m2",
-   "value": null,
-   "unit": "平方米",
-   "status": "暂定",
-   "step": "G7",
-   "start": 400,
-   "hint": "每这么多室外地面至少 1 个 overlay"
-  },
-  {
-   "id": "overlay_beyond_25m",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G7",
-   "start": 0.5,
-   "hint": "至少这么多 overlay 面积在路线 25 m 之外"
-  },
-  {
-   "id": "overlay_cell_max",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G7",
-   "start": 0.4,
-   "hint": "单个格子里 overlay 面积占比上限"
-  },
-  {
-   "id": "overlay_material_share",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G7",
-   "start": 0.1,
-   "hint": "≥3 种 overlay 材质各占比例下限"
-  },
-  {
-   "id": "planting_coverage_min",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G7",
-   "start": 0.6,
-   "hint": "planting 冠幅覆盖下限"
-  },
-  {
-   "id": "planting_bare_share_max",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G7",
-   "start": 0.25,
-   "hint": "裸地占室外面积上限"
-  },
-  {
-   "id": "paved_share_max",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "D3",
-   "start": 0.6,
-   "hint": "铺装占室外面积上限；超了要 hardscape: true + 照片 + why"
-  },
-  {
-   "id": "tree_line_transparency",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G6",
-   "start": 0.25,
-   "hint": "树带在 1.5 m 与 5 m 两个高度的透空率下限"
-  },
-  {
-   "id": "tree_line_crown_hit",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G6",
-   "start": 0.5,
-   "hint": "5 m 高度树冠命中率下限"
-  },
-  {
-   "id": "tree_spacing_cap_crown_ratio",
-   "value": null,
-   "unit": "倍冠幅",
-   "status": "暂定",
-   "step": "G6",
-   "start": 1.5,
-   "hint": "树带间距上限 = 这个倍数 × 冠幅"
-  },
-  {
-   "id": "crown_component_share",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G6",
-   "start": 0.8,
-   "hint": "独立冠层数 ≥ count × 这个比例"
-  },
-  {
-   "id": "boundary_opening_hit",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G6",
-   "start": 0.7,
-   "hint": "建筑立面窗列打射线命中非实体（真洞口）的比例下限"
-  },
-  {
-   "id": "boundary_opening_depth_m",
-   "value": null,
-   "unit": "米",
-   "status": "暂定",
-   "step": "G6",
-   "start": 3.0,
-   "hint": "洞口内这么深的立方体里要有朝上的水平面（楼板）"
-  },
-  {
-   "id": "play_object_brushsides_max",
-   "value": null,
-   "unit": "面",
-   "status": "暂定",
-   "step": "G6",
-   "start": 12000,
-   "hint": "单个 play 对象（可进入的楼、地标）brushside 上限。分级只管做法和面数，不豁免：play 也有上限"
-  },
-  {
-   "id": "sky_object_brushsides_max",
-   "value": null,
-   "unit": "面",
-   "status": "暂定",
-   "step": "G6",
-   "start": 12,
-   "hint": "单个 sky 档对象（天空盒里的楼、山）brushside 上限"
-  },
-  {
-   "id": "scene_instances_tol",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G6",
-   "start": 0.2,
-   "hint": "N8：景物写了 count 时，地图里找到的件数最多比设计少这么多"
-  },
-  {
-   "id": "far_object_brushsides_max",
-   "value": null,
-   "unit": "面",
-   "status": "暂定",
-   "step": "G6",
-   "start": 12,
-   "hint": "单个 far 对象 brushside 上限"
-  },
-  {
-   "id": "mid_object_brushsides_max",
-   "value": null,
-   "unit": "面",
-   "status": "暂定",
-   "step": "G6",
-   "start": 40,
-   "hint": "单个 mid 对象 brushside 上限"
-  },
-  {
-   "id": "near_object_brushsides_max",
-   "value": null,
-   "unit": "面",
-   "status": "暂定",
-   "step": "G6",
-   "start": 150,
-   "hint": "单个 near 对象 brushside 上限"
-  },
-  {
-   "id": "far_group_brushsides_max",
-   "value": null,
-   "unit": "[米, 面]",
-   "status": "暂定",
-   "step": "G6",
-   "start": [
-    100,
-    240
-   ],
-   "hint": "每 100 m 边界上 far 组总量上限"
-  },
-  {
-   "id": "fence_blocked_max",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G6",
-   "start": 0.8,
-   "hint": "写了“视线能看穿”的栅栏：沿段每 1 m、两种眼高平视穿过去，被实心面挡住的视线比例上限。超过就是拿墙当栅栏"
-  },
-  {
-   "id": "scene_view_reach_m",
-   "value": null,
-   "unit": "米",
-   "status": "暂定",
-   "step": "G6",
-   "start": 400,
-   "hint": "N3 视点往外看的最远距离（views[].sees 在这个范围里找）"
-  },
-  {
-   "id": "scene_view_hit_share_min",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G6",
-   "start": 0.4,
-   "hint": "N3：views[].sees 的每一件在它应占的方位里，至少这么多方位的第一命中是它"
-  },
-  {
-   "id": "scene_vertical_reach_m",
-   "value": null,
-   "unit": "米",
-   "status": "暂定",
-   "step": "G6",
-   "start": 150,
-   "hint": "N2：撑住视线的登记高物体最远算到多少米（更远的只算远景，不算“这个方向有东西”）"
-  },
-  {
-   "id": "outdoor_site_min_m2",
-   "value": null,
-   "unit": "平方米",
-   "status": "暂定",
-   "step": "G6",
-   "start": 200,
-   "hint": "室外地面达到这么多就要求 sky_camera，且 C7 要求快速档先到 G7"
-  },
-  {
-   "id": "overlay_min_count",
-   "value": null,
-   "unit": "张",
-   "status": "暂定",
-   "step": "G7",
-   "start": 20,
-   "hint": "overlay 数量下限的地板值（实际下限取它和 室外面积 / overlay_area_div_m2 的较大者）"
-  },
-  {
-   "id": "overlay_material_min",
-   "value": null,
-   "unit": "种",
-   "status": "暂定",
-   "step": "G7",
-   "start": 3,
-   "hint": "overlay 至少几种材质"
-  },
-  {
-   "id": "ground_material_mismatch_max",
-   "value": null,
-   "unit": "比例",
-   "status": "暂定",
-   "step": "G7",
-   "start": 0.2,
-   "hint": "地面分区里顶面材质和设计 material 不符的面数比例上限"
-  },
-  {
-   "id": "object_materials_max",
-   "value": null,
-   "unit": "种",
-   "status": "暂定",
-   "step": "G6",
-   "start": {
-    "far": 3,
-    "mid": 6,
-    "near": 12,
-    "play": 12
-   },
-   "hint": "单对象材质数上限"
-  },
-  {
-   "id": "sky_camera_min_scale",
-   "value": null,
-   "unit": "倍",
-   "status": "暂定",
-   "step": "G7",
-   "start": 32,
-   "hint": "有 ≥200 m² 室外地面时，3D 天空盒缩放不得小于这个值。官方 24 张图实测全是 32"
-  },
-  {
-   "id": "sky_camera_min_extent_m",
-   "value": null,
-   "unit": "米",
-   "status": "暂定",
-   "step": "G7",
-   "start": 150,
-   "hint": "天空盒覆盖半径下限：天空盒里最远一块几何离 sky_camera 的距离 × 缩放（12 m 的旧值作废）"
-  },
-  {
-   "id": "static_prop_tris_max",
-   "value": null,
-   "unit": "三角面",
-   "status": "暂定",
-   "step": "G7",
-   "start": 4500000,
-   "hint": "全关静态道具三角面上限（含原版模型）。官方 24 张图实测 0.82–3.94 M，留一成余量"
-  },
-  {
-   "id": "displacement_tris_max",
-   "value": null,
-   "unit": "三角面",
-   "status": "暂定",
-   "step": "G7",
-   "start": 100000,
-   "hint": "全关位移三角面上限。官方实测 ≤55 k，两倍余量"
-  },
-  {
-   "id": "model_tris_total_max",
-   "value": null,
-   "unit": "三角面",
-   "status": "暂定",
-   "step": "G7",
-   "start": 4500000,
-   "hint": "全关可见模型三角面上限（静态道具 + prop 实体）。官方实测最高约 4 M"
-  },
-  {
-   "id": "scenery_types",
-   "value": null,
-   "unit": "表",
-   "status": "暂定",
-   "step": "D0",
-   "start": {
-    "tree": {
-     "min_h_m": 3.0,
-     "min_area_m2": 1.0
-    },
-    "tree_line": {
-     "min_h_m": 3.0,
-     "min_area_m2": 20.0
-    },
-    "hedge": {
-     "min_h_m": 1.0,
-     "min_area_m2": 2.0
-    },
-    "fence": {
-     "min_h_m": 1.2,
-     "min_area_m2": 4.0
-    },
-    "building_row": {
-     "min_h_m": 3.0,
-     "min_area_m2": 60.0
-    },
-    "terrain": {
-     "min_h_m": 8.0,
-     "min_area_m2": 400.0
-    },
-    "car": {
-     "min_h_m": 1.2,
-     "min_area_m2": 4.0,
-     "tiers": [
-      "play",
-      "near"
-     ]
-    },
-    "parking": {
-     "min_h_m": 0.05,
-     "min_area_m2": 20.0,
-     "tiers": [
-      "play",
-      "near"
-     ]
-    },
-    "clutter": {
-     "min_h_m": 1.0,
-     "min_area_m2": 1.0
-    },
-    "sign": {
-     "min_h_m": 1.0,
-     "min_area_m2": 1.0
-    },
-    "water": {
-     "min_h_m": 0.05,
-     "min_area_m2": 20.0
-    },
-    "bare": {
-     "min_h_m": 0.05,
-     "min_area_m2": 20.0
-    }
-   },
-   "hint": "景物 type 的闭集：type -> {min_h_m, min_area_m2, tiers}。项目可扩，扩展要过 G0 那道审"
-  },
-  {
-   "id": "deliverable_group_tol_max",
-   "step": "D0",
-   "start": 0.25,
-   "value": 0.25,
-   "status": "暂定",
-   "hint": "交付细目表同类复数群组（树林、车阵、路灯列等）允许的最大数量允差比例上限（默认 0.25，即 min_ratio ≥ 0.75）；单体禁止设允差"
-  }
- ]
+  ]
 }
