@@ -770,7 +770,73 @@ def test_u15_real_bsp_sky3d() -> int:
     return bad[0]
 
 
+def test_u16_n3_ground_and_area_ref() -> int:
+    """KIT-U16: duplicate ground IDs across areas resolve to view's own area; ground uses FOV wedge + downward rays;
+    flat ground below eye level never falsely blocks a building on horizontal sightline."""
+    import scenery
+    import selftest
+    import vdesign
+    import vmap
+    import vsamples
+    from types import SimpleNamespace
+
+    g = selftest.game_dir()
+    if not g or not (Path(g) / "bin" / "vbsp.exe").exists():
+        print("NOTE KIT-U16：本机无 vbsp，跳过真实 BSP 测例")
+        return 0
+    bad = [0]
+    tmp, proj = selftest.fresh()
+    try:
+        selftest.chain(proj)
+        selftest.chain(proj)
+        def add_bldg(m):
+            # Large building in clear east yard x=[1000..1180] u, y=[420..620] u, z=[0..180] u, visible from x=600,y=520 looking east (yaw=0)
+            m.box((1000, 420, 0), (1180, 620, 180), mat="brick/brick_ext_07")
+        bsp = vsamples.build(proj, "u16_n3", add_bldg, Path(g) / "bin" / "vbsp.exe", Path(g))
+        md = vmap.MapData(bsp)
+        U = scenery.U
+        # Two areas both define ground:G_road; view sits in area_b looking east at area_b's G_road and the building
+        spec = {
+            "level": 1,
+            "layout": {"origin_m": [0.0, 0.0]},
+            "structures": [],
+            "areas": [
+                {"id": "area_a", "data": {
+                    "ground": [{"id": "G_road", "surface": "paved", "elev_m": 0.0, "polys": [[[-80, -80], [-40, -80], [-40, -40], [-80, -40]]]}],
+                    "structures": [], "scenery": [], "views": [],
+                }},
+                {"id": "area_b", "data": {
+                    "ground": [{"id": "G_road", "surface": "paved", "elev_m": 0.0, "polys": [[[0, 0], [38, 0], [38, 19], [0, 19]]]}],
+                    "structures": [{"outline": "way/1", "name": "东楼", "grade": "外立面", "height_m": 4.5,
+                                    "footprint_m": [[1000 / U, 420 / U], [1180 / U, 420 / U], [1180 / U, 620 / U], [1000 / U, 620 / U]]}],
+                    "scenery": [],
+                    "views": [{"id": "v_east", "at": [820 / U, 520 / U], "yaw_deg": 0.0, "fov_deg": 90.0,
+                               "sees": ["ground:G_road", "structure:way/1"]}],
+                }},
+            ],
+        }
+        design = vdesign.Design(spec, [])
+        reg = scenery.registry(design)
+        tris = scenery.Tris(md, reg)
+        idx = scenery.Index(tris)
+        import numpy as np
+        occl = np.flatnonzero(tris.hitmask)
+        fails = []
+        class Rep:
+            notes = []
+            def add(self, cid, msg, *a, **kw):
+                if kw.get("severity", "FAIL") == "FAIL":
+                    fails.append((cid, msg))
+        dec = {"scene_view_reach_m": 150.0, "scene_view_hit_share_min": 0.1}
+        scenery._views(SimpleNamespace(level=1, spec=spec, dec=lambda k: dec[k], rep=Rep()), Rep(), tris, idx, occl, reg, design, dec)
+        _expect(bad, "KIT-U16 真实 BSP：同名地面命中本段开放区、俯角测地通过且平地不误挡东楼",
+                not fails, fails)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
-            + test_u14_real_bsp_deliverables() + test_u15_real_bsp_sky3d())
+            + test_u14_real_bsp_deliverables() + test_u15_real_bsp_sky3d() + test_u16_n3_ground_and_area_ref())

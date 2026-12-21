@@ -1098,6 +1098,7 @@ def _registry_design(design):
                 out.append({"id": f"scenery:{sc.get('id')}", "kind": "scenery", "type": sc.get("type"), "poly": p,
                             "z0": -2.0, "z1": h, "tier": sc.get("tier"), "count": int(sc.get("count") or 1),
                             "place": sc_place,
+                            "area_id": a["id"],
                             "boundary_kind": sc.get("boundary_kind"), "material": sc.get("material"),
                             "group_tol": sc.get("group_tol"),
                             "declared_h": height_of(sc) or None, "declared_area": p.area})
@@ -1108,6 +1109,7 @@ def _registry_design(design):
             # 地面的高度带要有界：不然广场中间一个灰盒子会被算成“地面”，N6 的材质对账也永远对不上。
             z = float(g.get("elev_m") or 0)
             out.append({"id": f"ground:{g.get('id')}", "kind": "ground", "poly": p, "z0": z - 0.5, "z1": z + 3.0,
+                        "area_id": a["id"],
                         "surface": canon_surface(g.get("surface")), "material": g.get("material"), "detail": g.get("detail"),
                         "declared_area": p.area})
     return out
@@ -1917,7 +1919,10 @@ def _views(c, rep, tris, idx, occl, reg, design, dec):
     """N3：设计写的视点要成立；被挡住时区分是设计写错还是生成线没建。"""
     import numpy as np
     reach_u = float(val(dec, "scene_view_reach_m")) * U
+    reach_m = reach_u / U
+    hit_share_min = float(val(dec, "scene_view_hit_share_min"))
     for a in design.areas.values():
+        aid = a["id"]
         data = a["data"]
         for v in data.get("views") or []:
             at, fov = v.get("at"), v.get("fov_deg")
@@ -1927,11 +1932,77 @@ def _views(c, rep, tris, idx, occl, reg, design, dec):
             atm = _shift_xy(design, at[0], at[1])
             yaw = float(v.get("yaw_deg") or 0)
             half = float(fov) / 2
-            d, hit = cast(tris, np.intersect1d(idx.near(p[0], p[1], reach_u), occl), p, reach_u)
+            near_occl = np.intersect1d(idx.near(p[0], p[1], reach_u), occl)
+            # Horizontal sightline toward structures/scenery: flat ground tops well below eye level cannot block a building
+            if len(near_occl):
+                flat_below = np.array([tris.kind[j] == "face" and abs(tris.nz[j]) > 0.7 and tris.ctr[j, 2] < p[2] - 8.0 for j in near_occl], bool)
+                horiz_occl = near_occl[~flat_below]
+            else:
+                horiz_occl = near_occl
+            d, hit = cast(tris, horiz_occl, p, reach_u)
+            # Solid triangles near eye for true 3D line-of-sight checks (ground & upper-story building visibility)
+            solid_near = near_occl[np.array([tris.kind[j] in ("face", "model") for j in near_occl], bool)] if len(near_occl) else np.zeros(0, np.int64)
+            ground_tris = near_occl[np.array([tris.kind[j] == "face" and abs(tris.nz[j]) > 0.5 for j in near_occl], bool)] if len(near_occl) else np.zeros(0, np.int64)
             for ref in v.get("sees") or []:
                 kind, _, name = str(ref).partition(":")
-                o = next((r for r in reg if r["id"] == f"{kind}:{name}"), None)
+                # Prefer the target belonging to the view's own area when multiple areas share ground/scenery names (e.g. G_road)
+                o = next((r for r in reg if r["id"] == f"{kind}:{name}" and r.get("area_id") == aid), None)
+                if o is None:
+                    o = next((r for r in reg if r["id"] == f"{kind}:{name}"), None)
                 if o is None or o["poly"].is_empty:
+                    continue
+                if o["kind"] == "ground":
+                    # Ground is a low surface around/ahead of eye: check FOV wedge intersection + true 3D sightlines
+                    # to sampled points on the ground polygon (avoids nearby paving masking road behind it in 1D cast).
+                    wedge_pts = [atm]
+                    n_arc = max(8, int(math.ceil((half + 5) * 2 / 5.0)))
+                    for k_arc in range(n_arc + 1):
+                        ang_d = yaw - (half + 5) + (2 * (half + 5)) * (k_arc / n_arc)
+                        rad = math.radians(ang_d)
+                        wedge_pts.append((atm[0] + math.cos(rad) * reach_m, atm[1] + math.sin(rad) * reach_m))
+                    wedge = Polygon(wedge_pts)
+                    in_fov = o["poly"].intersection(wedge)
+                    if in_fov.is_empty or in_fov.area < 1.0:
+                        q = o["poly"].centroid
+                        az = math.degrees(math.atan2(q.y - atm[1], q.x - atm[0])) % 360
+                        rep.add("N3", f"视点 {v.get('id')} 的 {ref} 不在 fov 里（方位 {az:.0f}°，朝向 {yaw:g}°）",
+                                "fov 里看不到的东西不能算“这里应该看到”。", "改 yaw 或 fov，或者把它从 sees 里去掉。")
+                        continue
+                    gz = (o["z0"] + 0.5) * U
+                    sample_pts = []
+                    for a_off in np.linspace(-half, half, 9):
+                        rad = math.radians(yaw + float(a_off))
+                        for dist_m in (3.0, 7.0, 14.0, 24.0, 36.0):
+                            sx, sy = atm[0] + math.cos(rad) * dist_m, atm[1] + math.sin(rad) * dist_m
+                            if o["poly"].contains(Point(sx, sy)):
+                                sample_pts.append((sx * U, sy * U, gz))
+                                break
+                    if not sample_pts:
+                        rp = in_fov.representative_point()
+                        sample_pts.append((rp.x * U, rp.y * U, gz))
+                    g_got = 0
+                    for tx, ty, tz in sample_pts:
+                        vec = np.array([tx - p[0], ty - p[1], tz - p[2]], float)
+                        dist_t = float(np.linalg.norm(vec))
+                        if dist_t < 1.0:
+                            g_got += 1
+                            continue
+                        u_dir = vec / dist_t
+                        # Cast through the target ground elevation: first hit must be a built ground face near target height
+                        d_hit, k_hit = _ray(tris, solid_near, p, u_dir, dist_t + 32.0)
+                        if k_hit >= 0 and tris.kind[k_hit] == "face" and abs(tris.nz[k_hit]) > 0.5:
+                            hit_pt = p + u_dir * d_hit
+                            if o["z0"] - 0.8 <= hit_pt[2] / U <= o["z1"] + 0.8 and o["poly"].buffer(1.0).contains(Point(hit_pt[0] / U, hit_pt[1] / U)):
+                                g_got += 1
+                        elif k_hit < 0 and len(ground_tris):
+                            # Ray missed sloped surface height slightly: confirm built ground exists directly below (tx, ty)
+                            d_dn, k_dn = _ray(tris, ground_tris, np.array([tx, ty, p[2]], float), np.array([0.0, 0.0, -1.0]), max(128.0, abs(p[2] - tz) + 128.0))
+                            if k_dn >= 0:
+                                g_got += 1
+                    if g_got / len(sample_pts) < hit_share_min:
+                        rep.add("N3", f"视点 {v.get('id')} 的 {ref} 在俯视视锥内未检测到可见地面（可见 {g_got}/{len(sample_pts)}）",
+                                "账上有、几何里没有或被遮挡：视点前方应看得到该地面分区。",
+                                "按设计建出该地面分区，或清理视点前方遮挡。", extra={"ref": ref})
                     continue
                 q = o["poly"].centroid
                 az = math.degrees(math.atan2(q.y - atm[1], q.x - atm[0])) % 360
@@ -1954,8 +2025,39 @@ def _views(c, rep, tris, idx, occl, reg, design, dec):
                     if j >= 0 and _owner_at(tris, reg, j) is o:
                         got += 1
                 share = got / len(inside)
-                if share >= float(val(dec, "scene_view_hit_share_min")):
+                if share >= hit_share_min:
                     continue
+                # True 3D upper-elevation sightline check for tall buildings/trees standing above low foreground hedges/fences
+                eye_z_m = p[2] / U
+                if len(solid_near) and o["z1"] > eye_z_m + 1.5:
+                    target_z_u = min(o["z1"] - 0.8, max(eye_z_m + 2.5, o["z1"] * 0.65)) * U
+                    cands_xy = [(q.x, q.y)]
+                    try:
+                        bcoords = list(o["poly"].exterior.coords)
+                        step_b = max(1, len(bcoords) // 8)
+                        cands_xy += [(bcoords[k][0], bcoords[k][1]) for k in range(0, len(bcoords), step_b)][:8]
+                    except Exception:
+                        pass
+                    up_ok, up_tot = 0, 0
+                    for cx, cy in cands_xy:
+                        az_c = math.degrees(math.atan2(cy - atm[1], cx - atm[0])) % 360
+                        if abs((az_c - yaw + 180) % 360 - 180) > half + 5:
+                            continue
+                        vec = np.array([cx * U - p[0], cy * U - p[1], target_z_u - p[2]], float)
+                        dist_t = float(np.linalg.norm(vec))
+                        if dist_t < 16.0 or dist_t > reach_u:
+                            continue
+                        pitch_deg = math.degrees(math.asin(max(-1.0, min(1.0, vec[2] / dist_t))))
+                        if pitch_deg > 35.0:
+                            continue
+                        up_tot += 1
+                        d_hit, k_hit = _ray(tris, solid_near, p, vec / dist_t, reach_u)
+                        if k_hit >= 0:
+                            ho = _owner_at(tris, reg, int(k_hit))
+                            if ho is o or (ho is not None and ho["id"] == o["id"]):
+                                up_ok += 1
+                    if up_tot and (up_ok / up_tot) >= hit_share_min:
+                        continue
                 blocked, blockers = None, []
                 for i in inside:
                     j = int(hit[i])
