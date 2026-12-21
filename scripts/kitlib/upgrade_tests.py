@@ -672,6 +672,44 @@ def test_u10_u11_production_chain() -> int:
     return bad[0]
 
 
+def test_u14_real_bsp_deliverables() -> int:
+    """KIT-U14: verify deliverables._bsp_visible_face_points and _bsp_props_inventory on a real compiled BSP + MapData."""
+    import deliverables
+    import selftest
+    import vmap
+    import vsamples
+    from types import SimpleNamespace
+
+    g = selftest.game_dir()
+    if not g or not (Path(g) / "bin" / "vbsp.exe").exists():
+        print("NOTE KIT-U14：本机无 vbsp，跳过真实 BSP 测例")
+        return 0
+    bad = [0]
+    tmp, proj = selftest.fresh()
+    try:
+        selftest.chain(proj)
+        selftest.chain(proj)
+        bsp = vsamples.build(proj, "good", None, Path(g) / "bin" / "vbsp.exe", Path(g))
+        md = vmap.MapData(bsp)
+        pts = deliverables._bsp_visible_face_points(md, ["dev/*"])
+        _expect(bad, "KIT-U14 真实 BSP：_bsp_visible_face_points 通过 md.faces() 读出非空真实世界面中心",
+                len(pts) > 10, f"len={len(pts)}")
+        inv = deliverables._bsp_props_inventory(md, proj, 1)
+        _expect(bad, "KIT-U14 真实 BSP：_bsp_props_inventory 从 md.content.model 读出真实模型三角面数",
+                bool(inv) and any(p.get("tris") is not None and p["tris"] > 0 for p in inv), inv[:3])
+        spec = json.loads((proj / "design" / "detail" / "L01" / "spec.json").read_text(encoding="utf-8"))
+        deliverables.write(spec, proj / "design" / "detail" / "L01", {"deliverable_group_tol_max": 0.25})
+        ctx = SimpleNamespace(level=1, spec=spec, out_dir=proj / "work" / "L01", rep=None, dec=lambda k: ["dev/*"] if k == "whitebox_materials" else [])
+        res = deliverables.check_bsp(ctx, md, None, "G5", project=proj)
+        by_id = {e["id"]: e["status"] for e in res["entries"]}
+        _expect(bad, "KIT-U14 真实 BSP：deliverables.check_bsp 在真实 MapData 上通过可见面正确销账 S-yard-G1",
+                by_id.get("S-yard-G1") == "cleared", res)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
-            + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain())
+            + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
+            + test_u14_real_bsp_deliverables())

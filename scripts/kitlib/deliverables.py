@@ -736,6 +736,25 @@ def _sky_camera_params(md) -> tuple[tuple[float, float, float], float] | None:
 def _bsp_props_inventory(md, project: Path, level: int) -> list[dict]:
     exact, globs = _load_model_categories(project, level)
     out = []
+    content = getattr(md, "content", None)
+    tris_cache: dict[str, int | None] = {}
+
+    def _model_tris(model_path: str, fallback=None) -> int | None:
+        if fallback is not None:
+            return fallback
+        key = model_path.lower()
+        if key in tris_cache:
+            return tris_cache[key]
+        t = None
+        if content is not None and hasattr(content, "model"):
+            mi = content.model(model_path)
+            if isinstance(mi, dict) and not mi.get("broken") and mi.get("mesh"):
+                _, T = mi["mesh"]
+                if T is not None:
+                    t = int(len(T))
+        tris_cache[key] = t
+        return t
+
     bsp_props = getattr(getattr(md, "bsp", None), "props", None)
     if bsp_props is None:
         bsp_props = getattr(md, "props", None) or []
@@ -746,7 +765,7 @@ def _bsp_props_inventory(md, project: Path, level: int) -> list[dict]:
             continue
         pos = (float(o.x), float(o.y), float(o.z)) if hasattr(o, "x") else (float(o[0]), float(o[1]), float(o[2]))
         cat = classify_model(m, exact=exact, globs=globs)
-        tris = getattr(prop, "tris", None)
+        tris = _model_tris(m, getattr(prop, "tris", None))
         out.append({"pos": pos, "model": m.lower(), "category": cat, "tris": tris})
     for ent in _md_ents(md):
         cls = str(ent.get("classname", "")).lower()
@@ -763,7 +782,7 @@ def _bsp_props_inventory(md, project: Path, level: int) -> list[dict]:
         except ValueError:
             continue
         cat = classify_model(m, exact=exact, globs=globs)
-        out.append({"pos": pos, "model": m.lower(), "category": cat, "tris": None})
+        out.append({"pos": pos, "model": m.lower(), "category": cat, "tris": _model_tris(m)})
     return out
 
 
@@ -775,23 +794,47 @@ def _bsp_visible_face_points(md, whitebox: list[str]) -> list[tuple[float, float
     if bsp is None:
         return pts
     wb = [w.lower() for w in (whitebox or [])]
-    try:
-        for face in getattr(bsp, "faces", []):
-            ti = face.texinfo
-            if ti is None:
+
+    def _skip_mat(mat_name: str) -> bool:
+        m = str(mat_name or "").replace("\\", "/").lower()
+        return m.startswith("tools/") or any(fnmatch.fnmatch(m, pat) for pat in wb)
+
+    moved = {}
+    if hasattr(bsp, "bmodels") and hasattr(bsp, "ents"):
+        import vmap
+        for ent, bm in bsp.bmodels.items():
+            if ent is bsp.ents.spawn:
                 continue
-            mat = str(ti.mat or "").replace("\\", "/").lower()
-            if mat.startswith("tools/") or any(fnmatch.fnmatch(mat, pat) for pat in wb):
+            bm_faces = getattr(bm, "faces", None) or ()
+            if not len(bm_faces):
                 continue
-            verts = list(face.get_vertices()) if hasattr(face, "get_vertices") else []
-            if not verts:
+            o, M = vmap.vec(ent["origin"]), vmap.rot(ent["angles"] or "0 0 0")
+            for f in bm_faces:
+                moved[id(f)] = (o, M)
+
+    for f, fpts, _nrm, ti in md.faces():
+        if 0 <= int(getattr(f, "_dispinfo_ind", -1) or -1) < 10 ** 6:
+            continue
+        if ti is None or _skip_mat(getattr(ti, "mat", "")):
+            continue
+        t = moved.get(id(f))
+        if t is not None:
+            fpts = fpts @ t[1] + t[0]
+        ctr = fpts.mean(axis=0)
+        pts.append((float(ctr[0]), float(ctr[1]), float(ctr[2])))
+
+    if hasattr(md, "displacements"):
+        for d in md.displacements():
+            src = d.get("src") or {}
+            if _skip_mat(src.get("material", "")):
                 continue
-            cx = sum(float(v.x) for v in verts) / len(verts)
-            cy = sum(float(v.y) for v in verts) / len(verts)
-            cz = sum(float(v.z) for v in verts) / len(verts)
-            pts.append((cx, cy, cz))
-    except Exception:
-        return pts
+            verts = d.get("verts")
+            tris = d.get("tris")
+            if verts is None or tris is None or not len(tris):
+                continue
+            ctrs = verts[tris].mean(axis=1)
+            for c0 in ctrs:
+                pts.append((float(c0[0]), float(c0[1]), float(c0[2])))
     return pts
 
 
