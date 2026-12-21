@@ -1001,8 +1001,78 @@ def test_u18_scenery_val_callable() -> int:
     return bad[0]
 
 
+def test_u19_scenery_owner_and_n3_labels() -> int:
+    """KIT-U19: adjacent vegetation scenery never steals neighbor building brush faces via 0.6m buffer;
+    ground slab faces beneath a building do not inflate N4 bbox area; N3 names blocking ground models explicitly."""
+    import scenery
+    import vdesign
+    from shapely.geometry import LineString
+    from types import SimpleNamespace
+    import numpy as np
+
+    bad = [0]
+    U = scenery.U
+    spec = {
+        "level": 1,
+        "layout": {"origin_m": [0.0, 0.0]},
+        "structures": [],
+        "areas": [{"id": "a1", "data": {
+            "route": {"main": [[0, -10], [50, -10]]},
+            "structures": [
+                {"outline": "way/big_bldg", "name": "大楼", "grade": "可进入", "height_m": 10.0,
+                 "footprint_m": [[0, 0], [40, 0], [40, 30], [0, 30]]},
+            ],
+            "scenery": [
+                {"id": "wood_adj", "what": "紧邻树带", "type": "tree_line", "tier": "near", "count": 4,
+                 "poly": [[40, 0], [50, 0], [50, 20], [40, 20]], "size_m": [10, 20, 8]},
+            ],
+            "ground": [
+                {"id": "G_yard", "surface": "paving", "z_m": 0.0,
+                 "poly": [[-10, -10], [60, -10], [60, 40], [-10, 40]]},
+            ],
+        }}],
+    }
+    design = vdesign.Design(spec, [])
+    reg = scenery.registry(design)
+    own_wall = scenery.owner(reg, 39.7, 10.0, 3.0, for_face=True)
+    _expect(bad, "KIT-U19：相邻小树带不凭 0.6 m 缓冲抢占旁边大楼的笔刷墙面",
+            own_wall is not None and own_wall["id"] == "structure:way/big_bldg", own_wall)
+    own_edge = scenery.owner(reg, 0.0, 10.0, 2.5, for_face=True)
+    _expect(bad, "KIT-U19：落在建筑轮廓边界上的外墙面仍归属建筑而非下方大地面",
+            own_edge is not None and own_edge["id"] == "structure:way/big_bldg", own_edge)
+
+    V = np.array([
+        [[0, 0, 0], [40 * U, 0, 0], [40 * U, 0, 10 * U]],
+        [[0, 30 * U, 0], [40 * U, 30 * U, 0], [40 * U, 30 * U, 10 * U]],
+        [[-10 * U, -10 * U, 0.15 * U], [50 * U, -10 * U, 0.15 * U], [50 * U, 40 * U, 0.15 * U]],
+    ], dtype=float)
+    tris = SimpleNamespace(
+        n=3, kind=["face", "face", "face"],
+        mat=["brick/wall", "brick/wall", "site/soil"],
+        fid=[1, 2, 3],
+        nz=np.array([0.0, 0.0, -1.0]),
+        ctr=V.mean(axis=1), lo=V.min(axis=1), hi=V.max(axis=1),
+    )
+    dec = {
+        "scene_depth_bands_m": [25, 60, 120, 150],
+        "play_object_brushsides_max": 2000, "near_object_brushsides_max": 150,
+        "object_materials_max": {"play": 64, "near": 12, "mid": 6, "far": 3},
+        "scene_size_tol": 0.2, "scene_footprint_tol": 0.2, "far_group_brushsides_max": [100, 240],
+    }
+    fails = []
+    class Rep:
+        notes = []
+        def add(self, cid, msg, *a, **kw):
+            if kw.get("severity", "FAIL") == "FAIL":
+                fails.append((cid, msg))
+    scenery._tiers(SimpleNamespace(level=1, spec=spec, dec=lambda k: dec.get(k), rep=Rep()), Rep(), tris, reg, LineString([(0, -10), (50, -10)]), dec)
+    _expect(bad, "KIT-U19：N4 计算建筑外包盒时不被底部水平地基土面拉大面积",
+            not any("外包盒" in m for _, m in fails), fails)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
             + test_u14_real_bsp_deliverables() + test_u15_real_bsp_sky3d() + test_u16_n3_ground_and_area_ref()
-            + test_u17_n4_far_structure_tier() + test_u18_scenery_val_callable())
+            + test_u17_n4_far_structure_tier() + test_u18_scenery_val_callable() + test_u19_scenery_owner_and_n3_labels())

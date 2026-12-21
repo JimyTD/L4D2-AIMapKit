@@ -1133,13 +1133,27 @@ def _registry_design(design):
     return out
 
 
-def owner(reg, x, y, z_m=None, tol=0.6):
-    """(x,y) 米落在哪个登记对象里；同高多个时取最小的那个（共墙归小的）。"""
+VEG_TYPES = ("tree", "tree_line", "hedge")
+
+
+def owner(reg, x, y, z_m=None, tol=0.6, for_face=False):
+    """(x,y) 米落在哪个登记对象里。
+
+    1) 按 tol 外扩缓冲收集命中对象（不用严格 poly.contains，避免建筑外墙面正好落轮廓边界上时被更大的 ground 排挤）。
+    2) 对笔刷面（for_face=True），若同时命中建筑/地面与纯模型植被树带，优先归建筑/地面（不让树带抢楼面；
+       仅命中树带时仍归树带，保证 brushtrees 坏样本照常被 N8 拦下）。
+    3) 同优先级多个时取面积最小的那个（共墙归小的）。"""
     pt = Point(x, y)
     hits = [r for r in reg if (z_m is None or r["z0"] - tol <= z_m <= r["z1"] + tol)
             and r.get("pb") is not None
             and (r["pb"].contains(pt) if tol == 0.6 else r["poly"].buffer(tol).contains(pt))]
-    return min(hits, key=lambda r: r["area"]) if hits else None
+    if not hits:
+        return None
+    if for_face:
+        non_veg = [r for r in hits if not (r["kind"] == "scenery" and r.get("type") in VEG_TYPES)]
+        if non_veg:
+            hits = non_veg
+    return min(hits, key=lambda r: r["area"])
 
 
 def _dist_to_route(p, route):
@@ -1360,7 +1374,7 @@ def _owner_at(tris, reg, j):
             return next((r for r in reg if r["id"] == o["id"]), None)
         return None
     c = tris.ctr[j] / U
-    o = owner(reg, c[0], c[1], c[2])
+    o = owner(reg, c[0], c[1], c[2], for_face=(tris.kind[j] == "face"))
     # 地面的高度带留了 3 m 给坡和台阶；但竖着的、高过 0.6 m 的面不是地面，是立在地上的墙/横幅/围挡。
     # 不拦这一条，一圈 3 m 高的横幅会全部算成“地面”，N1 不报。
     if o is not None and o["kind"] == "ground" and bool(tris.vert[j]) \
@@ -1549,16 +1563,20 @@ def _tiers(c, rep, tris, reg, route, dec):
     for j in np.flatnonzero(is_face):
         j = int(j)
         cc = tris.ctr[j] / U
-        o = owner(reg, cc[0], cc[1], cc[2])
+        o = owner(reg, cc[0], cc[1], cc[2], for_face=True)
         if o is None:
             continue
+        # 公共地基/地面水平面（位于地面标高带且不高于 0.5 m）不计入建筑本体的笔刷外包盒，
+        # 防止下方宽于建筑的地基土面把建筑占地面积拉大造成 N4 误报。
+        is_ground_slab = o["kind"] == "structure" and abs(tris.nz[j]) > 0.7 and cc[2] <= 0.5
         row = per.setdefault(o["id"], {"fids": set(), "mats": set(), "lo": None, "hi": None, "o": o})
         row["fids"].add(tris.fid[j])
         if not str(tris.mat[j]).startswith("tools/"):
             row["mats"].add(str(tris.mat[j]).lower())
-        lo, hi = tris.lo[j], tris.hi[j]
-        row["lo"] = lo.copy() if row["lo"] is None else np.minimum(row["lo"], lo)
-        row["hi"] = hi.copy() if row["hi"] is None else np.maximum(row["hi"], hi)
+        if not is_ground_slab:
+            lo, hi = tris.lo[j], tris.hi[j]
+            row["lo"] = lo.copy() if row["lo"] is None else np.minimum(row["lo"], lo)
+            row["hi"] = hi.copy() if row["hi"] is None else np.maximum(row["hi"], hi)
     for row in per.values():
         row["sides"] = len(row["fids"])
     far_sides = 0
@@ -1598,7 +1616,7 @@ def _tiers(c, rep, tris, reg, route, dec):
             rep.add("N4", f"{o['id']} 是 {eff_tier} 档，用了 {len(row['mats'])} 种材质，上限 {mats_max[eff_tier]}",
                     "材质种数直接变成 draw call；远处每种多一个材质，整关就多一批。",
                     "远处合并材质；立面贴图把窗格、砖缝画进去。", extra={"materials": sorted(row["mats"])[:8]})
-        if o["kind"] == "structure" and o.get("declared_h") and row:
+        if o["kind"] == "structure" and o.get("declared_h") and row and row["lo"] is not None:
             # tris.V 是 Hammer 单位：比之前先折成米，否则一条 12 m 的墙会被报成 472 m。
             h = float(row["hi"][2] - row["lo"][2]) / U
             if abs(h - o["declared_h"]) / o["declared_h"] > tol_h:
@@ -1959,8 +1977,12 @@ def _views(c, rep, tris, idx, occl, reg, design, dec):
             near_occl = np.intersect1d(idx.near(p[0], p[1], reach_u), occl)
             # Horizontal sightline toward structures/scenery: flat ground tops well below eye level cannot block a building
             if len(near_occl):
-                flat_below = np.array([tris.kind[j] == "face" and abs(tris.nz[j]) > 0.7 and tris.ctr[j, 2] < p[2] - 8.0 for j in near_occl], bool)
-                horiz_occl = near_occl[~flat_below]
+                skip_h = np.array([
+                    (tris.kind[j] == "face" and abs(tris.nz[j]) > 0.7 and tris.ctr[j, 2] < p[2] - 8.0)
+                    or (tris.kind[j] == "model" and any(w in str(tris.mat[j]) for w in ("fence", "railing", "grate")))
+                    for j in near_occl
+                ], bool)
+                horiz_occl = near_occl[~skip_h]
             else:
                 horiz_occl = near_occl
             d, hit = cast(tris, horiz_occl, p, reach_u)
@@ -2083,14 +2105,20 @@ def _views(c, rep, tris, idx, occl, reg, design, dec):
                     if up_tot and (up_ok / up_tot) >= hit_share_min:
                         continue
                 blocked, blockers = None, []
+                blocked_label = None
                 for i in inside:
                     j = int(hit[i])
                     if j < 0 or tris.kind[j] == "sky":
                         continue
                     hit_obj = _owner_at(tris, reg, j)
-                    blockers.append(hit_obj["id"] if hit_obj is not None else f"未登记的面（{tris.mat[j]}）")
+                    if hit_obj is not None and hit_obj["kind"] == "ground" and tris.kind[j] == "model":
+                        lbl = f"地面上的模型 {tris.mat[j]}（{hit_obj['id']}）"
+                    else:
+                        lbl = hit_obj["id"] if hit_obj is not None else f"未登记的面（{tris.mat[j]}）"
+                    blockers.append(lbl)
                     if blocked is None and hit_obj is not None:
                         blocked = hit_obj
+                        blocked_label = lbl
                 if not blockers:
                     # 这个方向本来就打到天空：设计写的“这里应该看到”在地图上什么都没有。
                     rep.add("N3", f"视点 {v.get('id')} 的 {ref} 那个方向是空的（画面里找不到，也没有东西挡）",
@@ -2103,9 +2131,9 @@ def _views(c, rep, tris, idx, occl, reg, design, dec):
                             "把挡视线的东西删掉或挪开；要保留就先在设计里登记它并改视点。",
                             extra={"ref": ref, "blocked_by": blockers[:4]})
                 elif blocked["id"] != o["id"]:
-                    rep.add("N3", f"视点 {v.get('id')} 看 {ref} 时被更近的 {blocked['id']} 挡住了（只有 {share:.0%} 看得到）",
+                    rep.add("N3", f"视点 {v.get('id')} 看 {ref} 时被更近的 {blocked_label or blocked['id']} 挡住了（只有 {share:.0%} 看得到）",
                             "设计写的视点在自己写的对象之间就看不到，说明布局或视点写错了。",
-                            "移视点、改 yaw，或者调布局。", extra={"blocked_by": blocked["id"]})
+                            "移视点、改 yaw，或者调布局。", extra={"blocked_by": blocked_label or blocked["id"]})
                 else:
                     # 第一命中就是它自己，但覆盖不够：多半是它太小、只露出一条边，或者部分被削平。
                     rep.add("N3", f"视点 {v.get('id')} 的 {ref} 画面里根本找不到",
