@@ -435,6 +435,192 @@ def test_u08_u09_pdtools() -> int:
     return bad[0]
 
 
+def test_u10_u11_production_chain() -> int:
+    """End-to-end production chain regression (structure->area->layout->spec->status/approve->deliverables)
+    covering all 15 gaps of P-kit-deliverables-migration-20261221 + 3 hidden bugs."""
+    import deliverables
+    import manage
+    import selftest
+    import structure as st_mod
+    from project import root as pr_root
+    from shapely.geometry import Polygon
+    from types import SimpleNamespace
+
+    bad = [0]
+    tmp, proj = selftest.fresh()
+    old_env = os.environ.get("KIT_PROJECT")
+    try:
+        os.environ["KIT_PROJECT"] = str(proj)
+        pr_root.cache_clear()
+        ld = proj / "design" / "detail" / "L01"
+
+        # Step 1: baseline chain + approve D6 and L01/structures/A + L01/areas/yard
+        # Seed baseline with realistic string `empty` on i_h1 and multi-tree scenery on yard before baseline approval
+        a_p = ld / "structures" / "A.json"
+        a_base = json.loads(a_p.read_text(encoding="utf-8"))
+        for it in a_base["interiors"]:
+            if it["id"] == "i_h1":
+                it["empty"] = "局部留通道，其余靠墙摆桌"
+        a_p.write_text(json.dumps(a_base, ensure_ascii=False, indent=1), encoding="utf-8")
+
+        y_p = ld / "areas" / "yard.json"
+        y_base = json.loads(y_p.read_text(encoding="utf-8"))
+        y_base["fixtures"] = [{
+            "id": "fx_lamps", "what": "路灯列", "kind": "equipment",
+            "at": [15, 15], "yaw_deg": 0, "size_m": [1.0, 1.0, 4.0], "count": 6,
+            "blocks": False, "see_through": True, "vault": False,
+            "src": {"grade": "实测", "refs": ["S0001"]},
+        }]
+        y_p.write_text(json.dumps(y_base, ensure_ascii=False, indent=1), encoding="utf-8")
+
+        selftest.chain(proj)
+        res0 = selftest.chain(proj)
+        _expect(bad, "生产链基线：全链跑通", all(c == 0 for c, _ in res0.values()), {k: c for k, (c, _) in res0.items()})
+        selftest.stamp_d6(proj)
+        manage.approve(["L01/D6", "L01/detail"], "基线拍板")
+
+        # Step 2: test extension shell_features allowed while shell remains forbidden
+        ext_p = ld / "structures" / "A_ext.json"
+        ext_p.write_text(json.dumps({
+            "extends": "design/detail/L01/structures/A.json",
+            "level": 2,
+            "id": "A",
+            "shell_features": [{"id": "ext_canopy", "what": "南入口雨棚", "category": "arch_prop"}],
+        }, ensure_ascii=False), encoding="utf-8")
+        merged_ext = st_mod.load_spec(ext_p)
+        ext_p.unlink(missing_ok=True)
+        _expect(bad, "共享扩展：允许顶层 shell_features 合并进 shell.features",
+                any(f.get("id") == "ext_canopy" for f in (merged_ext.get("shell") or {}).get("features", [])))
+
+        # Step 3: inject pure deliverables metadata into real source JSONs (B, R with string empty, P area.objects, E environment, group_tol + Q_DL)
+        a_d = json.loads(a_p.read_text(encoding="utf-8"))
+        a_d["shell"]["features"] = [{"id": "canopy_w", "what": "西入口雨棚", "category": "arch_prop"}]
+        for it in a_d["interiors"]:
+            if it["id"] == "i_h1":
+                it["must_props"] = [{"category": "furniture", "min": 2}]
+        a_p.write_text(json.dumps(a_d, ensure_ascii=False, indent=1), encoding="utf-8")
+
+        y_d = json.loads(y_p.read_text(encoding="utf-8"))
+        for obj in y_d["objects"]:
+            if obj["id"] == "o_truck":
+                obj["deliver_step"] = "G5"
+                obj["category"] = "vehicle"
+        y_d.setdefault("questions", []).append({"id": "Q_DL_1", "question": "树林允差按80%？", "judgment": "采用80%最低数"})
+        y_d["fixtures"][0]["deliver_step"] = "G5"
+        y_d["fixtures"][0]["category"] = "lamp"
+        y_d["fixtures"][0]["group_tol"] = {"min_ratio": 0.8, "min_area_cover": 0.5, "src": {"question": "Q_DL_1"}}
+        y_p.write_text(json.dumps(y_d, ensure_ascii=False, indent=1), encoding="utf-8")
+
+        lay_p = ld / "layout.json"
+        lay_d = json.loads(lay_p.read_text(encoding="utf-8"))
+        lay_d["environment"] = {"soundscape": True, "skybox": False, "light": True}
+        lay_p.write_text(json.dumps(lay_d, ensure_ascii=False, indent=1), encoding="utf-8")
+
+        # Step 4: run real production chain structure -> area -> layout -> spec
+        for step_name in ("structure", "area", "layout", "spec"):
+            args = dict(selftest.CHAIN)[step_name]
+            code, out = selftest.kit(proj, *args)
+            _expect(bad, f"生产链重跑：{step_name} 通过", code == 0, out[-400:])
+
+        dl = json.loads((ld / "deliverables.json").read_text(encoding="utf-8"))
+        ids = {x["id"] for x in dl["items"]}
+        _expect(bad, "生产链派生：B立面特征 / R室内(poly_m+字符串empty) / P(area.objects) / E环境全齐",
+                "B-A-canopy_w" in ids and "R-A-1-h1" in ids and "P-yard-o_truck" in ids and "E-level-environment" in ids, sorted(ids))
+
+        schk = json.loads((ld / "spec.check.json").read_text(encoding="utf-8"))
+        _expect(bad, "spec.run 顺序：deliverables 校验行写入 spec.check.json 且 handoff 列出 deliverables.json",
+                any(r["group"] == "交付细目" for r in schk["results"])
+                and any("deliverables.json" in p for p in json.loads((ld / "handoff.json").read_text(encoding="utf-8"))["read"]))
+
+        # Step 5: pure deliverables metadata must NOT break D6 / detail / blind-review freshness; D5 not stale when BSP newer
+        u = manage.units()
+        _expect(bad, "元数据兼容投影：D6 与 detail 仍为已拍板且不误报盲审过期",
+                manage.approval_state("L01/D6", u["L01/D6"]) == "已拍板"
+                and manage.approval_state("L01/structures/A", u["L01/structures/A"]) == "已拍板"
+                and manage.approval_state("L01/areas/yard", u["L01/areas/yard"]) == "已拍板"
+                and not manage.d6_blockers(ld),
+                (manage.approval_state("L01/D6", u["L01/D6"]), manage.approval_state("L01/areas/yard", u["L01/areas/yard"]), manage.d6_blockers(ld)))
+        manage.approve(["L01/deliverables"], "细目独立拍板")
+        _expect(bad, "独立拍板：L01/deliverables 状态为已拍板",
+                manage.approval_state("L01/deliverables", manage.units()["L01/deliverables"]) == "已拍板")
+
+        # Touch newer build BSP + gaps.json and verify kit status does NOT falsely mark D5 stale
+        import time as _t
+        _t.sleep(0.05)
+        (proj / "build" / "L01").mkdir(parents=True, exist_ok=True)
+        (proj / "build" / "L01" / "kitsample_c1m1.bsp").write_bytes(b"BSP")
+        (proj / "work" / "L01").mkdir(parents=True, exist_ok=True)
+        (proj / "work" / "L01" / "gaps.json").write_text("[]", encoding="utf-8")
+        _, st_out = selftest.kit(proj, "status")
+        _expect(bad, "kit status：BSP/gaps/deliverables.json 更新后不误报 D5 过期",
+                "L01 D5 合成" in st_out and "过期：跑 kit spec" not in st_out, st_out)
+
+        # Step 6: genuine geometry change in area (adding new scenery object) MUST invalidate area approval (no loophole)
+        y_d2 = json.loads(y_p.read_text(encoding="utf-8"))
+        y_d2.setdefault("scenery", []).append({"id": "new_wall", "type": "building_row", "poly": [[0, 0], [5, 0], [5, 5], [0, 5]], "count": 1})
+        y_p.write_text(json.dumps(y_d2, ensure_ascii=False, indent=1), encoding="utf-8")
+        _expect(bad, "防放水红线：真实新增 scenery 几何后区域拍板立即变为拍板后已修改",
+                manage.approval_state("L01/areas/yard", manage.units()["L01/areas/yard"]) == "拍板后已修改")
+
+        # Step 7: _extract_regions faithful parsing ([dict], mixed [dict, ring]) + distant building dedup + shift_m alignment
+        spec_mix = {
+            "level": 1,
+            "layout": {"origin_m": [0.0, 0.0]},
+            "structures": [{
+                "id": "shifted_b", "z0_m": 0.0, "shift_m": [100.0, -50.0],
+                "data": {
+                    "name": "压缩平移楼", "outline": "way/1",
+                    "frame": {"origin": [0.0, 0.0], "u_angle_deg": 0.0},
+                    "storeys": [{"level": 1, "elevation_m": 0.0, "height_m": 3.0}],
+                    "shell": {"edges": [{"from_m": [0, 0]}, {"from_m": [10, 0]}, {"from_m": [10, 10]}, {"from_m": [0, 10]}]},
+                    "floors": [{"level": 1, "spaces": [{"id": "s1", "kind": "room", "poly_m": [[0, 0], [10, 0], [10, 10], [0, 10]]}]}],
+                    "interiors": [{"id": "i1", "space": [1, "s1"], "is": "大厅", "must_props": [{"category": "furniture", "min": 1}]}],
+                },
+            }],
+            "areas": [
+                {"id": "a1", "data": {
+                    "ground": [
+                        {"id": "g_dict", "surface": "road", "polys": [{"shell": [[0, 0], [20, 0], [20, 20], [0, 20]], "holes": [[[5, 5], [10, 5], [10, 10], [5, 10]]]}]},
+                        {"id": "g_mix", "surface": "paving", "polys": [
+                            {"shell": [[30, 0], [40, 0], [40, 10], [30, 10]], "holes": [[[32, 2], [35, 2], [35, 5], [32, 5]]]},
+                            [[50, 0], [60, 0], [60, 10], [50, 10]],
+                        ]},
+                    ],
+                    "scenery": [{"id": "out_999", "type": "building_row", "poly": [[200, 0], [220, 0], [220, 20], [200, 20]], "count": 1}],
+                    "structures": [
+                        {"outline": "way/888", "name": "远景甲", "grade": "远景", "height_m": 15.0, "footprint_m": [[300, 0], [320, 0], [320, 20], [300, 20]]},
+                        {"outline": "way/999", "name": "与scenery重复", "grade": "远景", "height_m": 15.0, "footprint_m": [[200, 0], [220, 0], [220, 20], [200, 20]]},
+                    ],
+                }},
+                {"id": "a2", "data": {
+                    "structures": [
+                        {"outline": "way/888", "name": "远景甲跨段复用", "grade": "远景", "height_m": 15.0, "footprint_m": [[300, 0], [320, 0], [320, 20], [300, 20]]},
+                    ],
+                }},
+            ],
+        }
+        dl_m = deliverables.derive(spec_mix, {"deliverable_group_tol_max": 0.25})
+        by_id = {x["id"]: x for x in dl_m["items"]}
+        _expect(bad, "S类解析：[dict] 与混合带洞多面均派生且零自交",
+                "S-a1-g_dict" in by_id and "S-a1-g_mix" in by_id and len(by_id["S-a1-g_mix"]["regions_m"]) == 2
+                and all(Polygon(rg["shell"], rg.get("holes", [])).is_valid for rg in by_id["S-a1-g_mix"]["regions_m"]))
+        _expect(bad, "远景去重防重：跨段 way/888 合并成 1 条且跳过与 scenery 重复的 way/999",
+                "V-far-way_888" in by_id and len(by_id["V-far-way_888"]["source_keys"]) == 2 and "V-far-way_999" not in by_id, list(by_id))
+        r_shift = by_id["R-shifted_b-1-s1"]
+        xs_r = [pt[0] for pt in r_shift["region_m"]]
+        ys_r = [pt[1] for pt in r_shift["region_m"]]
+        _expect(bad, "压缩平移 shift_m：B/R 类世界坐标精准叠加 [100, -50]",
+                min(xs_r) >= 99.9 and max(xs_r) <= 110.1 and min(ys_r) >= -50.1 and max(ys_r) <= -39.9, r_shift["region_m"])
+    finally:
+        if old_env is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_env
+        pr_root.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
-            + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools())
+            + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain())
