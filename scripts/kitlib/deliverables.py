@@ -24,6 +24,7 @@ from shapely.ops import unary_union
 from project import rd, root, wr
 
 U = 0.0254  # 1 Hammer unit = 0.0254 m
+COORD_MAX_U = 16384.0
 STEP_RANK = {"G3": 3, "G4": 4, "G5": 5, "G6": 6, "G7": 7, "G9": 9}
 CATEGORIES = (
     "tree",
@@ -296,6 +297,19 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
     level = int(spec.get("level", 1))
     max_tol = float(dec.get("deliverable_group_tol_max", 0.25))
     layout_origin_m = (spec.get("layout") or {}).get("origin_m")
+    margin_u = float(dec.get("map_margin_u", 1024.0) or 1024.0)
+    max_main_u = COORD_MAX_U - margin_u
+
+    def _outside_main_bounds(regs: list[dict]) -> bool:
+        if not regs or not isinstance(layout_origin_m, (list, tuple)) or len(layout_origin_m) < 2:
+            return False
+        ox, oy = float(layout_origin_m[0]), float(layout_origin_m[1])
+        for rg in regs:
+            for pt in rg.get("shell") or []:
+                if abs((float(pt[0]) - ox) / U) > max_main_u or abs((float(pt[1]) - oy) / U) > max_main_u:
+                    return True
+        return False
+
     items: list[dict] = []
     seen_ids: set[str] = set()
     spec_outlines: set[str] = set()
@@ -462,8 +476,7 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
                 continue
             scid = str(sc.get("id") or "scenery")
             stype = str(sc.get("type") or "").lower()
-            place = str(sc.get("place") or ("skybox" if sc.get("tier") == "sky" else "main")).lower()
-            step = "G7" if place == "skybox" else str(sc.get("deliver_step") or "G5").upper()
+            tier_s = str(sc.get("tier") or "").lower()
             cnt = int(sc.get("count", 1) or 1)
             is_veg = stype in ("tree", "tree_line", "hedge")
             req_cat = "tree" if stype in ("tree", "tree_line") else ("bush" if stype == "hedge" else ("vehicle" if stype == "parking" else None))
@@ -488,6 +501,14 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
                 sc_regs = [{"shell": pts}]
             if not sc_regs:
                 continue
+            raw_place = str(sc.get("place") or "").strip().lower()
+            if raw_place:
+                place = raw_place
+            elif tier_s == "sky" or (tier_s == "far" and _outside_main_bounds(sc_regs)):
+                place = "skybox"
+            else:
+                place = "main"
+            step = "G7" if place == "skybox" else str(sc.get("deliver_step") or "G5").upper()
             if stype in ("building_row", "building", "landmark"):
                 if sc.get("outline"):
                     scenery_bldg_outlines.add(str(sc["outline"]).strip())
@@ -603,12 +624,19 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
                 if src_key not in far_shown_by_outline[outline]["source_keys"]:
                     far_shown_by_outline[outline]["source_keys"].append(src_key)
             else:
+                raw_p_far = str(st.get("place") or "").strip().lower()
+                if raw_p_far:
+                    far_place = raw_p_far
+                elif st.get("tier") == "sky" or _outside_main_bounds([{"shell": fp_far}]):
+                    far_place = "skybox"
+                else:
+                    far_place = "main"
                 far_shown_by_outline[outline] = {
                     "outline": outline,
                     "name": str(st.get("name") or outline),
                     "footprint_m": fp_far,
                     "height_m": float(st.get("height_m") or (float(st.get("levels") or 4) * 3.3)),
-                    "place": str(st.get("place") or ("skybox" if st.get("tier") == "sky" else "main")).lower(),
+                    "place": far_place,
                     "deliver_step": st.get("deliver_step"),
                     "source_keys": [src_key],
                 }

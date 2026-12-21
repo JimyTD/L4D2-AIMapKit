@@ -175,6 +175,9 @@ def _strip_deliverables_meta(obj, kind: str = "auto"):
         for st in d.get("structures") or []:
             if isinstance(st, dict):
                 st.pop("deliver_step", None)
+                # Strip OSM courtyard holes_m derived by area.export on shown_structure representatives
+                # (never touches real building shell.holes_m under spec.structures[].data.shell)
+                st.pop("holes_m", None)
         if gtol_qs and isinstance(d.get("questions"), list):
             rest_blob = json.dumps({k: v for k, v in d.items() if k != "questions"}, ensure_ascii=False)
             only_gtol = {q for q in gtol_qs if f'"{q}"' not in rest_blob}
@@ -218,6 +221,82 @@ def _spec_design_bytes(p: Path) -> bytes:
         return p.read_bytes()
     d = _strip_deliverables_meta(d, "spec")
     return json.dumps(d, ensure_ascii=False, sort_keys=True).encode("utf-8")
+
+
+def _spec_blind_bytes_from_dict(d: dict) -> bytes:
+    """D6 blind-review scope projection: strip pure deliverables metadata plus outdoor areas[].data.scenery
+    (and scenery-only questions), while keeping structures/interiors/routes/events/ground/objects/fixtures intact.
+    Changes to scenery still invalidate L<nn>/site (never bypassed), without forcing a redo of indoor D6 blind review."""
+    d = _strip_deliverables_meta(d, "spec")
+    for a in d.get("areas") or []:
+        ad = a.get("data") if isinstance(a, dict) else None
+        if not isinstance(ad, dict):
+            continue
+        # Outdoor fixture `count` is a deliverables model-count annotation within an already-fixed at/size_m/blocks/vault bbox;
+        # adding/editing fixture geometry or cover (at/size_m/blocks/vault) still invalidates D6 blind review.
+        for fx in ad.get("fixtures") or []:
+            if isinstance(fx, dict):
+                fx.pop("count", None)
+        sc_qs = set()
+        for sc in ad.get("scenery") or []:
+            if isinstance(sc, dict):
+                src = sc.get("src")
+                if isinstance(src, dict) and src.get("question"):
+                    sc_qs.add(src["question"])
+        ad.pop("scenery", None)
+        if sc_qs and isinstance(ad.get("questions"), list):
+            rest_blob = json.dumps({k: v for k, v in ad.items() if k != "questions"}, ensure_ascii=False)
+            only_sc = {q for q in sc_qs if f'"{q}"' not in rest_blob}
+            if only_sc:
+                ad["questions"] = [q for q in ad["questions"] if not (isinstance(q, dict) and q.get("id") in only_sc)]
+    return json.dumps(d, ensure_ascii=False, sort_keys=True).encode("utf-8")
+
+
+def _spec_blind_sha(p: Path) -> str:
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    return hashlib.sha256(p.relative_to(root()).as_posix().encode() + _spec_blind_bytes_from_dict(d)).hexdigest()[:16]
+
+
+def _d6_blind_scope_unchanged(ld: Path) -> bool:
+    """True when current spec.json matches the last approved L<nn>/D6 on non-scenery blind-review scope."""
+    sp = ld / "spec.json"
+    if not sp.exists():
+        return False
+    a = approvals().get(f"{ld.name}/D6")
+    if not a:
+        return False
+    cur = _spec_blind_sha(sp)
+    if not cur:
+        return False
+    if a.get("blind_sha") and a["blind_sha"] == cur:
+        return True
+    # Fallback to git history matching recorded D6 sha (for levels approved before blind_sha existed)
+    rel_p = sp.relative_to(root()).as_posix()
+    try:
+        revs = subprocess.run(["git", "-C", str(root()), "log", "--format=%H", "--", rel_p],
+                              capture_output=True, text=True, timeout=20).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    want_sha = a.get("sha", "")
+    for rev in revs[:200]:
+        res = subprocess.run(["git", "-C", str(root()), "show", f"{rev}:{rel_p}"], capture_output=True, timeout=15)
+        if res.returncode != 0:
+            continue
+        blob = res.stdout
+        raw_sha = hashlib.sha256(rel_p.encode() + blob.replace(b"\r\n", b"\n")).hexdigest()[:16]
+        try:
+            d = json.loads(blob.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        proj_sha = hashlib.sha256(rel_p.encode() + json.dumps(_strip_deliverables_meta(d, "spec"), ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        if raw_sha != want_sha and proj_sha != want_sha:
+            continue
+        hist_blind = hashlib.sha256(rel_p.encode() + _spec_blind_bytes_from_dict(d)).hexdigest()[:16]
+        return hist_blind == cur
+    return False
 
 
 def _sha(paths, legacy=False) -> str:
@@ -324,7 +403,7 @@ def d6_blockers(ld: Path) -> list:
     if not blind.exists():
         out.append("缺 BLIND-REVIEW.json：D6 盲审没做")
     elif not _newer(blind, ins):
-        if approval_state(f"{ld.name}/D6", [ld / "spec.json"]) != "已拍板":
+        if approval_state(f"{ld.name}/D6", [ld / "spec.json"]) != "已拍板" and not _d6_blind_scope_unchanged(ld):
             out.append("盲审过期：设计改过，重做盲审")
     else:
         try:
@@ -510,6 +589,8 @@ def approve(names, note: str) -> int:
         rec = {"sha": _sha(u[unit]), "date": datetime.date.today().isoformat(), "note": note}
         if any(Path(f).suffix.lower() == ".json" for f in u[unit]):
             rec["proj_sha"] = _projected_sha(u[unit])
+        if re.fullmatch(r"L\d+/D6", unit) and len(u[unit]) == 1:
+            rec["blind_sha"] = _spec_blind_sha(u[unit][0])
         a[unit] = rec
         print(f"已记录拍板：{unit}（{a[unit]['sha']}）")
     wr(root() / "design" / "approvals.json", a)

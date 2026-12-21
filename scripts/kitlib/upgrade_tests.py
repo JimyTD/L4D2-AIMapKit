@@ -556,11 +556,31 @@ def test_u10_u11_production_chain() -> int:
                 "L01 D5 合成" in st_out and "过期：跑 kit spec" not in st_out, st_out)
 
         # Step 6: genuine geometry change in area (adding new scenery object) MUST invalidate area approval (no loophole)
+        # while NOT forcing a redo of indoor D6 blind review when structures/routes/gameplay are unchanged
         y_d2 = json.loads(y_p.read_text(encoding="utf-8"))
-        y_d2.setdefault("scenery", []).append({"id": "new_wall", "type": "building_row", "poly": [[0, 0], [5, 0], [5, 5], [0, 5]], "count": 1})
+        y_d2.setdefault("scenery", []).append({
+            "id": "new_wall", "what": "新增远景墙", "type": "building_row", "tier": "near",
+            "poly": [[0, 0], [5, 0], [5, 5], [0, 5]], "size_m": [5, 5, 6],
+            "material": "brick", "color": "灰", "count": 1, "refs": ["S0001"],
+            "src": {"grade": "实测", "refs": ["S0001"]},
+        })
+        # Pure count annotation on existing outdoor fixture (same at/size_m/blocks/vault) must not force indoor D6 blind redo
+        y_d2["fixtures"][0]["count"] = 8
         y_p.write_text(json.dumps(y_d2, ensure_ascii=False, indent=1), encoding="utf-8")
         _expect(bad, "防放水红线：真实新增 scenery 几何后区域拍板立即变为拍板后已修改",
                 manage.approval_state("L01/areas/yard", manage.units()["L01/areas/yard"]) == "拍板后已修改")
+        selftest.kit(proj, *dict(selftest.CHAIN)["area"])
+        selftest.kit(proj, *dict(selftest.CHAIN)["spec"])
+        _expect(bad, "KIT-U13 D6 减负：仅改室外 scenery 及既有 fixture.count 时不强迫重做室内盲审（但 site/area 仍须重拍）",
+                not any("盲审过期" in b for b in manage.d6_blockers(ld)), manage.d6_blockers(ld))
+        # Genuine gameplay/structure edit MUST still trigger blind-review staleness
+        a_d2 = json.loads(a_p.read_text(encoding="utf-8"))
+        a_d2["interiors"][0]["now"] = "改动后的室内叙事状态"
+        a_p.write_text(json.dumps(a_d2, ensure_ascii=False, indent=1), encoding="utf-8")
+        selftest.kit(proj, *dict(selftest.CHAIN)["structure"])
+        selftest.kit(proj, *dict(selftest.CHAIN)["spec"])
+        _expect(bad, "KIT-U13 防放水：改动室内设计时盲审仍正确判过期",
+                any("盲审过期" in b for b in manage.d6_blockers(ld)), manage.d6_blockers(ld))
 
         # Step 7: _extract_regions faithful parsing ([dict], mixed [dict, ring]) + distant building dedup + shift_m alignment
         spec_mix = {
@@ -611,6 +631,37 @@ def test_u10_u11_production_chain() -> int:
         ys_r = [pt[1] for pt in r_shift["region_m"]]
         _expect(bad, "压缩平移 shift_m：B/R 类世界坐标精准叠加 [100, -50]",
                 min(xs_r) >= 99.9 and max(xs_r) <= 110.1 and min(ys_r) >= -50.1 and max(ys_r) <= -39.9, r_shift["region_m"])
+
+        # Step 8 (KIT-U13 items 17 & 18): out-of-bounds far scenery -> auto skybox/G7; area.structures[].holes_m stripped in D6 projection
+        spec_oob = {
+            "level": 2,
+            "layout": {"origin_m": [0.0, 0.0]},
+            "structures": [],
+            "areas": [{"id": "a_far", "data": {
+                "scenery": [
+                    {"id": "far_in", "what": "界内远景楼", "type": "building_row", "tier": "far",
+                     "poly": [[100, 100], [120, 100], [120, 120], [100, 120]], "count": 1},
+                    {"id": "far_out", "what": "越界远景楼", "type": "building_row", "tier": "far",
+                     "poly": [[450, 0], [480, 0], [480, 30], [450, 30]], "count": 1},
+                ],
+                "structures": [
+                    {"outline": "relation/1", "name": "代表轮廓", "grade": "可进入",
+                     "footprint_m": [[0, 0], [20, 0], [20, 20], [0, 20]],
+                     "holes_m": [[[5, 5], [10, 5], [10, 10], [5, 10]]]},
+                ],
+            }}],
+        }
+        dl_oob = deliverables.derive(spec_oob, {"deliverable_group_tol_max": 0.25, "map_margin_u": 1024})
+        oob_map = {x["id"]: x for x in dl_oob["items"]}
+        _expect(bad, "KIT-U13 第17条：未写 place 但越出 ±15360u 的 far 景物自动归 skybox/G7，界内仍为 main/G5",
+                oob_map["V-a_far-far_out"]["place"] == "skybox" and oob_map["V-a_far-far_out"]["step"] == "G7"
+                and oob_map["V-a_far-far_in"]["place"] == "main" and oob_map["V-a_far-far_in"]["step"] == "G5",
+                (oob_map.get("V-a_far-far_out"), oob_map.get("V-a_far-far_in")))
+
+        spec_no_holes = json.loads(json.dumps(spec_oob))
+        spec_no_holes["areas"][0]["data"]["structures"][0].pop("holes_m", None)
+        _expect(bad, "KIT-U13 第18条：area.structures[] 派生 holes_m 被 D6 投影剥离（real shell.holes_m 仍保留）",
+                manage._strip_deliverables_meta(spec_oob, "spec") == manage._strip_deliverables_meta(spec_no_holes, "spec"))
     finally:
         if old_env is None:
             os.environ.pop("KIT_PROJECT", None)
