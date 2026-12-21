@@ -836,7 +836,76 @@ def test_u16_n3_ground_and_area_ref() -> int:
     return bad[0]
 
 
+def test_u17_n4_far_structure_tier() -> int:
+    """KIT-U17: grade=='远景' structures without explicit tier map automatically by distance to route
+    (near/mid/far, skybox->sky) while still enforcing per-tier brushside/material caps."""
+    import scenery
+    import vdesign
+    from shapely.geometry import LineString
+    from types import SimpleNamespace
+
+    bad = [0]
+    spec = {
+        "level": 1,
+        "layout": {"origin_m": [0.0, 0.0]},
+        "structures": [],
+        "areas": [{"id": "a1", "data": {
+            "route": {"main": [[0, 0], [0, 50]]},
+            "structures": [
+                {"outline": "way/near_far", "name": "近距远景楼", "grade": "远景", "height_m": 12.0,
+                 "footprint_m": [[30, 0], [45, 0], [45, 15], [30, 15]]},
+                {"outline": "way/mid_far", "name": "中距远景楼", "grade": "远景", "height_m": 12.0,
+                 "footprint_m": [[80, 0], [95, 0], [95, 15], [80, 15]]},
+                {"outline": "way/sky_far", "name": "越界远景楼", "grade": "远景", "height_m": 12.0,
+                 "footprint_m": [[450, 0], [470, 0], [470, 20], [450, 20]]},
+            ],
+            "scenery": [], "ground": [],
+        }}],
+    }
+    design = vdesign.Design(spec, [])
+    reg = scenery.registry(design)
+    route = LineString([(0, 0), (0, 50)])
+    dec = {
+        "scene_depth_bands_m": [25, 60, 120, 150],
+        "near_object_brushsides_max": 150,
+        "mid_object_brushsides_max": 40,
+        "far_object_brushsides_max": 12,
+        "object_materials_max": {"near": 12, "mid": 4, "far": 2},
+        "scene_size_tol": 0.2,
+        "scene_footprint_tol": 0.2,
+        "far_group_brushsides_max": [100, 240],
+    }
+    import numpy as np
+    empty_tris = SimpleNamespace(n=0, kind=[], ctr=np.zeros((0, 3)), lo=np.zeros((0, 3)), hi=np.zeros((0, 3)), fid=[], mat=[])
+    fails = []
+    class Rep:
+        notes = []
+        def add(self, cid, msg, *a, **kw):
+            if kw.get("severity", "FAIL") == "FAIL":
+                fails.append((cid, msg))
+    scenery._tiers(SimpleNamespace(level=1, spec=spec, dec=lambda k: dec.get(k), rep=Rep()), Rep(), empty_tris, reg, route, dec)
+    _expect(bad, "KIT-U17：无显式 tier 的远景结构体按距离自动定档（near/mid/sky）不再死锁报 N4",
+            not fails, fails)
+    # Verify explicit wrong tier on scenery still caught (no loophole)
+    reg_bad = list(reg) + [{
+        "id": "scenery:wrong_far", "kind": "scenery", "type": "building_row",
+        "poly": reg[0]["poly"], "z0": -2.0, "z1": 10.0, "tier": "far", "place": "main",
+        "count": 1, "area": reg[0]["area"], "pb": reg[0]["pb"],
+    }]
+    fails2 = []
+    class Rep2:
+        notes = []
+        def add(self, cid, msg, *a, **kw):
+            if kw.get("severity", "FAIL") == "FAIL":
+                fails2.append((cid, msg))
+    scenery._tiers(SimpleNamespace(level=1, spec=spec, dec=lambda k: dec.get(k), rep=Rep2()), Rep2(), empty_tris, reg_bad, route, dec)
+    _expect(bad, "KIT-U17 防放水：scenery 显式写错档位仍报 N4",
+            any("wrong_far" in m for _, m in fails2), fails2)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
-            + test_u14_real_bsp_deliverables() + test_u15_real_bsp_sky3d() + test_u16_n3_ground_and_area_ref())
+            + test_u14_real_bsp_deliverables() + test_u15_real_bsp_sky3d() + test_u16_n3_ground_and_area_ref()
+            + test_u17_n4_far_structure_tier())

@@ -1074,9 +1074,18 @@ def _registry_design(design):
                     h = float(st["levels"]) * 3.3
                 except (TypeError, ValueError):
                     h = 0.0
+            raw_st_place = str(st.get("place") or "").strip().lower()
+            if raw_st_place:
+                st_place = raw_st_place
+            elif st.get("tier") == "sky" or (st.get("grade") == "远景" and _outside_main(p)):
+                st_place = "skybox"
+            else:
+                st_place = "main"
             out.append({"id": f"structure:{key[1]}", "kind": "structure", "poly": p, "z0": -8.0, "z1": h or 40.0,
-                        "tier": GRADE_TIER.get(st.get("grade"), "near"), "grade": st.get("grade"),
-                        "place": str(st.get("place") or ("skybox" if st.get("tier") == "sky" else "main")).lower(),
+                        "tier": st.get("tier") or GRADE_TIER.get(st.get("grade"), "near"),
+                        "explicit_tier": st.get("tier"),
+                        "grade": st.get("grade"),
+                        "place": st_place,
                         "landmark": bool(st.get("landmark")),
                         "declared_h": float(st.get("height_m") or 0) or None, "declared_area": p.area,
                         # 地图侧量的是面的外包盒，只能和设计的外包盒比：L 形楼按多边形面积比会永远对不上。
@@ -1548,30 +1557,35 @@ def _tiers(c, rep, tris, reg, route, dec):
             continue
         d = o["poly"].distance(route)
         want = tier_for(d, bands)
+        # D1 结构体分级没有 mid 档且将“远景”默认映为 far：未显式写 tier 的“远景”结构体按到主路线距离
+        # 自动映射有效档位（skybox→sky，主图按 near/mid/far，不含 play），仍严格执行该档位的面数与材质上限。
+        eff_tier = o["tier"]
+        if o["kind"] == "structure" and o.get("grade") == "远景" and not o.get("explicit_tier"):
+            eff_tier = "sky" if o.get("place") == "skybox" else want
         # `play` 不是随便自报的档：它意味着路线穿过、可进入、或地标。远处的树带写成 play，
         # 就能拿到 play 的单对象上限（几千面）和材质上限，分级等于没写。
-        if o["tier"] == "play":
+        if eff_tier == "play":
             exempt = o["kind"] == "structure" and (o.get("grade") == "可进入" or o.get("landmark"))
             if not exempt and d > bands[0]:
                 rep.add("N4", f"{o['id']} 写的是 play 档，但它离主路线 {d:.0f} m（play 只用于路线穿过、可进入或地标）",
                         "play 档的单对象面数和材质上限最高；远处的东西自报 play 等于跳过分级。",
                         f"改成 {want}；可进入的楼和地标才用 play。", extra={"d_m": round(d, 1), "tier": "play"})
                 continue
-        if o["tier"] not in ("play", "sky") and o["tier"] != want:
-            rep.add("N4", f"对象 {o['id']} 写的是 {o['tier']} 档，但它离路线 {d:.0f} m，应当是 {want}",
+        if eff_tier not in ("play", "sky") and eff_tier != want:
+            rep.add("N4", f"对象 {o['id']} 写的是 {eff_tier} 档，但它离路线 {d:.0f} m，应当是 {want}",
                     "档位决定允许的做法和面数；写错档位等于把远处的做法用在近处，或者反过来白花面数。",
-                    f"改成 {want}，或者把它真的挪到 {o['tier']} 档的距离上。", extra={"d_m": round(d, 1), "tier": o["tier"]})
+                    f"改成 {want}，或者把它真的挪到 {eff_tier} 档的距离上。", extra={"d_m": round(d, 1), "tier": eff_tier})
             continue
         row = per.get(o["id"])
-        cap = caps.get(o["tier"])
+        cap = caps.get(eff_tier)
         if row and cap and row["sides"] > float(cap):
-            rep.add("N4", f"{o['id']} 是 {o['tier']} 档，却有 {row['sides']} 个笔刷面，超过 {float(cap):.0f}",
+            rep.add("N4", f"{o['id']} 是 {eff_tier} 档，却有 {row['sides']} 个笔刷面，超过 {float(cap):.0f}",
                     "远处一件东西花掉的面数不会变成画面，只会变成编译时间和帧率。",
                     "远处用单盒加立面贴图；窗框、栏杆、雨棚这些只在近处做。", extra={"sides": row["sides"]})
-        if o["tier"] == "far" and row:
+        if eff_tier == "far" and row:
             far_sides += row["sides"]
-        if row and o["tier"] in mats_max and len(row["mats"]) > int(mats_max[o["tier"]]):
-            rep.add("N4", f"{o['id']} 是 {o['tier']} 档，用了 {len(row['mats'])} 种材质，上限 {mats_max[o['tier']]}",
+        if row and eff_tier in mats_max and len(row["mats"]) > int(mats_max[eff_tier]):
+            rep.add("N4", f"{o['id']} 是 {eff_tier} 档，用了 {len(row['mats'])} 种材质，上限 {mats_max[eff_tier]}",
                     "材质种数直接变成 draw call；远处每种多一个材质，整关就多一批。",
                     "远处合并材质；立面贴图把窗格、砖缝画进去。", extra={"materials": sorted(row["mats"])[:8]})
         if o["kind"] == "structure" and o.get("declared_h") and row:
