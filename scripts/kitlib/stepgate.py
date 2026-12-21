@@ -134,6 +134,15 @@ def compute_state(level: int, project: Path | None = None, write_file: bool = Fa
 
     if not picked:
         current = "G9"
+    prev_watchdog = None
+    sp = state_path(r, L)
+    if sp.exists():
+        try:
+            old_st = rd(sp)
+            if isinstance(old_st, dict) and old_st.get("current_step") == current and isinstance(old_st.get("watchdog"), dict):
+                prev_watchdog = old_st["watchdog"]
+        except Exception:
+            pass
     state = {
         "schema": "kit.step-state/1.0",
         "level": L,
@@ -141,9 +150,9 @@ def compute_state(level: int, project: Path | None = None, write_file: bool = Fa
         "design_sha": dsha,
         "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "steps": steps_info,
+        **({"watchdog": prev_watchdog} if prev_watchdog else {}),
     }
     if write_file:
-        sp = state_path(r, L)
         sp.parent.mkdir(parents=True, exist_ok=True)
         wr(sp, state)
     return state

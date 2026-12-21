@@ -209,7 +209,9 @@ def cmd(a) -> int:
         return kb.show_cmd(a.ids, a.format, a.hash, a.record)
     if c == "health":
         import ops
-        return ops.health(a.level, a.stale_minutes, a.json)
+        return ops.health(a.level, a.stale_minutes, a.json,
+                          record_wake=a.record_wake, record_replace=a.record_replace,
+                          reset_watchdog=a.reset_watchdog, note=a.note)
     if c == "brief":
         import ops
         return ops.brief(a.role, a.level)
@@ -431,7 +433,11 @@ def parser():
     y.add_argument("--consumer", action="append", default=[], help="共用实现的受影响关/消费者")
     x = s.add_parser("health", help="总控定时看门狗心跳体检：活跃进程、当前步、推进耗时、锁与熔断")
     x.add_argument("--level", type=int)
-    x.add_argument("--stale-minutes", type=int, default=30)
+    x.add_argument("--stale-minutes", type=int, default=None, help="空闲停滞阈值（分钟，默认读 kit.local.json 的 agents.watchdog_stale_min，缺省 30）")
+    x.add_argument("--record-wake", action="store_true", help="为 --level 记录一次唤醒计数（满 2 次建议换班）")
+    x.add_argument("--record-replace", action="store_true", help="为 --level 记录一次换班计数并清零唤醒计数（满 2 次触发熔断）")
+    x.add_argument("--reset-watchdog", action="store_true", help="为 --level 清零看门狗唤醒与换班计数")
+    x.add_argument("--note", default="")
     x.add_argument("--json", action="store_true")
     x = s.add_parser("brief", help="输出本线极简接班包（当前步、未关问题、KB 提醒、日志尾节）")
     x.add_argument("--role", choices=("controller", "design", "build", "revision"), required=True)

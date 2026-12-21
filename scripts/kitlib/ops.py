@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from project import KitError, level_dir, rd, root
+from project import KitError, level_dir, rd, root, wr
 
 STEP_ORDER = ("G3", "G4", "G5", "G6", "G7", "G9")
 WORK_PROCS = ("vbsp.exe", "vvis.exe", "vrad.exe", "studiomdl.exe", "blender.exe", "vbsp", "vvis", "vrad", "blender")
@@ -95,8 +95,9 @@ def _open_issues_for(project: Path, L: str | None = None, role: str | None = Non
         if item.get("status") in coverage.CLOSED:
             continue
         if L:
-            text = f"{item.get('to', '')} {item.get('id', '')} {item.get('element', '')}"
-            if L not in text and f"L{int(L[1:]):d}" not in text and item.get("to") != "user":
+            text = f"{item.get('to', '')} {item.get('id', '')} {item.get('element', '')} {item.get('problem', '')}"
+            lv_short = f"L{int(L[1:]):d}"
+            if L not in text and lv_short not in text:
                 continue
         if role and role not in ("controller", "user"):
             to = str(item.get("to") or "")
@@ -124,10 +125,72 @@ def _locks(project: Path) -> list[dict]:
     return rows
 
 
-def health(level: int | None = None, stale_minutes: int = 30, as_json: bool = False,
-           project: Path | None = None) -> int:
+def watchdog_config(project: Path | None = None) -> dict:
+    """Read watchdog defaults from kit.local.json agents block (defaults: enabled=auto_handoff, interval=30m, stale=30m)."""
+    r = project or root()
+    lp = r / "kit.local.json"
+    agents = {}
+    if lp.exists():
+        try:
+            loc = rd(lp)
+            if isinstance(loc, dict) and isinstance(loc.get("agents"), dict):
+                agents = loc["agents"]
+        except Exception:
+            pass
+    enabled = agents.get("watchdog")
+    if enabled is None:
+        enabled = bool(agents.get("auto_handoff", True))
+    interval = int(agents.get("watchdog_interval_min", 30) or 30)
+    stale = int(agents.get("watchdog_stale_min", interval) or interval)
+    return {"enabled": bool(enabled), "interval_min": max(1, interval), "stale_min": max(1, stale)}
+
+
+def record_watchdog(level: int, event: str, note: str = "", project: Path | None = None) -> dict:
+    """Persist wake/replace/reset counters into work/L<nn>/step-state.json so watchdog never relies on memory."""
+    import stepgate
+    r = project or root()
+    L = f"L{level:02d}"
+    st = stepgate.compute_state(level, project=r, write_file=False)
+    cur = st.get("current_step", "G3")
+    wd = dict(st.get("watchdog") or {})
+    if wd.get("step") != cur:
+        wd = {"step": cur, "consecutive_wakes": 0, "consecutive_replacements": 0}
+    now_iso = datetime.datetime.now().isoformat(timespec="seconds")
+    if event == "wake":
+        wd["consecutive_wakes"] = int(wd.get("consecutive_wakes", 0) or 0) + 1
+        wd["last_wake_at"] = now_iso
+    elif event == "replace":
+        wd["consecutive_replacements"] = int(wd.get("consecutive_replacements", 0) or 0) + 1
+        wd["consecutive_wakes"] = 0
+        wd["last_replace_at"] = now_iso
+    elif event == "reset":
+        wd = {"step": cur, "consecutive_wakes": 0, "consecutive_replacements": 0, "reset_at": now_iso}
+    else:
+        raise KitError(f"未知看门狗事件：{event}")
+    if note:
+        wd["note"] = note
+    st["watchdog"] = wd
+    sp = stepgate.state_path(r, L)
+    sp.parent.mkdir(parents=True, exist_ok=True)
+    wr(sp, st)
+    return wd
+
+
+def health(level: int | None = None, stale_minutes: int | None = None, as_json: bool = False,
+           project: Path | None = None, record_wake: bool = False, record_replace: bool = False,
+           reset_watchdog: bool = False, note: str = "") -> int:
     """Controller watchdog heartbeat check: inspect active processes, step state, staleness and blockers."""
     r = project or root()
+    wcfg = watchdog_config(r)
+    if stale_minutes is None:
+        stale_minutes = wcfg["stale_min"]
+    if record_wake or record_replace or reset_watchdog:
+        if level is None:
+            raise KitError("记录看门狗计数必须指定 --level <关号>")
+        ev = "reset" if reset_watchdog else ("replace" if record_replace else "wake")
+        wd = record_watchdog(level, ev, note=note, project=r)
+        if not as_json:
+            print(f"已更新 L{level:02d} 看门狗计数（{ev}）：step={wd['step']} wakes={wd['consecutive_wakes']} replacements={wd['consecutive_replacements']}")
     procs = active_work_processes()
     locks = _locks(r)
     now = time.time()
@@ -148,15 +211,21 @@ def health(level: int | None = None, stale_minutes: int = 30, as_json: bool = Fa
         issues = _open_issues_for(r, L)
         user_wait = [i for i in issues if i.get("to") == "user"]
         reopen_trip = [i for i in issues if int(i.get("reopen_count", 0) or 0) >= 3]
-        replaces = int((st.get("watchdog") or {}).get("consecutive_replacements", 0) or 0)
+        wd_blk = st.get("watchdog") or {}
+        wakes = int(wd_blk.get("consecutive_wakes", 0) or 0)
+        replaces = int(wd_blk.get("consecutive_replacements", 0) or 0)
         if reopen_trip or replaces >= 2:
             state, action = "circuit_breaker", "escalate_user"
-        elif user_wait:
-            state, action = "waiting_user", "notify_user"
         elif procs:
             state, action = "active_process", "skip"
+        elif wakes >= 2:
+            state, action = "unresponsive", "replace_session"
+        elif idle_min is not None and idle_min <= stale_minutes:
+            state, action = "active", "skip"
+        elif user_wait:
+            state, action = "waiting_user", "notify_user"
         elif idle_min is not None and idle_min > stale_minutes:
-            state, action = "idle_stale", "wake_or_replace"
+            state, action = "idle_stale", "wake"
         else:
             state, action = "active", "skip"
         rows.append({
@@ -167,10 +236,14 @@ def health(level: int | None = None, stale_minutes: int = 30, as_json: bool = Fa
             "idle_minutes": idle_min,
             "user_blockers": len(user_wait),
             "circuit_breakers": len(reopen_trip),
+            "consecutive_wakes": wakes,
             "consecutive_replacements": replaces,
         })
+    has_active_work = any(row["state"] not in ("waiting_user", "circuit_breaker") for row in rows)
+    recommended_heartbeat = "ACTIVE" if (wcfg["enabled"] and has_active_work) else "PAUSED"
     payload = {
         "checked_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "watchdog": {**wcfg, "recommended_status": recommended_heartbeat},
         "active_processes": procs,
         "locks": locks,
         "levels": rows,
@@ -179,6 +252,7 @@ def health(level: int | None = None, stale_minutes: int = 30, as_json: bool = Fa
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     print(f"kit health @ {payload['checked_at']}")
+    print(f"看门狗策略：{'开启' if wcfg['enabled'] else '关闭'}（默认每 {wcfg['interval_min']} min 巡检，空闲阈值 {stale_minutes} min；建议定时任务状态：{recommended_heartbeat}）")
     print(f"活跃编译/渲染进程：{', '.join(procs) if procs else '无'}")
     print(f"当前互斥锁：{len(locks)} 个" + ("" if not locks else "（" + "、".join(l.get("name", "?") for l in locks) + "）"))
     if not rows:
@@ -187,6 +261,8 @@ def health(level: int | None = None, stale_minutes: int = 30, as_json: bool = Fa
     for row in rows:
         idle = "无记录" if row["idle_minutes"] is None else f"{row['idle_minutes']} min"
         print(f"- {row['level']} | 当前步 {row['current_step']} | 状态 {row['state']} | 建议 {row['action']} | 距上次推进 {idle}"
+              + (f" | 已唤醒 {row['consecutive_wakes']}/2" if row["consecutive_wakes"] else "")
+              + (f" | 已换班 {row['consecutive_replacements']}/2" if row["consecutive_replacements"] else "")
               + (f" | 待用户 {row['user_blockers']}" if row["user_blockers"] else "")
               + (f" | 熔断 {row['circuit_breakers']}" if row["circuit_breakers"] else ""))
     return 0

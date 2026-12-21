@@ -12,10 +12,11 @@
 
    ```json
    "agents": {"subagents": true, "pick_model": true, "new_session": true, "max_subagents": 3,
-              "main": "<模型名>", "light": "<模型名>", "max_parallel_lines": 2, "auto_handoff": true}
+              "main": "<模型名>", "light": "<模型名>", "max_parallel_lines": 2, "auto_handoff": true,
+              "watchdog": true, "watchdog_interval_min": 30, "watchdog_stale_min": 30}
    ```
 
-   `new_session` 记环境能力，`auto_handoff` 记用户的授权，两者分开。环境不支持子 agent 时写 `"subagents": false`：之后所有子 agent 任务都由你自己做，流程照走，只是慢。
+   `new_session` 记环境能力，`auto_handoff` 记用户的授权，两者分开；`watchdog` 默认跟 `auto_handoff` 走（默认每 `watchdog_interval_min=30` 分钟由总控自建心跳定时任务巡检一次，超过 `watchdog_stale_min=30` 分钟且无活跃编译/渲染进程记为停滞）。环境不支持子 agent 时写 `"subagents": false`：之后所有子 agent 任务都由你自己做，流程照走，只是慢。
 6. 仓库：`git init` 和 `git lfs install`。骨架里的 `.gitattributes` 把图片等二进制交给 LFS，编译产物不提交。资料库里有网络照片的项目仓库不能公开。
 7. 更新 `PROJECT.md` 的当前阶段。
 

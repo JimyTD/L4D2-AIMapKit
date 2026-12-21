@@ -1071,8 +1071,69 @@ def test_u19_scenery_owner_and_n3_labels() -> int:
     return bad[0]
 
 
+def test_u20_watchdog_config_and_counters() -> int:
+    """KIT-U20: watchdog default/custom interval config, wake/replace persistence, auto-reset on step advance, and AGENTS sync."""
+    import agents
+    import ops
+    import stepgate
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u20_"))
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        (tmp / "design" / "detail" / "L01").mkdir(parents=True)
+        (tmp / "work" / "L01").mkdir(parents=True)
+        (tmp / "kit.local.json").write_text(
+            json.dumps({"agents": {"auto_handoff": True, "watchdog_interval_min": 20, "watchdog_stale_min": 25}}),
+            encoding="utf-8",
+        )
+        cfg = ops.watchdog_config(tmp)
+        _expect(bad, "KIT-U20：正确读取 kit.local.json 看门狗自定义间隔与默认启用",
+                cfg["enabled"] is True and cfg["interval_min"] == 20 and cfg["stale_min"] == 25, cfg)
+
+        stepgate.record_stamp(1, "G3", True, project=tmp)
+        # Two consecutive wakes -> health recommends replace_session
+        ops.record_watchdog(1, "wake", project=tmp)
+        ops.record_watchdog(1, "wake", project=tmp)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ops.health(level=1, as_json=True, project=tmp)
+        h1 = json.loads(buf.getvalue())
+        _expect(bad, "KIT-U20：连续唤醒 2 次后建议 replace_session 且保留计数",
+                h1["levels"][0]["consecutive_wakes"] == 2 and h1["levels"][0]["action"] == "replace_session", h1)
+
+        # Step recompute on same step keeps watchdog counters; advancing to next step clears them
+        st_same = stepgate.compute_state(1, project=tmp, write_file=True)
+        _expect(bad, "KIT-U20：同一步重算 step-state 不冲掉看门狗计数",
+                (st_same.get("watchdog") or {}).get("consecutive_wakes") == 2, st_same)
+
+        # Two replacements on same step -> circuit_breaker / escalate_user
+        ops.record_watchdog(1, "replace", project=tmp)
+        ops.record_watchdog(1, "replace", project=tmp)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ops.health(level=1, as_json=True, project=tmp)
+        h2 = json.loads(buf.getvalue())
+        _expect(bad, "KIT-U20：同一步连续换班 2 次自动触发熔断 escalate_user",
+                h2["levels"][0]["state"] == "circuit_breaker" and h2["levels"][0]["action"] == "escalate_user", h2)
+
+        # Passing G4 advances current_step to G5 and resets watchdog counters
+        stepgate.record_stamp(1, "G4", True, project=tmp)
+        st_next = stepgate.compute_state(1, project=tmp)
+        _expect(bad, "KIT-U20：步骤向前推进后自动清零看门狗旧步计数",
+                st_next["current_step"] == "G5" and not st_next.get("watchdog"), st_next)
+
+        blk = agents.block()
+        _expect(bad, "KIT-U20：kit agents 同步包含看门狗开工自启与 30 分钟默认间隔条文",
+                "开工自启" in blk and "watchdog_interval_min=30" in blk and "--record-wake" in blk)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
             + test_u14_real_bsp_deliverables() + test_u15_real_bsp_sky3d() + test_u16_n3_ground_and_area_ref()
-            + test_u17_n4_far_structure_tier() + test_u18_scenery_val_callable() + test_u19_scenery_owner_and_n3_labels())
+            + test_u17_n4_far_structure_tier() + test_u18_scenery_val_callable()
+            + test_u19_scenery_owner_and_n3_labels() + test_u20_watchdog_config_and_counters())
