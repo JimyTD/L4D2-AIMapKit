@@ -1499,6 +1499,197 @@ def test_u23_owner_bands_and_real_rays() -> int:
     return bad[0]
 
 
+def test_u24_n2_ground_models_and_sky3d() -> int:
+    """KIT-U24 (P-kit-n2-ground-model-block-and-sky3d-20261222):
+    1) `_is_n2_passable_ground_model` skips low (< near_h) ground-owned props and slender street lamps,
+       while NEVER skipping unregistered (`own is None`) models or tall wide ground models;
+    2) Real compiled BSP with 1:32 3D skybox + `sky_camera`: built registered skybox building clears N2
+       skybox void along its azimuth, while empty skybox / unbuilt registered skybox still fails N2;
+    3) Foreground low ground-owned hoarding model does not create false N2 sector gap in front of a
+       registered building behind it."""
+    import scenery
+    import selftest
+    import vdesign
+    import vmap
+    import vsamples
+    from types import SimpleNamespace
+    import numpy as np
+
+    bad = [0]
+    U = scenery.U
+    near_h_u = 3.0 * U
+    reg_by_id = {
+        "ground:G1": {"id": "ground:G1", "kind": "ground"},
+        "scenery:grove": {"id": "scenery:grove", "kind": "scenery"},
+    }
+    _expect(bad, "KIT-U24：归属 ground 且高 < 3m 的围挡道具允许 N2 穿透",
+            scenery._is_n2_passable_ground_model(
+                {"own": {"id": "ground:G1"}, "mat": "models/props_street/hoarding.mdl",
+                 "lo": np.array([0.0, 0.0, 0.0]), "hi": np.array([3 * U, 0.5 * U, 2.4 * U])},
+                reg_by_id, near_h_u))
+    _expect(bad, "KIT-U24：归属 ground 的细柱路灯允许 N2 穿透",
+            scenery._is_n2_passable_ground_model(
+                {"own": {"id": "ground:G1"}, "mat": "models/props_street/street_lamp.mdl",
+                 "lo": np.array([0.0, 0.0, 0.0]), "hi": np.array([0.5 * U, 0.9 * U, 4.1 * U])},
+                reg_by_id, near_h_u))
+    _expect(bad, "KIT-U24 防放水：未登记（own=None）的高大集装箱/模型绝不被 N2 跳过",
+            not scenery._is_n2_passable_ground_model(
+                {"own": {"id": None}, "mat": "models/props_junk/container.mdl",
+                 "lo": np.array([0.0, 0.0, 0.0]), "hi": np.array([6 * U, 3 * U, 4 * U])},
+                reg_by_id, near_h_u))
+    _expect(bad, "KIT-U24 防放水：归属 ground 但高≥3m且宽>1.25m的越界大树不被跳过",
+            not scenery._is_n2_passable_ground_model(
+                {"own": {"id": "ground:G1"}, "mat": "models/props_foliage/urban_streettree01.mdl",
+                 "lo": np.array([0.0, 0.0, 0.0]), "hi": np.array([3.9 * U, 3.7 * U, 7.3 * U])},
+                reg_by_id, near_h_u))
+
+    g = selftest.game_dir()
+    if not g or not (Path(g) / "bin" / "vbsp.exe").exists():
+        print("NOTE KIT-U24：本机无 vbsp，跳过真实 BSP 测例")
+        return bad[0]
+
+    def _run_sky_case(build_sky_tower: bool):
+        tmp, proj = selftest.fresh()
+        try:
+            selftest.chain(proj)
+            def mutate(m):
+                # Sealed 1:32 3D skybox room around sky_camera (4096, 4096, 4096)
+                m.box((3840, 3840, 3840), (4352, 4352, 3856), mat="tools/toolsskybox")
+                m.box((3840, 3840, 4336), (4352, 4352, 4352), mat="tools/toolsskybox")
+                m.box((3840, 3840, 3856), (3856, 4352, 4336), mat="tools/toolsskybox")
+                m.box((4336, 3840, 3856), (4352, 4352, 4336), mat="tools/toolsskybox")
+                m.box((3856, 3840, 3856), (4336, 3856, 4336), mat="tools/toolsskybox")
+                m.box((3856, 4336, 3856), (4336, 4352, 4336), mat="tools/toolsskybox")
+                cam = m.ent("sky_camera")
+                cam["origin"] = "4096 4096 4096"
+                cam["scale"] = "32"
+                if build_sky_tower:
+                    # World target: east tower spanning x=[180..220]m, y=[-120..120]m, z=[0..40]m
+                    # In 1:32 skybox around (4096,4096,4096): dx=[221..271]u, dy=[-148..148]u, dz=[0..49]u
+                    m.box((4096 + 221, 4096 - 148, 4096), (4096 + 271, 4096 + 148, 4096 + 50), mat="concrete/wall_ext_01")
+            bsp = vsamples.build(proj, "u24_sky_" + ("built" if build_sky_tower else "empty"),
+                                 mutate, Path(g) / "bin" / "vbsp.exe", Path(g))
+            md = vmap.MapData(bsp)
+            spec = {
+                "level": 1,
+                "layout": {"origin_m": [0.0, 0.0]},
+                "structures": [],
+                "areas": [{"id": "a1", "data": {
+                    "area": [[15, 8], [32, 8], [32, 18], [15, 18]],
+                    "route": {"main": [[18, 13], [28, 13]]},
+                    "structures": [],
+                    "scenery": [
+                        {"id": "sky_east_tower", "what": "东侧天空盒高楼", "type": "building_row",
+                         "tier": "sky", "place": "skybox",
+                         "poly": [[175, -125], [225, -125], [225, 125], [175, 125]], "size_m": [50, 250, 40]},
+                    ],
+                    "ground": [{"id": "G1", "surface": "paved", "elev_m": 0.0,
+                                "polys": [[[0, 0], [40, 0], [40, 20], [0, 20]]]}],
+                }}],
+            }
+            design = vdesign.Design(spec, [])
+            reg = scenery.registry(design)
+            tris = scenery.Tris(md, reg)
+            reg_by_id_loc = {r["id"]: r for r in reg}
+            p = np.array([22.0 * U, 13.0 * U, 64.0], float)
+            sd, so = scenery._ray_skybox(tris, p, np.array([1.0, 0.0, 0.0], float), 2000 * U, reg_by_id_loc)
+            return len(tris.skybox_V), sd, so
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    n_sb_built, sd_built, so_built = _run_sky_case(True)
+    _expect(bad, "KIT-U24 真实 BSP：已实建的 1:32 3D 天空盒楼经世界坐标投影后命中已登记 sky_east_tower",
+            n_sb_built > 0 and so_built is not None and so_built["id"] == "scenery:sky_east_tower" and 140 < sd_built / U < 180,
+            (n_sb_built, sd_built / U if sd_built < 1e9 else None, so_built))
+    n_sb_empty, sd_empty, so_empty = _run_sky_case(False)
+    _expect(bad, "KIT-U24 真实 BSP 防放水：仅写设计未实建天空盒楼时 _ray_skybox 不放行（返回 None）",
+            n_sb_empty == 0 and so_empty is None, (n_sb_empty, so_empty))
+
+    # End-to-end _n1_n2 check: foreground low ground hoarding in front of registered building does not trigger false gap
+    tmp2, proj2 = selftest.fresh()
+    try:
+        selftest.chain(proj2)
+        def add_ring(m):
+            # Four registered buildings surrounding the courtyard sample at (22m, 13m) = (866u, 512u)
+            m.box((1060, 260, 0), (1180, 760, 240), mat="brick/brick_ext_07")   # east
+            m.box((540, 260, 0), (660, 760, 240), mat="brick/brick_ext_07")     # west
+            m.box((660, 700, 0), (1060, 760, 240), mat="brick/brick_ext_07")    # north
+            m.box((660, 260, 0), (1060, 320, 240), mat="brick/brick_ext_07")    # south
+        bsp2 = vsamples.build(proj2, "u24_hoard", add_ring, Path(g) / "bin" / "vbsp.exe", Path(g))
+        md2 = vmap.MapData(bsp2)
+        spec2 = {
+            "level": 1,
+            "layout": {"origin_m": [0.0, 0.0]},
+            "structures": [],
+            "areas": [{"id": "a1", "data": {
+                "area": [[17, 9], [26, 9], [26, 17], [17, 17]],
+                "route": {"main": [[18, 13], [25, 13]]},
+                "structures": [
+                    {"outline": "way/e", "name": "东", "grade": "外立面", "height_m": 6.1,
+                     "footprint_m": [[1060/U, 260/U], [1180/U, 260/U], [1180/U, 760/U], [1060/U, 760/U]]},
+                    {"outline": "way/w", "name": "西", "grade": "外立面", "height_m": 6.1,
+                     "footprint_m": [[540/U, 260/U], [660/U, 260/U], [660/U, 760/U], [540/U, 760/U]]},
+                    {"outline": "way/n", "name": "北", "grade": "外立面", "height_m": 6.1,
+                     "footprint_m": [[660/U, 700/U], [1060/U, 700/U], [1060/U, 760/U], [660/U, 760/U]]},
+                    {"outline": "way/s", "name": "南", "grade": "外立面", "height_m": 6.1,
+                     "footprint_m": [[660/U, 260/U], [1060/U, 260/U], [1060/U, 320/U], [660/U, 320/U]]},
+                ],
+                "scenery": [],
+                "ground": [{"id": "G1", "surface": "paved", "elev_m": 0.0,
+                            "polys": [[[14, 6], [30, 6], [30, 20], [14, 20]]]}],
+            }}],
+        }
+        design2 = vdesign.Design(spec2, [])
+        reg2 = scenery.registry(design2)
+        tris2 = scenery.Tris(md2, reg2)
+        # Place a low (2.4m) hoarding model owned by ground:G1 right in front of the east building
+        hlo = np.array([940.0, 360.0, 0.0], float)
+        hhi = np.array([960.0, 660.0, 2.4 * U], float)
+        box_h = np.asarray(scenery._box_tris(hlo, hhi), float)
+        hv = box_h.reshape(-1, 3)
+        ht = np.arange(len(hv)).reshape(-1, 3)
+        own_h = {"id": "ground:G1", "origin": (950.0 / U, 510.0 / U, 0.0)}
+        tris2.V = np.concatenate([tris2.V, box_h], 0)
+        tris2.mat = list(tris2.mat) + ["models/props_street/hoarding.mdl"] * len(box_h)
+        tris2.kind = list(tris2.kind) + ["model"] * len(box_h)
+        tris2.obj = list(tris2.obj) + [own_h] * len(box_h)
+        tris2.fid = list(tris2.fid) + [("model", 99999)] * len(box_h)
+        tris2.n = len(tris2.V)
+        tris2.ctr, tris2.lo, tris2.hi = tris2.V.mean(1), tris2.V.min(1), tris2.V.max(1)
+        tris2.nz = np.concatenate([tris2.nz, np.zeros(len(box_h))])
+        tris2.vert = np.abs(tris2.nz) < 0.5
+        tris2.solid = np.array([k in ("face", "model") for k in tris2.kind], bool)
+        tris2.sky = np.array([k == "sky" for k in tris2.kind], bool)
+        tris2.is_world = np.array([k in ("face", "sky") for k in tris2.kind], bool)
+        tris2.hitmask = tris2.solid | tris2.sky
+        tris2.models.append({"vm": {"verts": hv, "tris": ht, "lo": hlo, "hi": hhi},
+                             "mat": "models/props_street/hoarding.mdl", "own": own_h, "lo": hlo, "hi": hhi})
+        tris2.model_lo = np.stack([mm["lo"] for mm in tris2.models], 0)
+        tris2.model_hi = np.stack([mm["hi"] for mm in tris2.models], 0)
+        tris2.model_trans = np.array([False for _ in tris2.models], bool)
+        idx2 = scenery.Index(tris2)
+        occl2 = np.flatnonzero(tris2.hitmask)
+        dec2 = {
+            "scene_outdoor_min_samples": 1, "scene_outdoor_sample_area_m2": 2500,
+            "scene_extent_min_m": 150, "scene_near_band_min_h_m": 3.0,
+            "scene_vertical_reach_m": 150, "scene_sector_cover_min": 0.6, "scene_sector_gap_max_deg": 10.0,
+        }
+        n2_fails = []
+        class _N2Rep:
+            notes = []
+            def add(self, cid, msg, *a, **kw):
+                if kw.get("severity", "FAIL") == "FAIL":
+                    n2_fails.append((cid, msg))
+            def object_checked(self, *a, **kw): pass
+        scenery._n1_n2(SimpleNamespace(level=1, spec=spec2, dec=lambda k: dec2.get(k)), _N2Rep(),
+                       tris2, idx2, occl2, reg2, [], [np.array([866.0, 512.0, 64.0], float)], 100.0, dec2, design2)
+        _expect(bad, "KIT-U24 真实 BSP：前景 2.4 m 地面围挡模型穿透看到后方东楼，N2 围合通过",
+                not n2_fails, n2_fails)
+    finally:
+        shutil.rmtree(tmp2, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -1506,4 +1697,4 @@ def run() -> int:
             + test_u17_n4_far_structure_tier() + test_u18_scenery_val_callable()
             + test_u19_scenery_owner_and_n3_labels() + test_u20_watchdog_config_and_counters()
             + test_u21_authorized_fix_approve() + test_u22_decisions_scope_and_guard()
-            + test_u23_owner_bands_and_real_rays())
+            + test_u23_owner_bands_and_real_rays() + test_u24_n2_ground_models_and_sky3d())

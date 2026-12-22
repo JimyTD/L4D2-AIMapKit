@@ -710,6 +710,17 @@ class Tris:
                 skybox.update(id(f) for f in leaf.faces)
         except (AttributeError, KeyError, ValueError):
             moved = {}
+        sky_cam_o, sky_cam_scale = None, 0.0
+        try:
+            cams = [e for e in md.ents if e["classname"].lower() == "sky_camera"]
+            if cams:
+                co = [float(x) for x in str(cams[0]["origin"]).split()]
+                if len(co) == 3:
+                    sky_cam_o = np.array(co, float)
+                    sky_cam_scale = float(cams[0]["scale"] or 0) or 16.0
+        except (AttributeError, KeyError, TypeError, ValueError):
+            sky_cam_o, sky_cam_scale = None, 0.0
+        sb_chunks, sb_owns = [], []
         for f, pts, _nout, ti in md.faces():
             if 0 <= int(getattr(f, "_dispinfo_ind", -1) or -1) < 10 ** 6:
                 continue   # 位移基面：真正的形状在 md.displacements() 里，两份都算会把地面算两遍
@@ -725,6 +736,14 @@ class Tris:
             elif m in VISIBLE_TOOLS[:2]:
                 tool = False
             kind = "sky" if sky else ("skybox" if id(f) in skybox else ("tool" if tool or flags & 0x80 else "face"))
+            if kind == "skybox" and not tool and not (flags & 0x80) and sky_cam_o is not None and sky_cam_scale > 0 and len(pts) >= 3:
+                wpts = (pts - sky_cam_o) * sky_cam_scale
+                wctr = wpts.mean(0) / U
+                sown = owner(reg, float(wctr[0]), float(wctr[1]), float(wctr[2]), tol=2.0, for_face=True, exclude_ground=True) if reg else None
+                if sown is not None:
+                    wV = np.repeat(wpts[:1], len(wpts) - 2, 0)
+                    sb_chunks.append(np.stack([wV, wpts[1:-1], wpts[2:]], 1))
+                    sb_owns += [sown["id"]] * (len(wpts) - 2)
             V = np.repeat(pts[:1], len(pts) - 2, 0)
             A = pts[1:-1]
             B = pts[2:]
@@ -791,6 +810,10 @@ class Tris:
             self.model_lo = np.zeros((0, 3), float)
             self.model_hi = np.zeros((0, 3), float)
             self.model_trans = np.zeros(0, bool)
+        self.skybox_V = np.concatenate(sb_chunks, 0) if sb_chunks else np.zeros((0, 3, 3), float)
+        self.skybox_own = sb_owns
+        self.skybox_lo = self.skybox_V.min(1) if len(self.skybox_V) else np.zeros((0, 3), float)
+        self.skybox_hi = self.skybox_V.max(1) if len(self.skybox_V) else np.zeros((0, 3), float)
 
 
 def _box_tris(lo, hi):
@@ -1476,10 +1499,19 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
     stray &= ~owned & ~edge
     any_edge = bool(edge.any())
     vert_reach_u = float(val(dec, "scene_vertical_reach_m")) * U
+    near_h_u = near_h * U
     reg_by_id = {r["id"]: r for r in reg}
     is_world = getattr(tris, "is_world", None)
     if is_world is None:
         is_world = np.array([k in ("face", "sky") for k in tris.kind], bool) if tris.n else np.zeros(0, bool)
+    if tris.n and bool(is_world.any()):
+        w_lo = tris.lo[is_world].min(axis=0)
+        w_hi = tris.hi[is_world].max(axis=0)
+        world_diag_u = math.hypot(float(w_hi[0] - w_lo[0]), float(w_hi[1] - w_lo[1]))
+    else:
+        world_diag_u = 0.0
+    real_reach = max(reach, world_diag_u + 64.0 * U)
+    skybox_reach = max(real_reach, 3000.0 * U)
     bad_void, bad_unowned, bad_wall, bad_sector = [], [], [], []
     for p in _pick(pts, 600):
         secs = _vista_at(vista, p[0] / U, p[1] / U)
@@ -1496,18 +1528,30 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
             if w_near is not None:
                 return
             pz = float(p[2])
-            wn = near[is_world[near]] if len(near) else np.zeros(0, np.int64)
+            full_near = np.intersect1d(idx.near(p[0], p[1], real_reach), occl) if real_reach > reach else near
+            full_inner = full_near[~edge[full_near]] if any_edge else full_near
+            wn = full_near[is_world[full_near]] if len(full_near) else np.zeros(0, np.int64)
             w_near = wn[(tris.lo[wn, 2] <= pz + 1.0) & (tris.hi[wn, 2] >= pz - 1.0)] if len(wn) else wn
-            wi = inner[is_world[inner]] if len(inner) else np.zeros(0, np.int64)
+            wi = full_inner[is_world[full_inner]] if len(full_inner) else np.zeros(0, np.int64)
             w_inner = wi[(tris.lo[wi, 2] <= pz + 1.0) & (tris.hi[wi, 2] >= pz - 1.0)] if len(wi) else wi
-            mn = _near_models(tris, p, reach, skip_trans=True)
-            m_near = mn[(tris.model_lo[mn, 2] <= pz + 1.0) & (tris.model_hi[mn, 2] >= pz - 1.0)] if len(mn) else mn
+            mn = _near_models(tris, p, real_reach, skip_trans=True)
+            if len(mn):
+                mn = mn[(tris.model_lo[mn, 2] <= pz + 1.0) & (tris.model_hi[mn, 2] >= pz - 1.0)]
+            if len(mn):
+                keep = np.array([not _is_n2_passable_ground_model(tris.models[int(mi)], reg_by_id, near_h_u) for mi in mn], bool)
+                mn = mn[keep]
+            m_near = mn
 
         def _real_horiz(deg, use_inner=False):
             _ensure_real_ctx()
             rad = math.radians(deg)
             u_dir = np.array([math.cos(rad), math.sin(rad), 0.0], float)
-            return _ray_real(tris, w_inner if use_inner else w_near, m_near, p, u_dir, reach, reg, reg_by_id)
+            rd, rkind, ro, rmat = _ray_real(tris, w_inner if use_inner else w_near, m_near, p, u_dir, real_reach, reg, reg_by_id)
+            if rkind in (None, "sky"):
+                sd, so = _ray_skybox(tris, p, u_dir, skybox_reach, reg_by_id)
+                if so is not None and (so["z1"] - so["z0"]) >= near_h:
+                    return sd, "skybox", so, "skybox"
+            return rd, rkind, ro, rmat
 
         void, unowned, wall = 0, 0, 0
         degs, wall_degs = [], []
@@ -1523,7 +1567,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 if jj < 0 or tris.kind[jj] == "sky" or not owned[jj]:
                     if not in_sectors(i, secs):
                         rd, rkind, ro, _ = _real_horiz(i, use_inner=True)
-                        if rkind in ("face", "model") and ro is not None:
+                        if rkind in ("face", "model", "skybox") and ro is not None:
                             if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
                                 vert[i] = True
                         else:
@@ -1533,7 +1577,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
             elif j < 0:
                 if not in_sectors(i, secs):
                     rd, rkind, ro, _ = _real_horiz(i, use_inner=False)
-                    if rkind in ("face", "model") and ro is not None:
+                    if rkind in ("face", "model", "skybox") and ro is not None:
                         if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
                             vert[i] = True
                     else:
@@ -1543,7 +1587,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
             elif tris.kind[j] == "sky":
                 if not in_sectors(i, secs):
                     rd, rkind, ro, _ = _real_horiz(i, use_inner=False)
-                    if rkind in ("face", "model") and ro is not None:
+                    if rkind in ("face", "model", "skybox") and ro is not None:
                         if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
                             vert[i] = True
                     else:
@@ -1589,7 +1633,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 j = int(hit[i])
                 use_in = bool(j >= 0 and any_edge and bool(edge[j]))
                 rd, rkind, ro, _ = _real_horiz(i, use_inner=use_in)
-                if rkind in ("face", "model") and ro is not None and ro["kind"] != "ground" \
+                if rkind in ("face", "model", "skybox") and ro is not None and ro["kind"] != "ground" \
                         and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
                     vert[i] = True
             cov, worst = _sector_stats(vert)
@@ -2000,6 +2044,64 @@ def _ray_real(tris, world_idx, model_idx, origin, direction, reach, reg, reg_by_
                 best_mat = rec["mat"]
                 best_owner = reg_by_id.get(oid) if oid else None
     return best_d, best_kind, best_owner, best_mat
+
+
+def _is_n2_passable_ground_model(rec, reg_by_id, near_h_u: float) -> bool:
+    """True when a foreground model owned by a `ground` polygon is a low decorative/gameplay prop
+    (height < near_h) or a slender street lamp/pole that should not mask tall buildings behind it in N2.
+
+    Unregistered models (`own is None`) and tall wide ground models (e.g. off-band trees or giant crates)
+    are NEVER skipped so N1/N2 anti-cheat remains intact.
+    """
+    oid = (rec.get("own") or {}).get("id")
+    if not oid:
+        return False
+    o = reg_by_id.get(oid)
+    if o is None or o.get("kind") != "ground":
+        return False
+    lo, hi = rec["lo"], rec["hi"]
+    h_u = float(hi[2] - lo[2])
+    if h_u < near_h_u:
+        return True
+    mat = str(rec.get("mat") or "")
+    span_xy = max(float(hi[0] - lo[0]), float(hi[1] - lo[1]))
+    if span_xy <= 1.25 * U and any(k in mat for k in ("lamp", "light", "pole", "post")):
+        return True
+    return False
+
+
+def _ray_skybox(tris, origin, direction, reach, reg_by_id):
+    """Ray-cast against world-projected real BSP 3D skybox faces belonging to registered skybox objects."""
+    import numpy as np
+    sb_V = getattr(tris, "skybox_V", None)
+    if sb_V is None or not len(sb_V):
+        return float("inf"), None
+    pz = float(origin[2])
+    z_mask = (tris.skybox_lo[:, 2] <= pz + 1.0) & (tris.skybox_hi[:, 2] >= pz - 1.0)
+    if not z_mask.any():
+        return float("inf"), None
+    cand = np.flatnonzero(z_mask)
+    V = sb_V[cand]
+    e1, e2 = V[:, 1] - V[:, 0], V[:, 2] - V[:, 0]
+    h = np.cross(direction, e2)
+    det = (e1 * h).sum(1)
+    ok = np.abs(det) > 1e-9
+    if not ok.any():
+        return float("inf"), None
+    inv = np.zeros_like(det)
+    inv[ok] = 1.0 / det[ok]
+    s = origin - V[:, 0]
+    uu = inv * (s * h).sum(1)
+    q = np.cross(s, e1)
+    vv = inv * (q * direction).sum(1)
+    tt = inv * (e2 * q).sum(1)
+    good = ok & (uu >= -1e-6) & (vv >= -1e-6) & (uu + vv <= 1 + 1e-6) & (tt > 1e-4) & (tt <= reach)
+    if not good.any():
+        return float("inf"), None
+    hit_idx = np.flatnonzero(good)
+    k = hit_idx[np.argmin(tt[hit_idx])]
+    oid = tris.skybox_own[int(cand[k])]
+    return float(tt[k]), reg_by_id.get(oid)
 
 
 def _visual(c, rep, md, tris, reg, design, route, dec):
