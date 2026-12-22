@@ -1317,10 +1317,193 @@ def test_u22_decisions_scope_and_guard() -> int:
     return bad[0]
 
 
+def test_u23_owner_bands_and_real_rays() -> int:
+    """KIT-U23 (P-kit-g5-structure-face-owner-and-view-rays-20261221):
+    1) Tall narrow-trunk models split into trunk + crown proxies, while solid blocks stay 1 box;
+    2) N2 _bands includes d == 0.0 (sample point inside tree_line) in band 0 without leaking to band 1;
+    3) Real compiled BSP: N1 vertical building wall overlapping a smaller ground polygon falls back to
+       structure (not None) while unregistered open-ground wall still returns None; N3 real-mesh 3D rays
+       see past a foreground tall tree canopy to a registered building while still failing behind a solid wall."""
+    import scenery
+    import selftest
+    import vdesign
+    import vmap
+    import vsamples
+    from shapely.geometry import LineString
+    from types import SimpleNamespace
+    import numpy as np
+
+    bad = [0]
+    U = scenery.U
+
+    # 1) _model_proxy_boxes: narrow trunk + wide crown splits into 2; solid cube stays 1
+    trunk_v = np.array([
+        [-0.25 * U, -0.25 * U, 0.0], [0.25 * U, -0.25 * U, 0.0], [0.25 * U, 0.25 * U, 0.0], [-0.25 * U, 0.25 * U, 0.0],
+        [-0.25 * U, -0.25 * U, 2.0 * U], [0.25 * U, -0.25 * U, 2.0 * U], [0.25 * U, 0.25 * U, 2.0 * U], [-0.25 * U, 0.25 * U, 2.0 * U],
+        [-2.0 * U, -2.0 * U, 2.5 * U], [2.0 * U, -2.0 * U, 2.5 * U], [2.0 * U, 2.0 * U, 2.5 * U], [-2.0 * U, 2.0 * U, 2.5 * U],
+        [-2.0 * U, -2.0 * U, 7.0 * U], [2.0 * U, -2.0 * U, 7.0 * U], [2.0 * U, 2.0 * U, 7.0 * U], [-2.0 * U, 2.0 * U, 7.0 * U],
+    ], float)
+    trunk_t = np.array([[0, 1, 5], [0, 5, 4], [8, 9, 13], [8, 13, 12]], int)
+    vm_tree = {"verts": trunk_v, "tris": trunk_t, "lo": trunk_v.min(0), "hi": trunk_v.max(0)}
+    boxes_tree = scenery._model_proxy_boxes(vm_tree)
+    _expect(bad, "KIT-U23：高树模型按 2.2 m 拆为树干+树冠两盒且树干宽度收紧",
+            len(boxes_tree) == 2 and (boxes_tree[0][1][0] - boxes_tree[0][0][0]) / U < 1.0, boxes_tree)
+    solid_v = np.array([
+        [-2 * U, -2 * U, 0.0], [2 * U, -2 * U, 0.0], [2 * U, 2 * U, 0.0], [-2 * U, 2 * U, 0.0],
+        [-2 * U, -2 * U, 5 * U], [2 * U, -2 * U, 5 * U], [2 * U, 2 * U, 5 * U], [-2 * U, 2 * U, 5 * U],
+    ], float)
+    vm_solid = {"verts": solid_v, "tris": np.array([[0, 1, 5], [0, 5, 4], [1, 2, 6]], int), "lo": solid_v.min(0), "hi": solid_v.max(0)}
+    _expect(bad, "KIT-U23：上下等宽实心高柜保持单盒代理（不误拆）",
+            len(scenery._model_proxy_boxes(vm_solid)) == 1)
+
+    # 2) N2 _bands: sample inside registered tree_line (d == 0) satisfies 0-25m band, not 25-60m band
+    spec_b = {
+        "level": 1,
+        "layout": {"origin_m": [0.0, 0.0]},
+        "structures": [],
+        "areas": [{"id": "a1", "data": {
+            "route": {"main": [[0, 0], [40, 0]]},
+            "structures": [],
+            "scenery": [
+                {"id": "grove", "what": "院内树林", "type": "tree_line", "tier": "play", "count": 6,
+                 "poly": [[-10, -10], [10, -10], [10, 10], [-10, 10]], "size_m": [20, 20, 8]},
+            ],
+            "ground": [],
+        }}],
+    }
+    reg_b = scenery.registry(vdesign.Design(spec_b, []))
+    dec_b = {"scene_depth_bands_m": [25, 60], "scene_segment_min_deg": 3, "scene_near_band_min_deg": 10, "scene_near_band_min_h_m": 3.0}
+    band_fails = []
+    class _Rep:
+        notes = []
+        def add(self, cid, msg, *a, **kw):
+            if kw.get("severity", "FAIL") == "FAIL":
+                band_fails.append((cid, msg, kw.get("extra")))
+        def object_checked(self, *a, **kw): pass
+    scenery._bands(SimpleNamespace(level=1, spec=spec_b, dec=lambda k: dec_b.get(k)), _Rep(), reg_b,
+                   [np.array([0.0, 0.0, 64.0])], [], LineString([(0, 0), (40, 0)]), dec_b)
+    _expect(bad, "KIT-U23：N2 _bands 采样点身处树林内（d=0）满足 0–25 m 首段且不越权满足 25–60 m 段",
+            not any(x[2] == {"band": [0.0, 25.0]} for x in band_fails)
+            and any(x[2] == {"band": [25.0, 60.0]} for x in band_fails), band_fails)
+
+    # 3) Real compiled BSP tests: N1 vertical wall fallback + N3 real-mesh sightline past foreground tree
+    g = selftest.game_dir()
+    if not g or not (Path(g) / "bin" / "vbsp.exe").exists():
+        print("NOTE KIT-U23：本机无 vbsp，跳过真实 BSP 测例")
+        return bad[0]
+    tmp, proj = selftest.fresh()
+    try:
+        selftest.chain(proj)
+        def add_geom(m):
+            # Registered target building at x=[1000..1240]u, y=[420..620]u, z=[0..240]u
+            m.box((1000, 420, 0), (1240, 620, 240), mat="brick/brick_ext_07")
+            # Unregistered concrete wall on open ground at x=[320..340]u, y=[460..580]u, z=[0..160]u
+            m.box((320, 460, 0), (340, 580, 160), mat="concrete/wall_ext_01")
+            # Solid blocker wall at y=[640..656]u blocking v_wall_blocked looking north from y=540 at way/blocked_bldg y=[690..750]u
+            m.box((760, 640, 0), (920, 656, 180), mat="concrete/wall_ext_01")
+            m.box((760, 690, 0), (920, 750, 180), mat="brick/brick_ext_07")
+        bsp = vsamples.build(proj, "u23_rays", add_geom, Path(g) / "bin" / "vbsp.exe", Path(g))
+        md = vmap.MapData(bsp)
+        x0, x1 = 1000 / U, 1240 / U
+        y0, y1 = 420 / U, 620 / U
+        spec = {
+            "level": 1,
+            "layout": {"origin_m": [0.0, 0.0]},
+            "structures": [],
+            "areas": [{"id": "a1", "data": {
+                "area": [[4, 4], [36, 4], [36, 22], [4, 22]],
+                "route": {"main": [[12, 13], [24, 13]]},
+                "structures": [
+                    {"outline": "way/target_bldg", "name": "东楼", "grade": "可进入", "height_m": 6.1,
+                     "footprint_m": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]},
+                    {"outline": "way/blocked_bldg", "name": "北楼", "grade": "远景", "height_m": 4.6,
+                     "footprint_m": [[760 / U, 690 / U], [920 / U, 690 / U], [920 / U, 750 / U], [760 / U, 750 / U]]},
+                ],
+                "scenery": [],
+                "ground": [
+                    # Smaller ground (3x3 = 9 m²) than target_bldg (6.1x5.1 = 31 m²) overlapping its west wall x=x0
+                    {"id": "G_paving", "surface": "paved", "elev_m": 0.0,
+                     "polys": [[[x0 - 2.5, (y0 + y1) / 2 - 1.5], [x0 + 0.5, (y0 + y1) / 2 - 1.5],
+                                [x0 + 0.5, (y0 + y1) / 2 + 1.5], [x0 - 2.5, (y0 + y1) / 2 + 1.5]]]},
+                    {"id": "G_open", "surface": "paved", "elev_m": 0.0,
+                     "polys": [[[5.0, 8.0], [x0 - 2.5, 8.0], [x0 - 2.5, 18.0], [5.0, 18.0]]]},
+                ],
+                "views": [
+                    {"id": "v_tree_clear", "at": [760 / U, (y0 + y1) / 2], "yaw_deg": 0, "fov_deg": 90,
+                     "sees": ["structure:way/target_bldg"]},
+                    {"id": "v_wall_blocked", "at": [840 / U, 540 / U], "yaw_deg": 90, "fov_deg": 90,
+                     "sees": ["structure:way/blocked_bldg"]},
+                ],
+            }}],
+        }
+        design = vdesign.Design(spec, [])
+        reg = scenery.registry(design)
+        tris = scenery.Tris(md, reg)
+        # Inject a foreground tall narrow-trunk tree at (880u=22.4m, mid_y) directly between v_tree_clear (19.3m) and east wall (25.4m)
+        mid_y = (y0 + y1) / 2
+        shift = np.array([880.0, mid_y * U, 0.0])
+        tv_fg = trunk_v + shift
+        vm_fg = {"verts": tv_fg, "tris": trunk_t, "lo": tv_fg.min(0), "hi": tv_fg.max(0),
+                 "src": {"model": "models/props_foliage/urban_streettree01.mdl", "origin": [880.0, mid_y * U, 0.0]}}
+        # Also append a full-width blocking AABB proxy into tris to confirm real-mesh fallback overrides coarse AABB
+        box_fg = np.asarray(scenery._box_tris(vm_fg["lo"], vm_fg["hi"]), float)
+        tris.V = np.concatenate([tris.V, box_fg], 0)
+        tris.mat = list(tris.mat) + ["models/props_foliage/urban_streettree01.mdl"] * len(box_fg)
+        tris.kind = list(tris.kind) + ["model"] * len(box_fg)
+        own_fg = {"id": "ground:G_open", "origin": (880.0 / U, mid_y, 0.0)}
+        tris.obj = list(tris.obj) + [own_fg] * len(box_fg)
+        tris.fid = list(tris.fid) + [("model", id(vm_fg))] * len(box_fg)
+        tris.n = len(tris.V)
+        tris.ctr = tris.V.mean(1)
+        tris.lo = tris.V.min(1)
+        tris.hi = tris.V.max(1)
+        tris.nz = np.concatenate([tris.nz, np.zeros(len(box_fg))])
+        tris.vert = np.abs(tris.nz) < 0.5
+        tris.solid = np.array([k in ("face", "model") for k in tris.kind], bool)
+        tris.sky = np.array([k == "sky" for k in tris.kind], bool)
+        tris.is_world = np.array([k in ("face", "sky") for k in tris.kind], bool)
+        tris.hitmask = tris.solid | tris.sky
+        tris.models.append({"vm": vm_fg, "mat": "models/props_foliage/urban_streettree01.mdl",
+                            "own": own_fg, "lo": vm_fg["lo"], "hi": vm_fg["hi"]})
+        tris.model_lo = np.stack([mm["lo"] for mm in tris.models], 0)
+        tris.model_hi = np.stack([mm["hi"] for mm in tris.models], 0)
+        tris.model_trans = np.array([False for _ in tris.models], bool)
+
+        bldg_wall_idx = [j for j in range(tris.n) if tris.kind[j] == "face" and tris.vert[j]
+                         and abs(tris.ctr[j, 0] / U - x0) < 0.2 and abs(tris.ctr[j, 1] / U - mid_y) < 1.2
+                         and (tris.hi[j, 2] - tris.lo[j, 2]) / U > 0.6]
+        stray_wall_idx = [j for j in range(tris.n) if tris.kind[j] == "face" and tris.vert[j]
+                          and abs(tris.ctr[j, 0] / U - (340 / U)) < 0.2 and (tris.hi[j, 2] - tris.lo[j, 2]) / U > 0.6]
+        bldg_owners = [scenery._owner_at(tris, reg, j) for j in bldg_wall_idx]
+        stray_owners = [scenery._owner_at(tris, reg, j) for j in stray_wall_idx]
+        _expect(bad, "KIT-U23 真实 BSP：重叠更小铺地的建筑竖墙回退归属 structure 而非 None",
+                bool(bldg_owners) and all(o is not None and o["id"] == "structure:way/target_bldg" for o in bldg_owners), bldg_owners)
+        _expect(bad, "KIT-U23 真实 BSP：空地未登记竖墙仍返回 None（保留 N1 防放水红线）",
+                bool(stray_owners) and all(o is None for o in stray_owners), stray_owners)
+
+        idx = scenery.Index(tris)
+        occl = np.flatnonzero(tris.hitmask)
+        dec_v = {"scene_view_reach_m": 400, "scene_view_hit_share_min": 0.4}
+        v_fails = []
+        class _VRep:
+            notes = []
+            def add(self, cid, msg, *a, **kw):
+                if kw.get("severity", "FAIL") == "FAIL":
+                    v_fails.append((cid, msg))
+            def object_checked(self, *a, **kw): pass
+        scenery._views(SimpleNamespace(level=1, spec=spec, dec=lambda k: dec_v.get(k)), _VRep(), tris, idx, occl, reg, design, dec_v)
+        _expect(bad, "KIT-U23 真实 BSP：N3 真 3D 射线越过前景高冠树看到后方大楼通过，被实心墙挡住仍报错",
+                not any("v_tree_clear" in m for _, m in v_fails) and any("v_wall_blocked" in m for _, m in v_fails), v_fails)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
             + test_u14_real_bsp_deliverables() + test_u15_real_bsp_sky3d() + test_u16_n3_ground_and_area_ref()
             + test_u17_n4_far_structure_tier() + test_u18_scenery_val_callable()
             + test_u19_scenery_owner_and_n3_labels() + test_u20_watchdog_config_and_counters()
-            + test_u21_authorized_fix_approve() + test_u22_decisions_scope_and_guard())
+            + test_u21_authorized_fix_approve() + test_u22_decisions_scope_and_guard()
+            + test_u23_owner_bands_and_real_rays())

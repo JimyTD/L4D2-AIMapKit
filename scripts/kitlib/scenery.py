@@ -743,20 +743,28 @@ class Tris:
                 kinds += ["face"] * len(d["tris"])
                 objs += [None] * len(d["tris"])
                 fids += [("disp", d["src"].get("face"))] * len(d["tris"])
+        self.models = []
         for vm in md.visible_models():
             if not len(vm["tris"]):
                 continue
-            # 模型用外包盒当遮挡：几百 k 个三角面逐个投影太慢，150 m 外一棵树的外包盒和它的树冠是一个意思。
+            # 1D 粗扫用紧贴代理盒（高树/路灯按 2.2 m 拆树干+冠层两盒，避免冠下空气被当实心砖）；
+            # 保留真实模型网格索引供 N2/N3 未达标时做按需真 3D 射线复核。
             lo, hi = vm["lo"], vm["hi"]
             o = (float(vm["src"].get("origin", [0, 0, 0])[0]) / U, float(vm["src"].get("origin", [0, 0, 0])[1]) / U,
                  float(vm["src"].get("origin", [0, 0, 0])[2]) / U)
-            own = owner(reg, o[0], o[1], o[2]) if reg else None
-            box = _box_tris(lo, hi)
-            chunks.append(np.asarray(box, float))
-            mats += [(vm["src"].get("model") or "").lower()] * len(box)
-            kinds += ["model"] * len(box)
-            objs += [{"id": own["id"], "origin": o} if own else {"id": None, "origin": o} for _ in box]
-            fids += [("model", id(vm))] * len(box)
+            own = owner(reg, o[0], o[1], o[2], exclude_ground=True) if reg else None
+            if own is None and reg:
+                own = owner(reg, o[0], o[1], o[2])
+            mname = (vm["src"].get("model") or "").lower()
+            own_rec = {"id": own["id"], "origin": o} if own else {"id": None, "origin": o}
+            self.models.append({"vm": vm, "mat": mname, "own": own_rec, "lo": np.asarray(lo, float), "hi": np.asarray(hi, float)})
+            for blo, bhi in _model_proxy_boxes(vm):
+                box = _box_tris(blo, bhi)
+                chunks.append(np.asarray(box, float))
+                mats += [mname] * len(box)
+                kinds += ["model"] * len(box)
+                objs += [own_rec] * len(box)
+                fids += [("model", id(vm))] * len(box)
         self.V = np.concatenate(chunks, 0) if chunks else np.zeros((0, 3, 3))
         self.mat, self.kind, self.obj, self.fid = mats, kinds, objs, fids
         if self.V.size:
@@ -773,7 +781,16 @@ class Tris:
         # 挡视线、算内容：世界面和模型。天空面单独算“看到天”，天空盒几何两边都不算。
         self.solid = np.array([k in ("face", "model") for k in kinds], bool)
         self.sky = np.array([k == "sky" for k in kinds], bool)
+        self.is_world = np.array([k in ("face", "sky") for k in kinds], bool)
         self.hitmask = self.solid | self.sky
+        if self.models:
+            self.model_lo = np.stack([m["lo"] for m in self.models], 0)
+            self.model_hi = np.stack([m["hi"] for m in self.models], 0)
+            self.model_trans = np.array([any(w in m["mat"] for w in ("fence", "railing", "grate")) for m in self.models], bool)
+        else:
+            self.model_lo = np.zeros((0, 3), float)
+            self.model_hi = np.zeros((0, 3), float)
+            self.model_trans = np.zeros(0, bool)
 
 
 def _box_tris(lo, hi):
@@ -787,6 +804,47 @@ def _box_tris(lo, hi):
     for a, b, cc, d in quads:
         out += [[c[a], c[b], c[cc]], [c[a], c[cc], c[d]]]
     return out
+
+
+def _model_proxy_boxes(vm):
+    """Build 1 or 2 tight AABB proxies for a visible model.
+
+    Tall models with a narrow lower trunk/pole beneath a wider upper crown/head (trees, street lamps)
+    are split at `lo_z + 2.2 m` so eye-level rays pass naturally under the canopy instead of hitting
+    a full-width ground-to-crown solid brick.
+    """
+    import numpy as np
+    lo, hi = vm["lo"], vm["hi"]
+    if float(hi[2] - lo[2]) < 2.5 * U:
+        return [(lo, hi)]
+    W, T = vm.get("verts"), vm.get("tris")
+    if W is None or T is None or not len(T):
+        return [(lo, hi)]
+    full_area = max(float(hi[0] - lo[0]) * float(hi[1] - lo[1]), 1e-6)
+    z_split = float(lo[2]) + 2.2 * U
+    tv = W[T]
+    low_m = tv[:, :, 2].min(axis=1) < z_split
+    hi_m = tv[:, :, 2].max(axis=1) >= z_split
+    if not (low_m.any() and hi_m.any()):
+        return [(lo, hi)]
+    low_pts = W[W[:, 2] <= z_split + 0.1 * U]
+    if len(low_pts) < 3:
+        low_pts = tv[low_m].reshape(-1, 3)
+    llo = np.array([low_pts[:, 0].min(), low_pts[:, 1].min(), float(lo[2])], float)
+    lhi = np.array([low_pts[:, 0].max(), low_pts[:, 1].max(), min(float(hi[2]), z_split)], float)
+    if float(lhi[0] - llo[0]) * float(lhi[1] - llo[1]) >= 0.55 * full_area:
+        return [(lo, hi)]
+    hi_pts = W[W[:, 2] >= z_split - 0.1 * U]
+    if len(hi_pts) < 3:
+        hi_pts = tv[hi_m].reshape(-1, 3)
+    hlo = np.array([hi_pts[:, 0].min(), hi_pts[:, 1].min(), z_split], float)
+    hhi = np.array([hi_pts[:, 0].max(), hi_pts[:, 1].max(), float(hi[2])], float)
+    boxes = []
+    if lhi[2] > llo[2] + 1.0:
+        boxes.append((llo, lhi))
+    if hhi[2] > hlo[2] + 1.0:
+        boxes.append((hlo, hhi))
+    return boxes or [(lo, hi)]
 
 
 class Index:
@@ -1136,16 +1194,19 @@ def _registry_design(design):
 VEG_TYPES = ("tree", "tree_line", "hedge")
 
 
-def owner(reg, x, y, z_m=None, tol=0.6, for_face=False):
+def owner(reg, x, y, z_m=None, tol=0.6, for_face=False, exclude_ground=False):
     """(x,y) 米落在哪个登记对象里。
 
     1) 按 tol 外扩缓冲收集命中对象（不用严格 poly.contains，避免建筑外墙面正好落轮廓边界上时被更大的 ground 排挤）。
     2) 对笔刷面（for_face=True），若同时命中建筑/地面与纯模型植被树带，优先归建筑/地面（不让树带抢楼面；
        仅命中树带时仍归树带，保证 brushtrees 坏样本照常被 N8 拦下）。
-    3) 同优先级多个时取面积最小的那个（共墙归小的）。"""
+    3) 若 exclude_ground=True（用于高 > 0.6 m 竖直世界面），先排除 ground 候选再按面积取最小，
+       既保留空地未登记围挡/横幅返回 None 报 N1，又避免紧贴铺地的已登记楼墙被更小地面抢走后无回退。
+    4) 同优先级多个时取面积最小的那个（共墙归小的）。"""
     pt = Point(x, y)
     hits = [r for r in reg if (z_m is None or r["z0"] - tol <= z_m <= r["z1"] + tol)
             and r.get("pb") is not None
+            and (not exclude_ground or r["kind"] != "ground")
             and (r["pb"].contains(pt) if tol == 0.6 else r["poly"].buffer(tol).contains(pt))]
     if not hits:
         return None
@@ -1374,12 +1435,11 @@ def _owner_at(tris, reg, j):
             return next((r for r in reg if r["id"] == o["id"]), None)
         return None
     c = tris.ctr[j] / U
-    o = owner(reg, c[0], c[1], c[2], for_face=(tris.kind[j] == "face"))
     # 地面的高度带留了 3 m 给坡和台阶；但竖着的、高过 0.6 m 的面不是地面，是立在地上的墙/横幅/围挡。
-    # 不拦这一条，一圈 3 m 高的横幅会全部算成“地面”，N1 不报。
-    if o is not None and o["kind"] == "ground" and bool(tris.vert[j]) \
-            and (tris.hi[j, 2] - tris.lo[j, 2]) / U > 0.6:
-        return None
+    # 先从候选排除 ground 再回退到其余已登记对象：空地未登记围挡仍返回 None（N1 照报），
+    # 紧贴铺地的已登记建筑外墙则回退归属建筑本体，不被更小铺地抢走后误判无主。
+    is_tall_vert = bool(tris.vert[j]) and (tris.hi[j, 2] - tris.lo[j, 2]) / U > 0.6
+    o = owner(reg, c[0], c[1], c[2], for_face=(tris.kind[j] == "face"), exclude_ground=is_tall_vert)
     return o
 
 
@@ -1415,6 +1475,11 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
     stray = tall_model
     stray &= ~owned & ~edge
     any_edge = bool(edge.any())
+    vert_reach_u = float(val(dec, "scene_vertical_reach_m")) * U
+    reg_by_id = {r["id"]: r for r in reg}
+    is_world = getattr(tris, "is_world", None)
+    if is_world is None:
+        is_world = np.array([k in ("face", "sky") for k in tris.kind], bool) if tris.n else np.zeros(0, bool)
     bad_void, bad_unowned, bad_wall, bad_sector = [], [], [], []
     for p in _pick(pts, 600):
         secs = _vista_at(vista, p[0] / U, p[1] / U)
@@ -1422,6 +1487,28 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
         inner = near[~edge[near]] if any_edge else near
         d, hit = cast(tris, near, p, reach)
         d2, hit2 = cast(tris, inner, p, reach) if any_edge else (d, hit)
+        w_near = None
+        w_inner = None
+        m_near = None
+
+        def _ensure_real_ctx():
+            nonlocal w_near, w_inner, m_near
+            if w_near is not None:
+                return
+            pz = float(p[2])
+            wn = near[is_world[near]] if len(near) else np.zeros(0, np.int64)
+            w_near = wn[(tris.lo[wn, 2] <= pz + 1.0) & (tris.hi[wn, 2] >= pz - 1.0)] if len(wn) else wn
+            wi = inner[is_world[inner]] if len(inner) else np.zeros(0, np.int64)
+            w_inner = wi[(tris.lo[wi, 2] <= pz + 1.0) & (tris.hi[wi, 2] >= pz - 1.0)] if len(wi) else wi
+            mn = _near_models(tris, p, reach, skip_trans=True)
+            m_near = mn[(tris.model_lo[mn, 2] <= pz + 1.0) & (tris.model_hi[mn, 2] >= pz - 1.0)] if len(mn) else mn
+
+        def _real_horiz(deg, use_inner=False):
+            _ensure_real_ctx()
+            rad = math.radians(deg)
+            u_dir = np.array([math.cos(rad), math.sin(rad), 0.0], float)
+            return _ray_real(tris, w_inner if use_inner else w_near, m_near, p, u_dir, reach, reg, reg_by_id)
+
         void, unowned, wall = 0, 0, 0
         degs, wall_degs = [], []
         vert = np.zeros(360, bool)
@@ -1435,17 +1522,33 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 jj = int(hit2[i])
                 if jj < 0 or tris.kind[jj] == "sky" or not owned[jj]:
                     if not in_sectors(i, secs):
-                        void += 1
-                        degs.append(i)
+                        rd, rkind, ro, _ = _real_horiz(i, use_inner=True)
+                        if rkind in ("face", "model") and ro is not None:
+                            if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
+                                vert[i] = True
+                        else:
+                            void += 1
+                            degs.append(i)
                     continue
             elif j < 0:
-                void += 1
-                degs.append(i)
+                if not in_sectors(i, secs):
+                    rd, rkind, ro, _ = _real_horiz(i, use_inner=False)
+                    if rkind in ("face", "model") and ro is not None:
+                        if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
+                            vert[i] = True
+                    else:
+                        void += 1
+                        degs.append(i)
                 continue
             elif tris.kind[j] == "sky":
                 if not in_sectors(i, secs):
-                    void += 1
-                    degs.append(i)
+                    rd, rkind, ro, _ = _real_horiz(i, use_inner=False)
+                    if rkind in ("face", "model") and ro is not None:
+                        if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
+                            vert[i] = True
+                    else:
+                        void += 1
+                        degs.append(i)
                 continue
             elif stray[j]:
                 unowned += 1
@@ -1453,7 +1556,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
             o = _owner_at(tris, reg, jj)
             if o is None:
                 continue
-            if o["kind"] != "ground" and (o["z1"] - o["z0"]) >= near_h and d2[i] <= float(val(dec, "scene_vertical_reach_m")) * U:
+            if o["kind"] != "ground" and (o["z1"] - o["z0"]) >= near_h and d2[i] <= vert_reach_u:
                 vert[i] = True
         if void:
             bad_void.append((void, p, degs))
@@ -1466,16 +1569,31 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
         for i in range(360):
             if not vert[i] and in_sectors(i, secs):
                 vert[i] = True
-        cov = float(vert.mean())
-        worst, run = 0, 0
-        for v in vert:
-            if v:
-                worst = max(worst, run)
-                run = 0
-            else:
-                run += 1
-        worst = max(worst, run)
-        if cov < float(val(dec, "scene_sector_cover_min")) or worst > float(val(dec, "scene_sector_gap_max_deg")):
+        def _sector_stats(arr):
+            w, r = 0, 0
+            for v in arr:
+                if v:
+                    w = max(w, r)
+                    r = 0
+                else:
+                    r += 1
+            return float(arr.mean()), max(w, r)
+        cov, worst = _sector_stats(vert)
+        min_cov = float(val(dec, "scene_sector_cover_min"))
+        max_gap = float(val(dec, "scene_sector_gap_max_deg"))
+        if cov < min_cov or worst > max_gap:
+            # 1D 投影未达标时，用真实 3D 眼高水平射线（世界面 + 真实模型网格）复核未覆盖方位，
+            # 避免近处高冠树/挑檐顶板/透明栅栏在 1D 仰角带里盖死后方真实建筑。
+            for i in np.flatnonzero(~vert):
+                i = int(i)
+                j = int(hit[i])
+                use_in = bool(j >= 0 and any_edge and bool(edge[j]))
+                rd, rkind, ro, _ = _real_horiz(i, use_inner=use_in)
+                if rkind in ("face", "model") and ro is not None and ro["kind"] != "ground" \
+                        and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
+                    vert[i] = True
+            cov, worst = _sector_stats(vert)
+        if cov < min_cov or worst > max_gap:
             bad_sector.append((p, cov, worst))
     if bad_unowned:
         bad_unowned.sort(key=lambda r: -r[0])
@@ -1520,10 +1638,13 @@ def _bands(c, rep, reg, pts, vista, route, dec):
             hits = []
             for o in objs:
                 d = o["poly"].distance(q)
-                if not (near < d <= far):
+                if k == 0:
+                    if not (0.0 <= d <= far):
+                        continue
+                elif not (near < d <= far):
                     continue
                 w = max(o["poly"].bounds[2] - o["poly"].bounds[0], o["poly"].bounds[3] - o["poly"].bounds[1])
-                deg = angle_deg(w, d)
+                deg = 180.0 if d <= 1e-6 else angle_deg(w, d)
                 # 按真实 type 认，不按 boundary_kind：一块牌子挂上 boundary_kind: tree_line 不能顶替树带。
                 kind = o.get("type") or ("building" if o["kind"] == "structure" else "")
                 if k <= 1:
@@ -1759,6 +1880,128 @@ def _ray(tris, solid, origin, direction, reach):
     return float(tt[k]), int(solid[k])
 
 
+def _ray_hits_boxes(origin, direction, reach, los, his):
+    """Vectorized ray-AABB slab test returning boolean mask of boxes hit within (0, reach]."""
+    import numpy as np
+    if not len(los):
+        return np.zeros(0, bool)
+    zero = np.abs(direction) <= 1e-12
+    safe_d = np.where(zero, 1.0, direction)
+    inv = 1.0 / safe_d
+    t0 = (los - origin) * inv
+    t1 = (his - origin) * inv
+    if zero.any():
+        inside = (origin[zero] >= los[:, zero]) & (origin[zero] <= his[:, zero])
+        t0[:, zero] = np.where(inside, -np.inf, np.inf)
+        t1[:, zero] = np.where(inside, np.inf, -np.inf)
+    tmin = np.maximum(np.minimum(t0, t1).max(axis=1), 1e-4)
+    tmax = np.minimum(np.maximum(t0, t1).min(axis=1), reach)
+    return tmax >= tmin
+
+
+def _ray_box_tmin(origin, direction, reach, los, his):
+    """Vectorized ray-AABB slab test returning `(hit_mask, tmin_array)` within (0, reach]."""
+    import numpy as np
+    if not len(los):
+        return np.zeros(0, bool), np.zeros(0, float)
+    zero = np.abs(direction) <= 1e-12
+    safe_d = np.where(zero, 1.0, direction)
+    inv = 1.0 / safe_d
+    t0 = (los - origin) * inv
+    t1 = (his - origin) * inv
+    if zero.any():
+        inside = (origin[zero] >= los[:, zero]) & (origin[zero] <= his[:, zero])
+        t0[:, zero] = np.where(inside, -np.inf, np.inf)
+        t1[:, zero] = np.where(inside, np.inf, -np.inf)
+    tmin = np.maximum(np.minimum(t0, t1).max(axis=1), 1e-4)
+    tmax = np.minimum(np.maximum(t0, t1).min(axis=1), reach)
+    return tmax >= tmin, tmin
+
+
+def _ray_tris_raw(V, origin, direction, reach):
+    """Vectorized Möller–Trumbore on raw (M, 3, 3) triangles; returns nearest hit distance or inf."""
+    import numpy as np
+    if not len(V):
+        return float("inf")
+    e1, e2 = V[:, 1] - V[:, 0], V[:, 2] - V[:, 0]
+    h = np.cross(direction, e2)
+    det = (e1 * h).sum(1)
+    ok = np.abs(det) > 1e-9
+    if not ok.any():
+        return float("inf")
+    inv = np.zeros_like(det)
+    inv[ok] = 1.0 / det[ok]
+    s = origin - V[:, 0]
+    uu = inv * (s * h).sum(1)
+    q = np.cross(s, e1)
+    vv = inv * (q * direction).sum(1)
+    tt = inv * (e2 * q).sum(1)
+    good = ok & (uu >= -1e-6) & (vv >= -1e-6) & (uu + vv <= 1 + 1e-6) & (tt > 1e-4) & (tt <= reach)
+    return float(tt[good].min()) if good.any() else float("inf")
+
+
+def _near_models(tris, origin, reach, skip_trans=True):
+    """Return indices into `tris.models` whose XY AABB is within `reach` of `origin`."""
+    import numpy as np
+    models = getattr(tris, "models", None)
+    if not models:
+        return np.zeros(0, np.int64)
+    los, his = tris.model_lo, tris.model_hi
+    ox, oy = float(origin[0]), float(origin[1])
+    m = (his[:, 0] >= ox - reach) & (los[:, 0] <= ox + reach) & (his[:, 1] >= oy - reach) & (los[:, 1] <= oy + reach)
+    if skip_trans:
+        m &= ~tris.model_trans
+    return np.flatnonzero(m)
+
+
+def _ray_real(tris, world_idx, model_idx, origin, direction, reach, reg, reg_by_id, target_veg_id=None):
+    """True 3D raycast against real BSP world triangles plus real visible model meshes.
+
+    When `target_veg_id` is set (looking AT a vegetation scenery target), target-owned foliage models
+    match on their tight AABB envelope so rays don't slip through alpha-card leaf gaps to walls behind,
+    while all non-target foreground models still test their exact rendered mesh triangles.
+    Returns `(dist, kind, owner_dict, mat_str)` where `kind` is `"face"`, `"model"`, `"sky"`, or `None`.
+    """
+    import numpy as np
+    best_d = float("inf")
+    best_kind = None
+    best_owner = None
+    best_mat = ""
+    if len(world_idx):
+        dw, kw = _ray(tris, world_idx, origin, direction, reach)
+        if kw >= 0:
+            best_d = dw
+            best_kind = tris.kind[kw]
+            best_mat = str(tris.mat[kw])
+            best_owner = _owner_at(tris, reg, kw) if best_kind == "face" else None
+    if len(model_idx):
+        max_d = min(reach, best_d)
+        hit_m, tmins = _ray_box_tmin(origin, direction, max_d, tris.model_lo[model_idx], tris.model_hi[model_idx])
+        for pos in np.flatnonzero(hit_m):
+            mi = int(model_idx[pos])
+            rec = tris.models[mi]
+            oid = (rec.get("own") or {}).get("id")
+            if target_veg_id and oid == target_veg_id:
+                dm = float(tmins[pos])
+                if dm < best_d:
+                    best_d = dm
+                    best_kind = "model"
+                    best_mat = rec["mat"]
+                    best_owner = reg_by_id.get(oid)
+                continue
+            vm = rec["vm"]
+            W, T = vm.get("verts"), vm.get("tris")
+            if W is None or T is None or not len(T):
+                continue
+            dm = _ray_tris_raw(W[T], origin, direction, min(reach, best_d))
+            if dm < best_d:
+                best_d = dm
+                best_kind = "model"
+                best_mat = rec["mat"]
+                best_owner = reg_by_id.get(oid) if oid else None
+    return best_d, best_kind, best_owner, best_mat
+
+
 def _visual(c, rep, md, tris, reg, design, route, dec):
     """N6：地面 detail、overlay、天空盒、地面材质、植被、远景楼。全是“写了没有、在不在”。"""
     run_env = "N6" in getattr(rep, "want", {"N6"})
@@ -1963,6 +2206,7 @@ def _views(c, rep, tris, idx, occl, reg, design, dec):
     reach_u = float(val(dec, "scene_view_reach_m")) * U
     reach_m = reach_u / U
     hit_share_min = float(val(dec, "scene_view_hit_share_min"))
+    reg_by_id = {r["id"]: r for r in reg}
     for area_key, a in design.areas.items():
         aid = a.get("id") or area_key
         data = a["data"]
@@ -1989,6 +2233,8 @@ def _views(c, rep, tris, idx, occl, reg, design, dec):
             # Solid triangles near eye for true 3D line-of-sight checks (ground & upper-story building visibility)
             solid_near = near_occl[np.array([tris.kind[j] in ("face", "model") for j in near_occl], bool)] if len(near_occl) else np.zeros(0, np.int64)
             ground_tris = near_occl[np.array([tris.kind[j] == "face" and abs(tris.nz[j]) > 0.5 for j in near_occl], bool)] if len(near_occl) else np.zeros(0, np.int64)
+            world_horiz = horiz_occl[np.array([tris.kind[j] == "face" for j in horiz_occl], bool)] if len(horiz_occl) else np.zeros(0, np.int64)
+            models_near = None
             for ref in v.get("sees") or []:
                 kind, _, name = str(ref).partition(":")
                 # Prefer the target belonging to the view's own area when multiple areas share ground/scenery names (e.g. G_road)
@@ -2073,36 +2319,42 @@ def _views(c, rep, tris, idx, occl, reg, design, dec):
                 share = got / len(inside)
                 if share >= hit_share_min:
                     continue
-                # True 3D upper-elevation sightline check for tall buildings/trees standing above low foreground hedges/fences
+                # True 3D real-mesh sightline check along the target polygon's actual visible azimuth span in FOV
+                # (eye-level horizontal ray first, plus upward-pitched ray for tall buildings/trees above low hedges)
                 eye_z_m = p[2] / U
-                if len(solid_near) and o["z1"] > eye_z_m + 1.5:
-                    target_z_u = min(o["z1"] - 0.8, max(eye_z_m + 2.5, o["z1"] * 0.65)) * U
-                    cands_xy = [(q.x, q.y)]
-                    try:
-                        bcoords = list(o["poly"].exterior.coords)
-                        step_b = max(1, len(bcoords) // 8)
-                        cands_xy += [(bcoords[k][0], bcoords[k][1]) for k in range(0, len(bcoords), step_b)][:8]
-                    except Exception:
-                        pass
-                    up_ok, up_tot = 0, 0
-                    for cx, cy in cands_xy:
-                        az_c = math.degrees(math.atan2(cy - atm[1], cx - atm[0])) % 360
-                        if abs((az_c - yaw + 180) % 360 - 180) > half + 5:
+                if models_near is None:
+                    models_near = _near_models(tris, p, reach_u, skip_trans=True)
+                if len(world_horiz) or len(models_near):
+                    # Find actual 2D ray intersections from eye to target polygon inside FOV (2° step)
+                    profile_rays = []
+                    for a_off in np.arange(-half - 4.0, half + 4.1, 2.0):
+                        ang_d = (yaw + float(a_off)) % 360.0
+                        rad = math.radians(ang_d)
+                        seg2d = LineString([atm, (atm[0] + math.cos(rad) * reach_m, atm[1] + math.sin(rad) * reach_m)])
+                        inter = seg2d.intersection(o["poly"])
+                        if not inter.is_empty:
+                            d_poly = Point(atm[0], atm[1]).distance(inter)
+                            if 0.5 <= d_poly <= reach_m:
+                                profile_rays.append((rad, d_poly))
+                    real_ok, real_tot = 0, 0
+                    target_veg = o["id"] if (o["kind"] == "scenery" and o.get("type") in VEG_TYPES) else None
+                    target_z_u = min(o["z1"] - 0.8, max(eye_z_m + 2.5, o["z1"] * 0.65)) * U if o["z1"] > eye_z_m + 1.5 else p[2]
+                    for rad, d_poly in profile_rays:
+                        real_tot += 1
+                        u_h = np.array([math.cos(rad), math.sin(rad), 0.0], float)
+                        _, _, ho, _ = _ray_real(tris, world_horiz, models_near, p, u_h, reach_u, reg, reg_by_id, target_veg_id=target_veg)
+                        if ho is o or (ho is not None and ho["id"] == o["id"]):
+                            real_ok += 1
                             continue
-                        vec = np.array([cx * U - p[0], cy * U - p[1], target_z_u - p[2]], float)
-                        dist_t = float(np.linalg.norm(vec))
-                        if dist_t < 16.0 or dist_t > reach_u:
-                            continue
-                        pitch_deg = math.degrees(math.asin(max(-1.0, min(1.0, vec[2] / dist_t))))
-                        if pitch_deg > 35.0:
-                            continue
-                        up_tot += 1
-                        d_hit, k_hit = _ray(tris, solid_near, p, vec / dist_t, reach_u)
-                        if k_hit >= 0:
-                            ho = _owner_at(tris, reg, int(k_hit))
-                            if ho is o or (ho is not None and ho["id"] == o["id"]):
-                                up_ok += 1
-                    if up_tot and (up_ok / up_tot) >= hit_share_min:
+                        if o["z1"] > eye_z_m + 1.5:
+                            dz_u = target_z_u - p[2]
+                            dist_u = math.hypot(d_poly * U, dz_u)
+                            if dist_u > 16.0 and math.degrees(math.asin(max(-1.0, min(1.0, dz_u / dist_u)))) <= 35.0:
+                                u_up = np.array([math.cos(rad) * d_poly * U, math.sin(rad) * d_poly * U, dz_u], float) / dist_u
+                                _, _, ho2, _ = _ray_real(tris, world_horiz, models_near, p, u_up, reach_u, reg, reg_by_id, target_veg_id=target_veg)
+                                if ho2 is o or (ho2 is not None and ho2["id"] == o["id"]):
+                                    real_ok += 1
+                    if real_tot and (real_ok / real_tot) >= hit_share_min:
                         continue
                 blocked, blockers = None, []
                 blocked_label = None
