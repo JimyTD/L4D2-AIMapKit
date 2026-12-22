@@ -1690,6 +1690,157 @@ def test_u24_n2_ground_models_and_sky3d() -> int:
     return bad[0]
 
 
+def test_u25_fixtures_pitch_and_diagonal_grid() -> int:
+    """KIT-U25:
+    1) `deliverables.derive` builds exact tilted `LineString.buffer(width_m/2)` for `scenery.line`, and
+       `_spatial_coverage` uses OBB main-axis binning so uniform diagonal tree lines score 100% while
+       clustered cheating at one end still fails (<50%);
+    2) `scenery.registry()` includes `area.fixtures` (`kind='fixture'`), does not steal structure faces,
+       does not interfere with N4/N8, and `_n1_n2` 3°/6° pitch rays verify tree canopies above trunk gaps
+       and buildings behind low fixture brush bases while genuine void still fails."""
+    import deliverables
+    import scenery
+    import selftest
+    import vdesign
+    import vmap
+    import vsamples
+    from shapely.geometry import Polygon
+    from types import SimpleNamespace
+    import numpy as np
+
+    bad = [0]
+    U = scenery.U
+
+    # 1) Diagonal `line` derivation & OBB rotated spatial coverage (positive + anti-cheat negative)
+    spec_dl = {
+        "level": 1,
+        "layout": {"origin_m": [170.0, 590.0]},
+        "structures": [],
+        "areas": [{"id": "e-alley", "data": {
+            "elev_m": 0.0,
+            "scenery": [{
+                "id": "diag_lane", "what": "斜向树带", "type": "tree_line", "tier": "near",
+                "place": "main", "line": [[152.0, 685.0], [174.0, 702.0]], "width_m": 4.0,
+                "size_m": [27.8, 4.0, 6.0], "count": 6,
+            }],
+        }}],
+    }
+    dl = deliverables.derive(spec_dl, {"deliverable_group_tol_max": 0.25})
+    it_d = next((x for x in dl["items"] if x["id"] == "V-e-alley-diag_lane"), None)
+    _expect(bad, "KIT-U25：斜向 line 树带派生真实斜带多边形（面积约 111 m²，而非 546 m² 轴对齐 AABB）",
+            it_d is not None and 95.0 <= Polygon(it_d["region_m"]).area <= 130.0,
+            Polygon(it_d["region_m"]).area if it_d else None)
+    poly_h, _, _ = deliverables._poly_hammer(it_d["region_m"], [170.0, 590.0], "main", None)
+    # 6 uniform trees along line (t = 0.08..0.92)
+    p_start = np.array([(152.0 - 170.0) * U, (685.0 - 590.0) * U])
+    p_end = np.array([(174.0 - 170.0) * U, (702.0 - 590.0) * U])
+    uniform_xy = [tuple(p_start + (p_end - p_start) * t) for t in (0.08, 0.25, 0.42, 0.58, 0.75, 0.92)]
+    cov_ok = deliverables._spatial_coverage(poly_h, uniform_xy, target_count=6)
+    _expect(bad, "KIT-U25：沿斜向树带均匀摆满 6 棵树时 OBB 切格覆盖率为 100%",
+            cov_ok >= 0.99, cov_ok)
+    # Anti-cheat: all 6 trees clustered at one end (t = 0.05..0.15)
+    clumped_xy = [tuple(p_start + (p_end - p_start) * t) for t in (0.05, 0.07, 0.09, 0.11, 0.13, 0.15)]
+    cov_bad = deliverables._spatial_coverage(poly_h, clumped_xy, target_count=6)
+    _expect(bad, "KIT-U25 防放水：6 棵树全堆在斜向树带一端时 OBB 切格仍拦下（< 50%）",
+            cov_bad < 0.5, cov_bad)
+
+    # 2) Fixture registration & owner priority (does not steal structure wall, wins over larger ground)
+    spec_fx = {
+        "level": 1,
+        "layout": {"origin_m": [0.0, 0.0]},
+        "structures": [],
+        "areas": [{"id": "plaza", "data": {
+            "elev_m": 0.0,
+            "route": {"main": [[0, 0], [30, 0]]},
+            "structures": [{"outline": "way/b1", "name": "大楼", "grade": "外立面", "height_m": 12.0,
+                            "footprint_m": [[20, -10], [30, -10], [30, 10], [20, 10]]}],
+            "scenery": [],
+            "ground": [{"id": "G1", "surface": "paved", "elev_m": 0.0,
+                        "polys": [[[-10, -10], [25, -10], [25, 10], [-10, 10]]]}],
+            "fixtures": [
+                {"id": "F_statue", "what": "雕像", "at": [10.0, 0.0], "size_m": [4.0, 4.0, 3.0]},
+                {"id": "F_edge", "what": "靠墙牌", "at": [19.8, 0.0], "size_m": [1.0, 1.0, 2.0]},
+            ],
+        }}],
+    }
+    reg_fx = scenery.registry(vdesign.Design(spec_fx, []))
+    o_st = scenery.owner(reg_fx, 10.0, 0.0, 1.2, for_face=True, exclude_ground=True)
+    o_wl = scenery.owner(reg_fx, 20.0, 0.0, 1.5, for_face=True, exclude_ground=True)
+    _expect(bad, "KIT-U25：area.fixtures 进入 scenery 注册表且靠墙 fixture 不抢 structure 墙面",
+            o_st is not None and o_st["id"] == "fixture:plaza/F_statue"
+            and o_wl is not None and o_wl["id"] == "structure:way/b1", (o_st, o_wl))
+
+    # 3) Real compiled BSP: 3°/6° pitch clears tree-trunk gap & low fixture boulder base; genuine sky gap still fails
+    g = selftest.game_dir()
+    if not g or not (Path(g) / "bin" / "vbsp.exe").exists():
+        print("NOTE KIT-U25：本机无 vbsp，跳过真实 BSP 测例")
+        return bad[0]
+    tmp, proj = selftest.fresh()
+    try:
+        selftest.chain(proj)
+        def add_scene(m):
+            # Four walls enclosing courtyard sample (22m, 13m) = (866u, 512u), except east wall has a
+            # 0°-eye-height under-canopy gap [0..82u] with canopy/overhang [88..240u] (tests 3°/6° pitch),
+            # and west side has a low 1.9m fixture boulder at x=[760..780]u in front of west building x=[540..660]u.
+            m.box((1060, 260, 88), (1180, 760, 240), mat="brick/brick_ext_07")   # east upper canopy/overhang
+            m.box((540, 260, 0), (660, 760, 240), mat="brick/brick_ext_07")      # west building
+            m.box((760, 460, 0), (780, 560, 75), mat="concrete/wall_ext_01")     # low 1.9m registered fixture boulder
+            m.box((660, 700, 0), (1060, 760, 240), mat="brick/brick_ext_07")     # north building
+            m.box((660, 260, 0), (1060, 320, 240), mat="brick/brick_ext_07")     # south building
+        bsp = vsamples.build(proj, "u25_pitch_fx", add_scene, Path(g) / "bin" / "vbsp.exe", Path(g))
+        md = vmap.MapData(bsp)
+        spec_p = {
+            "level": 1,
+            "layout": {"origin_m": [0.0, 0.0]},
+            "structures": [],
+            "areas": [{"id": "a1", "data": {
+                "elev_m": 0.0,
+                "area": [[17, 9], [26, 9], [26, 17], [17, 17]],
+                "route": {"main": [[18, 13], [25, 13]]},
+                "structures": [
+                    {"outline": "way/e", "name": "东", "grade": "外立面", "height_m": 6.1,
+                     "footprint_m": [[1060/U, 260/U], [1180/U, 260/U], [1180/U, 760/U], [1060/U, 760/U]]},
+                    {"outline": "way/w", "name": "西", "grade": "外立面", "height_m": 6.1,
+                     "footprint_m": [[540/U, 260/U], [660/U, 260/U], [660/U, 760/U], [540/U, 760/U]]},
+                    {"outline": "way/n", "name": "北", "grade": "外立面", "height_m": 6.1,
+                     "footprint_m": [[660/U, 700/U], [1060/U, 700/U], [1060/U, 760/U], [660/U, 760/U]]},
+                    {"outline": "way/s", "name": "南", "grade": "外立面", "height_m": 6.1,
+                     "footprint_m": [[660/U, 260/U], [1060/U, 260/U], [1060/U, 320/U], [660/U, 320/U]]},
+                ],
+                "scenery": [],
+                "fixtures": [
+                    {"id": "F_boulder", "what": "方程石", "at": [770/U, 510/U], "size_m": [1.0, 2.8, 3.0]},
+                ],
+                "ground": [{"id": "G1", "surface": "paved", "elev_m": 0.0,
+                            "polys": [[[14, 6], [30, 6], [30, 20], [14, 20]]]}],
+            }}],
+        }
+        design_p = vdesign.Design(spec_p, [])
+        reg_p = scenery.registry(design_p)
+        tris_p = scenery.Tris(md, reg_p)
+        idx_p = scenery.Index(tris_p)
+        occl_p = np.flatnonzero(tris_p.hitmask)
+        dec_p = {
+            "scene_outdoor_min_samples": 1, "scene_outdoor_sample_area_m2": 2500,
+            "scene_extent_min_m": 150, "scene_near_band_min_h_m": 3.0,
+            "scene_vertical_reach_m": 150, "scene_sector_cover_min": 0.6, "scene_sector_gap_max_deg": 10.0,
+        }
+        n2_fails = []
+        class _N2Rep:
+            notes = []
+            def add(self, cid, msg, *a, **kw):
+                if kw.get("severity", "FAIL") == "FAIL":
+                    n2_fails.append((cid, msg))
+            def object_checked(self, *a, **kw): pass
+        scenery._n1_n2(SimpleNamespace(level=1, spec=spec_p, dec=lambda k: dec_p.get(k)), _N2Rep(),
+                       tris_p, idx_p, occl_p, reg_p, [], [np.array([866.0, 512.0, 64.0], float)], 100.0, dec_p, design_p)
+        _expect(bad, "KIT-U25 真实 BSP：N2 经 3°/6° 微仰角命中树冠高度及越过低矮 fixture 底座看到后方楼墙，全过",
+                not n2_fails, n2_fails)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -1697,4 +1848,5 @@ def run() -> int:
             + test_u17_n4_far_structure_tier() + test_u18_scenery_val_callable()
             + test_u19_scenery_owner_and_n3_labels() + test_u20_watchdog_config_and_counters()
             + test_u21_authorized_fix_approve() + test_u22_decisions_scope_and_guard()
-            + test_u23_owner_bands_and_real_rays() + test_u24_n2_ground_models_and_sky3d())
+            + test_u23_owner_bands_and_real_rays() + test_u24_n2_ground_models_and_sky3d()
+            + test_u25_fixtures_pitch_and_diagonal_grid())

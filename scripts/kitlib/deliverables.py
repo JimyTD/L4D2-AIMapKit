@@ -18,7 +18,7 @@ import math
 import re
 from pathlib import Path
 
-from shapely.geometry import Point, Polygon, box as sbox
+from shapely.geometry import LineString, Point, Polygon, box as sbox
 from shapely.ops import unary_union
 
 from project import rd, root, wr
@@ -487,11 +487,18 @@ def derive(spec: dict, dec: dict, ok=None) -> dict:
             if not sc_regs and sc.get("line"):
                 ln = sc["line"]
                 if isinstance(ln, list) and len(ln) >= 2:
-                    xs = [float(p[0]) for p in ln]
-                    ys = [float(p[1]) for p in ln]
-                    pad = 2.0
-                    pts = [[min(xs) - pad, min(ys) - pad], [max(xs) + pad, min(ys) - pad],
-                           [max(xs) + pad, max(ys) + pad], [min(xs) - pad, max(ys) + pad]]
+                    line_pts = [(float(p[0]), float(p[1])) for p in ln]
+                    sz = sc.get("size_m") if isinstance(sc.get("size_m"), (list, tuple)) else []
+                    w_m = float(sc.get("width_m") or (sz[1] if len(sz) >= 2 and sz[1] else 0.0) or 4.0)
+                    half_w = max(w_m / 2.0, 0.5)
+                    buf = LineString(line_pts).buffer(half_w, cap_style=2, join_style=2)
+                    if not buf.is_empty and isinstance(buf, Polygon):
+                        pts = [[round(float(x), 3), round(float(y), 3)] for x, y in list(buf.exterior.coords)[:-1]]
+                    else:
+                        xs = [p[0] for p in line_pts]
+                        ys = [p[1] for p in line_pts]
+                        pts = [[min(xs) - half_w, min(ys) - half_w], [max(xs) + half_w, min(ys) - half_w],
+                               [max(xs) + half_w, max(ys) + half_w], [min(xs) - half_w, max(ys) + half_w]]
                     sc_regs = [{"shell": pts}]
             if not sc_regs and sc.get("at"):
                 x, y = float(sc["at"][0]), float(sc["at"][1])
@@ -884,6 +891,70 @@ def _spatial_coverage(poly: Polygon, hit_xy: list[tuple[float, float]], target_c
     if w < 1e-3 or h < 1e-3:
         return 1.0
     max_grid = max(2, min(6, int(math.ceil(math.sqrt(max(target_count, 4))))))
+    # Diagonal/slender strips (poly fills < 50% of its world AABB): align the grid to the polygon's
+    # minimum rotated rectangle (OBB) so diagonal tree lines aren't penalized by empty off-diagonal AABB corners.
+    if poly.area < 0.5 * (w * h):
+        mrr = poly.minimum_rotated_rectangle
+        if isinstance(mrr, Polygon) and not mrr.is_empty:
+            rc = list(mrr.exterior.coords)[:4]
+            if len(rc) == 4:
+                p0, p1, p2 = rc[0], rc[1], rc[2]
+                e0 = (p1[0] - p0[0], p1[1] - p0[1])
+                e1 = (p2[0] - p1[0], p2[1] - p1[1])
+                l0 = math.hypot(e0[0], e0[1])
+                l1 = math.hypot(e1[0], e1[1])
+                if l0 >= 1e-3 and l1 >= 1e-3:
+                    if l0 >= l1:
+                        ox, oy = p0
+                        ux, uy, L = e0[0] / l0, e0[1] / l0, l0
+                        vx, vy, W = e1[0] / l1, e1[1] / l1, l1
+                    else:
+                        ox, oy = p1
+                        ux, uy, L = e1[0] / l1, e1[1] / l1, l1
+                        vx, vy, W = -e0[0] / l0, -e0[1] / l0, l0
+                    def _to_uv(pt):
+                        dx0, dy0 = pt[0] - ox, pt[1] - oy
+                        return (dx0 * ux + dy0 * uy, dx0 * vx + dy0 * vy)
+                    uv_hits = [_to_uv(pt) for pt in hit_xy]
+                    # Slender strip (e.g. 4 m wide tree_line): partition along the main axis into nu bins
+                    if L / max(W, 1e-3) >= 2.5 and W <= 320.0:
+                        nu = max(2, min(max(target_count, 2), 6, int(round(L / 256.0)) or 2))
+                        du = L / nu
+                        hit_bins = sum(
+                            1 for iu in range(nu)
+                            if any((iu * du - 1e-3 <= u <= (iu + 1) * du + 1e-3) and (-16.0 <= v <= W + 16.0)
+                                   for u, v in uv_hits)
+                        )
+                        return hit_bins / nu
+                    nu = max(2, min(max_grid, int(round(L / 256.0)) or 2))
+                    nv = max(2, min(max_grid, int(round(W / 256.0)) or 2))
+                    du, dv = L / nu, W / nv
+                    # Transform polygon exterior (or all constituent polygons) into UV space for exact cell intersection
+                    geoms = list(poly.geoms) if hasattr(poly, "geoms") else [poly]
+                    uv_polys = []
+                    for gp in geoms:
+                        if not isinstance(gp, Polygon) or gp.is_empty:
+                            continue
+                        ext = [_to_uv(pt) for pt in gp.exterior.coords]
+                        hls = [[_to_uv(pt) for pt in ring.coords] for ring in gp.interiors]
+                        up = Polygon(ext, hls)
+                        if not up.is_valid:
+                            up = up.buffer(0)
+                        if not up.is_empty:
+                            uv_polys.append(up)
+                    if uv_polys:
+                        uv_poly = unary_union(uv_polys)
+                        valid_cells = hit_cells = 0
+                        for iu in range(nu):
+                            for iv in range(nv):
+                                cell = sbox(iu * du, iv * dv, (iu + 1) * du, (iv + 1) * dv)
+                                if not cell.intersects(uv_poly):
+                                    continue
+                                valid_cells += 1
+                                if any((iu * du <= u <= (iu + 1) * du) and (iv * dv <= v <= (iv + 1) * dv)
+                                       for u, v in uv_hits):
+                                    hit_cells += 1
+                        return hit_cells / max(valid_cells, 1)
     nx = max(2, min(max_grid, int(round(w / 256.0)) or 2))
     ny = max(2, min(max_grid, int(round(h / 256.0)) or 2))
     dx, dy = w / nx, h / ny

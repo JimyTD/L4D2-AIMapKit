@@ -1211,6 +1211,29 @@ def _registry_design(design):
                         "area_id": aid,
                         "surface": canon_surface(g.get("surface")), "material": g.get("material"), "detail": g.get("detail"),
                         "declared_area": p.area})
+        area_elev = float(data.get("elev_m") or 0.0)
+        for fx in data.get("fixtures") or []:
+            if not isinstance(fx, dict):
+                continue
+            fp = None
+            if fx.get("poly"):
+                fp = valid_poly(fx["poly"])
+            elif fx.get("at") and isinstance(fx["at"], (list, tuple)) and len(fx["at"]) >= 2:
+                ax, ay = float(fx["at"][0]), float(fx["at"][1])
+                sz = fx.get("size_m") if isinstance(fx.get("size_m"), (list, tuple)) else [1.0, 1.0, 1.5]
+                sx = max(float(sz[0]) if len(sz) >= 1 and sz[0] else 1.0, 0.5)
+                sy = max(float(sz[1]) if len(sz) >= 2 and sz[1] else sx, 0.5)
+                fp = Polygon([(ax - sx / 2, ay - sy / 2), (ax + sx / 2, ay - sy / 2),
+                              (ax + sx / 2, ay + sy / 2), (ax - sx / 2, ay + sy / 2)])
+            if fp is None or fp.is_empty:
+                continue
+            sz = fx.get("size_m") if isinstance(fx.get("size_m"), (list, tuple)) else []
+            hz = float(sz[2]) if len(sz) >= 3 and sz[2] else 1.5
+            fz0 = float(fx.get("elev_m") if fx.get("elev_m") is not None else area_elev)
+            fid = fx.get("id") or fx.get("what") or "fixture"
+            out.append({"id": f"fixture:{aid}/{fid}", "kind": "fixture", "area_id": aid,
+                        "poly": fp, "z0": fz0, "z1": fz0 + hz,
+                        "declared_h": hz, "declared_area": fp.area})
     return out
 
 
@@ -1237,6 +1260,12 @@ def owner(reg, x, y, z_m=None, tol=0.6, for_face=False, exclude_ground=False):
         non_veg = [r for r in hits if not (r["kind"] == "scenery" and r.get("type") in VEG_TYPES)]
         if non_veg:
             hits = non_veg
+        # Fixture never steals a wall face belonging to an overlapping structure or scenery object
+        # (without altering existing structure-vs-ground priority for horizontal ground slabs).
+        if any(r["kind"] in ("structure", "scenery") for r in hits):
+            non_fx = [r for r in hits if r["kind"] != "fixture"]
+            if non_fx:
+                hits = non_fx
     return min(hits, key=lambda r: r["area"])
 
 
@@ -1522,9 +1551,12 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
         w_near = None
         w_inner = None
         m_near = None
+        w_near_up = None
+        w_inner_up = None
+        m_near_up = None
 
         def _ensure_real_ctx():
-            nonlocal w_near, w_inner, m_near
+            nonlocal w_near, w_inner, m_near, w_near_up, w_inner_up, m_near_up
             if w_near is not None:
                 return
             pz = float(p[2])
@@ -1532,26 +1564,55 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
             full_inner = full_near[~edge[full_near]] if any_edge else full_near
             wn = full_near[is_world[full_near]] if len(full_near) else np.zeros(0, np.int64)
             w_near = wn[(tris.lo[wn, 2] <= pz + 1.0) & (tris.hi[wn, 2] >= pz - 1.0)] if len(wn) else wn
+            w_near_up = wn[tris.hi[wn, 2] >= pz - 1.0] if len(wn) else wn
             wi = full_inner[is_world[full_inner]] if len(full_inner) else np.zeros(0, np.int64)
             w_inner = wi[(tris.lo[wi, 2] <= pz + 1.0) & (tris.hi[wi, 2] >= pz - 1.0)] if len(wi) else wi
+            w_inner_up = wi[tris.hi[wi, 2] >= pz - 1.0] if len(wi) else wi
             mn = _near_models(tris, p, real_reach, skip_trans=True)
-            if len(mn):
-                mn = mn[(tris.model_lo[mn, 2] <= pz + 1.0) & (tris.model_hi[mn, 2] >= pz - 1.0)]
             if len(mn):
                 keep = np.array([not _is_n2_passable_ground_model(tris.models[int(mi)], reg_by_id, near_h_u) for mi in mn], bool)
                 mn = mn[keep]
-            m_near = mn
+            m_near_up = mn[tris.model_hi[mn, 2] >= pz - 1.0] if len(mn) else mn
+            m_near = m_near_up[(tris.model_lo[m_near_up, 2] <= pz + 1.0)] if len(m_near_up) else m_near_up
 
-        def _real_horiz(deg, use_inner=False):
+        def _real_ray(deg, use_inner=False, pitch_deg=0.0):
             _ensure_real_ctx()
             rad = math.radians(deg)
-            u_dir = np.array([math.cos(rad), math.sin(rad), 0.0], float)
-            rd, rkind, ro, rmat = _ray_real(tris, w_inner if use_inner else w_near, m_near, p, u_dir, real_reach, reg, reg_by_id)
+            if pitch_deg:
+                pr = math.radians(pitch_deg)
+                cp, sp = math.cos(pr), math.sin(pr)
+                u_dir = np.array([math.cos(rad) * cp, math.sin(rad) * cp, sp], float)
+                w_idx = w_inner_up if use_inner else w_near_up
+                m_idx = m_near_up
+            else:
+                u_dir = np.array([math.cos(rad), math.sin(rad), 0.0], float)
+                w_idx = w_inner if use_inner else w_near
+                m_idx = m_near
+            rd, rkind, ro, rmat = _ray_real(tris, w_idx, m_idx, p, u_dir, real_reach, reg, reg_by_id)
             if rkind in (None, "sky"):
                 sd, so = _ray_skybox(tris, p, u_dir, skybox_reach, reg_by_id)
                 if so is not None and (so["z1"] - so["z0"]) >= near_h:
                     return sd, "skybox", so, "skybox"
             return rd, rkind, ro, rmat
+
+        def _real_band(deg, use_inner=False, for_sector=False):
+            """Probe 0° eye-level first, then 3° and 6° within EL_BAND=(0°,20°) when 0° misses
+            through tree-trunk gaps or hits a low foreground prop/fixture base."""
+            last = (float("inf"), None, None, "")
+            for ptch in (0.0, 3.0, 6.0):
+                rd, rkind, ro, rmat = _real_ray(deg, use_inner=use_inner, pitch_deg=ptch)
+                last = (rd, rkind, ro, rmat)
+                if rkind in ("face", "model", "skybox") and ro is not None:
+                    if not for_sector:
+                        return rd, rkind, ro, rmat
+                    if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
+                        # For fixture brush bases (e.g. a 1.2 m boulder under a 3 m statue group),
+                        # only count as tall vertical cover if the hit itself is >= near_h or a tall model;
+                        # otherwise keep probing 3°/6° above it to verify the tall building/tree behind.
+                        if ro["kind"] == "fixture" and rkind == "face" and ptch == 0.0:
+                            continue
+                        return rd, rkind, ro, rmat
+            return last
 
         void, unowned, wall = 0, 0, 0
         degs, wall_degs = [], []
@@ -1566,7 +1627,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 jj = int(hit2[i])
                 if jj < 0 or tris.kind[jj] == "sky" or not owned[jj]:
                     if not in_sectors(i, secs):
-                        rd, rkind, ro, _ = _real_horiz(i, use_inner=True)
+                        rd, rkind, ro, _ = _real_band(i, use_inner=True, for_sector=False)
                         if rkind in ("face", "model", "skybox") and ro is not None:
                             if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
                                 vert[i] = True
@@ -1576,7 +1637,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                     continue
             elif j < 0:
                 if not in_sectors(i, secs):
-                    rd, rkind, ro, _ = _real_horiz(i, use_inner=False)
+                    rd, rkind, ro, _ = _real_band(i, use_inner=False, for_sector=False)
                     if rkind in ("face", "model", "skybox") and ro is not None:
                         if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
                             vert[i] = True
@@ -1586,7 +1647,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 continue
             elif tris.kind[j] == "sky":
                 if not in_sectors(i, secs):
-                    rd, rkind, ro, _ = _real_horiz(i, use_inner=False)
+                    rd, rkind, ro, _ = _real_band(i, use_inner=False, for_sector=False)
                     if rkind in ("face", "model", "skybox") and ro is not None:
                         if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
                             vert[i] = True
@@ -1626,13 +1687,13 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
         min_cov = float(val(dec, "scene_sector_cover_min"))
         max_gap = float(val(dec, "scene_sector_gap_max_deg"))
         if cov < min_cov or worst > max_gap:
-            # 1D 投影未达标时，用真实 3D 眼高水平射线（世界面 + 真实模型网格）复核未覆盖方位，
-            # 避免近处高冠树/挑檐顶板/透明栅栏在 1D 仰角带里盖死后方真实建筑。
+            # 1D 投影未达标时，用真实 3D 眼高及微仰角（0°/3°/6°）射线（世界面 + 真实模型网格）复核未覆盖方位，
+            # 避免近处高冠树干下缝、低矮前景道具底座、挑檐顶板或透明栅栏遮死后方真实建筑。
             for i in np.flatnonzero(~vert):
                 i = int(i)
                 j = int(hit[i])
                 use_in = bool(j >= 0 and any_edge and bool(edge[j]))
-                rd, rkind, ro, _ = _real_horiz(i, use_inner=use_in)
+                rd, rkind, ro, _ = _real_band(i, use_inner=use_in, for_sector=True)
                 if rkind in ("face", "model", "skybox") and ro is not None and ro["kind"] != "ground" \
                         and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
                     vert[i] = True
@@ -1673,7 +1734,7 @@ def _bands(c, rep, reg, pts, vista, route, dec):
     seg_min = float(val(dec, "scene_segment_min_deg"))
     near_min = float(val(dec, "scene_near_band_min_deg"))
     near_h = float(val(dec, "scene_near_band_min_h_m"))
-    objs = [r for r in reg if r["kind"] != "ground" and not r["poly"].is_empty and (r["z1"] - r["z0"]) >= near_h]
+    objs = [r for r in reg if r["kind"] in ("structure", "scenery") and not r["poly"].is_empty and (r["z1"] - r["z0"]) >= near_h]
     bad = []
     for p in _pick(pts, 200):
         q = Point(p[0] / U, p[1] / U)
@@ -1746,7 +1807,7 @@ def _tiers(c, rep, tris, reg, route, dec):
         row["sides"] = len(row["fids"])
     far_sides = 0
     for o in reg:
-        if o["kind"] == "ground" or o["poly"].is_empty:
+        if o["kind"] not in ("structure", "scenery") or o["poly"].is_empty:
             continue
         d = o["poly"].distance(route)
         want = tier_for(d, bands)
@@ -2047,17 +2108,17 @@ def _ray_real(tris, world_idx, model_idx, origin, direction, reach, reg, reg_by_
 
 
 def _is_n2_passable_ground_model(rec, reg_by_id, near_h_u: float) -> bool:
-    """True when a foreground model owned by a `ground` polygon is a low decorative/gameplay prop
+    """True when a foreground model owned by a `ground` or `fixture` entry is a low decorative/gameplay prop
     (height < near_h) or a slender street lamp/pole that should not mask tall buildings behind it in N2.
 
-    Unregistered models (`own is None`) and tall wide ground models (e.g. off-band trees or giant crates)
+    Unregistered models (`own is None`) and tall wide ground/fixture models (e.g. off-band trees or 3m statues)
     are NEVER skipped so N1/N2 anti-cheat remains intact.
     """
     oid = (rec.get("own") or {}).get("id")
     if not oid:
         return False
     o = reg_by_id.get(oid)
-    if o is None or o.get("kind") != "ground":
+    if o is None or o.get("kind") not in ("ground", "fixture"):
         return False
     lo, hi = rec["lo"], rec["hi"]
     h_u = float(hi[2] - lo[2])
@@ -2077,7 +2138,10 @@ def _ray_skybox(tris, origin, direction, reach, reg_by_id):
     if sb_V is None or not len(sb_V):
         return float("inf"), None
     pz = float(origin[2])
-    z_mask = (tris.skybox_lo[:, 2] <= pz + 1.0) & (tris.skybox_hi[:, 2] >= pz - 1.0)
+    if abs(float(direction[2])) <= 1e-6:
+        z_mask = (tris.skybox_lo[:, 2] <= pz + 1.0) & (tris.skybox_hi[:, 2] >= pz - 1.0)
+    else:
+        z_mask = tris.skybox_hi[:, 2] >= pz - 1.0
     if not z_mask.any():
         return float("inf"), None
     cand = np.flatnonzero(z_mask)
