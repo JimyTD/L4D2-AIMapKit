@@ -1841,6 +1841,103 @@ def test_u25_fixtures_pitch_and_diagonal_grid() -> int:
     return bad[0]
 
 
+def test_u26_g5_defers_g7_skybox() -> int:
+    """KIT-U26: N2 defers unbuilt registered `place=skybox`/`tier=sky` directions ONLY during G5/G6
+    (noting pending G7 verification), while still blocking unregistered void at G5 and strictly
+    requiring real compiled 3D skybox geometry at G7/G9."""
+    import scenery
+    import selftest
+    import vdesign
+    import vmap
+    import vsamples
+    from types import SimpleNamespace
+    import numpy as np
+
+    g = selftest.game_dir()
+    if not g or not (Path(g) / "bin" / "vbsp.exe").exists():
+        print("NOTE KIT-U26：本机无 vbsp，跳过真实 BSP 测例")
+        return 0
+    bad = [0]
+    U = scenery.U
+    tmp, proj = selftest.fresh()
+    try:
+        selftest.chain(proj)
+        def add_three_walls(m):
+            # Three main-world walls (west/north/south) enclosing courtyard (866u, 512u),
+            # leaving EAST open toward a G7-registered `place=skybox` building not yet built in G5.
+            m.box((540, 260, 0), (660, 760, 240), mat="brick/brick_ext_07")      # west
+            m.box((660, 700, 0), (1060, 760, 240), mat="brick/brick_ext_07")     # north
+            m.box((660, 260, 0), (1060, 320, 240), mat="brick/brick_ext_07")     # south
+        bsp = vsamples.build(proj, "u26_sky_defer", add_three_walls, Path(g) / "bin" / "vbsp.exe", Path(g))
+        md = vmap.MapData(bsp)
+        spec = {
+            "level": 1,
+            "layout": {"origin_m": [0.0, 0.0]},
+            "structures": [],
+            "areas": [{"id": "a1", "data": {
+                "elev_m": 0.0,
+                "area": [[17, 9], [26, 9], [26, 17], [17, 17]],
+                "route": {"main": [[18, 13], [25, 13]]},
+                "structures": [
+                    {"outline": "way/w", "name": "西", "grade": "外立面", "height_m": 6.1,
+                     "footprint_m": [[540/U, 260/U], [660/U, 260/U], [660/U, 760/U], [540/U, 760/U]]},
+                    {"outline": "way/n", "name": "北", "grade": "外立面", "height_m": 6.1,
+                     "footprint_m": [[660/U, 700/U], [1060/U, 700/U], [1060/U, 760/U], [660/U, 760/U]]},
+                    {"outline": "way/s", "name": "南", "grade": "外立面", "height_m": 6.1,
+                     "footprint_m": [[660/U, 260/U], [1060/U, 260/U], [1060/U, 320/U], [660/U, 320/U]]},
+                ],
+                "scenery": [
+                    {"id": "sky_east_g7", "what": "东侧 G7 天空盒远景", "type": "building_row",
+                     "tier": "sky", "place": "skybox",
+                     "poly": [[80, -200], [110, -200], [110, 200], [80, 200]], "size_m": [30, 400, 30]},
+                ],
+                "ground": [{"id": "G1", "surface": "paved", "elev_m": 0.0,
+                            "polys": [[[14, 6], [30, 6], [30, 20], [14, 20]]]}],
+            }}],
+        }
+        design = vdesign.Design(spec, [])
+        reg = scenery.registry(design)
+        tris = scenery.Tris(md, reg)
+        idx = scenery.Index(tris)
+        occl = np.flatnonzero(tris.hitmask)
+        dec = {
+            "scene_outdoor_min_samples": 1, "scene_outdoor_sample_area_m2": 2500,
+            "scene_extent_min_m": 150, "scene_near_band_min_h_m": 3.0,
+            "scene_vertical_reach_m": 150, "scene_sector_cover_min": 0.6, "scene_sector_gap_max_deg": 10.0,
+        }
+        def _run_step(step_str, design_obj, reg_obj):
+            fails, notes = [], []
+            class _R:
+                def __init__(self): self.notes = notes
+                def add(self, cid, msg, *a, **kw):
+                    if kw.get("severity", "FAIL") == "FAIL":
+                        fails.append((cid, msg))
+                def object_checked(self, *a, **kw): pass
+            scenery._n1_n2(SimpleNamespace(level=1, step=step_str, spec=spec, dec=lambda k: dec.get(k)), _R(),
+                           tris, idx, occl, reg_obj, [], [np.array([866.0, 512.0, 64.0], float)], 100.0, dec, design_obj)
+            return fails, notes
+
+        f_g5, n_g5 = _run_step("G5", design, reg)
+        _expect(bad, "KIT-U26 真实 BSP：--step G5 对已登记 G7 skybox 方位暂放行并记录待 G7 天空盒复验",
+                not f_g5 and any("待 G7 天空盒复验" in s and "sky_east_g7" in s for s in n_g5), (f_g5, n_g5))
+
+        f_g7, _ = _run_step("G7", design, reg)
+        _expect(bad, "KIT-U26 真实 BSP 防放水：--step G7 立即关闭暂放、对未实建 3D 天空盒硬报 N2 虚空",
+                any("天空盒/虚空" in m for _, m in f_g7), f_g7)
+
+        # Unregistered void still fails even at G5
+        spec_no_sb = json.loads(json.dumps(spec))
+        spec_no_sb["areas"][0]["data"]["scenery"] = []
+        design_no = vdesign.Design(spec_no_sb, [])
+        reg_no = scenery.registry(design_no)
+        f_g5_unreg, _ = _run_step("G5", design_no, reg_no)
+        _expect(bad, "KIT-U26 真实 BSP 防放水：未登记 skybox 的真实虚空在 --step G5 照常硬报 N2",
+                any("天空盒/虚空" in m for _, m in f_g5_unreg), f_g5_unreg)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -1849,4 +1946,4 @@ def run() -> int:
             + test_u19_scenery_owner_and_n3_labels() + test_u20_watchdog_config_and_counters()
             + test_u21_authorized_fix_approve() + test_u22_decisions_scope_and_guard()
             + test_u23_owner_bands_and_real_rays() + test_u24_n2_ground_models_and_sky3d()
-            + test_u25_fixtures_pitch_and_diagonal_grid())
+            + test_u25_fixtures_pitch_and_diagonal_grid() + test_u26_g5_defers_g7_skybox())

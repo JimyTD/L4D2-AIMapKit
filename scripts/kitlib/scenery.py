@@ -1541,6 +1541,14 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
         world_diag_u = 0.0
     real_reach = max(reach, world_diag_u + 64.0 * U)
     skybox_reach = max(real_reach, 3000.0 * U)
+    step_now = str(getattr(c, "step", "G9") or "G9").upper()
+    defer_skybox_g7 = step_now in ("G5", "G6")
+    skybox_planned = (
+        [r for r in reg if (r.get("place") == "skybox" or r.get("tier") == "sky")
+         and not r["poly"].is_empty and (r["z1"] - r["z0"]) >= near_h]
+        if defer_skybox_g7 else []
+    )
+    deferred_skybox_ids: set[str] = set()
     bad_void, bad_unowned, bad_wall, bad_sector = [], [], [], []
     for p in _pick(pts, 600):
         secs = _vista_at(vista, p[0] / U, p[1] / U)
@@ -1593,6 +1601,21 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 sd, so = _ray_skybox(tris, p, u_dir, skybox_reach, reg_by_id)
                 if so is not None and (so["z1"] - so["z0"]) >= near_h:
                     return sd, "skybox", so, "skybox"
+                if skybox_planned and pitch_deg == 0.0:
+                    px_m, py_m = float(p[0]) / U, float(p[1]) / U
+                    rm_max = skybox_reach / U
+                    seg2d = LineString([(px_m, py_m), (px_m + math.cos(rad) * rm_max, py_m + math.sin(rad) * rm_max)])
+                    pt2d = Point(px_m, py_m)
+                    best_sd, best_sr = float("inf"), None
+                    for sr in skybox_planned:
+                        if not seg2d.intersects(sr["poly"]):
+                            continue
+                        d_m = pt2d.distance(seg2d.intersection(sr["poly"]))
+                        if d_m < best_sd:
+                            best_sd, best_sr = d_m, sr
+                    if best_sr is not None:
+                        deferred_skybox_ids.add(best_sr["id"])
+                        return best_sd * U, "skybox_deferred", best_sr, "skybox_g7"
             return rd, rkind, ro, rmat
 
         def _real_band(deg, use_inner=False, for_sector=False):
@@ -1602,7 +1625,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
             for ptch in (0.0, 3.0, 6.0):
                 rd, rkind, ro, rmat = _real_ray(deg, use_inner=use_inner, pitch_deg=ptch)
                 last = (rd, rkind, ro, rmat)
-                if rkind in ("face", "model", "skybox") and ro is not None:
+                if rkind in ("face", "model", "skybox", "skybox_deferred") and ro is not None:
                     if not for_sector:
                         return rd, rkind, ro, rmat
                     if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
@@ -1628,7 +1651,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 if jj < 0 or tris.kind[jj] == "sky" or not owned[jj]:
                     if not in_sectors(i, secs):
                         rd, rkind, ro, _ = _real_band(i, use_inner=True, for_sector=False)
-                        if rkind in ("face", "model", "skybox") and ro is not None:
+                        if rkind in ("face", "model", "skybox", "skybox_deferred") and ro is not None:
                             if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
                                 vert[i] = True
                         else:
@@ -1638,7 +1661,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
             elif j < 0:
                 if not in_sectors(i, secs):
                     rd, rkind, ro, _ = _real_band(i, use_inner=False, for_sector=False)
-                    if rkind in ("face", "model", "skybox") and ro is not None:
+                    if rkind in ("face", "model", "skybox", "skybox_deferred") and ro is not None:
                         if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
                             vert[i] = True
                     else:
@@ -1648,7 +1671,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
             elif tris.kind[j] == "sky":
                 if not in_sectors(i, secs):
                     rd, rkind, ro, _ = _real_band(i, use_inner=False, for_sector=False)
-                    if rkind in ("face", "model", "skybox") and ro is not None:
+                    if rkind in ("face", "model", "skybox", "skybox_deferred") and ro is not None:
                         if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
                             vert[i] = True
                     else:
@@ -1694,7 +1717,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 j = int(hit[i])
                 use_in = bool(j >= 0 and any_edge and bool(edge[j]))
                 rd, rkind, ro, _ = _real_band(i, use_inner=use_in, for_sector=True)
-                if rkind in ("face", "model", "skybox") and ro is not None and ro["kind"] != "ground" \
+                if rkind in ("face", "model", "skybox", "skybox_deferred") and ro is not None and ro["kind"] != "ground" \
                         and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
                     vert[i] = True
             cov, worst = _sector_stats(vert)
@@ -1726,6 +1749,9 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 where=list(p), extra={"cover": round(cov, 3), "gap": gap})
     if len(bad_sector) > 10:
         rep.notes.append(f"N2 另有 {len(bad_sector) - 10} 个视点没过（同一批采样点）")
+    if deferred_skybox_ids:
+        shown = "、".join(sorted(deferred_skybox_ids)[:6]) + ("…" if len(deferred_skybox_ids) > 6 else "")
+        rep.notes.append(f"N2（{step_now}）：{len(deferred_skybox_ids)} 项归属 G7 的 3D 天空盒对象暂按待建记待，待 G7 天空盒复验（{shown}）")
 
 
 def _bands(c, rep, reg, pts, vista, route, dec):
