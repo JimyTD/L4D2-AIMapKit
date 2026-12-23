@@ -285,11 +285,44 @@ def _last_log_section(log_path: Path, max_lines: int = 35) -> list[str]:
     return sec[:max_lines]
 
 
+ROLE_IRON_RULES: dict[str, list[str]] = {
+    "controller": [
+        "纯监工不干执行活：不写业务代码、不碰 Kit、不跑生成/编译、不替执行线排查、不读长对话。",
+        "零放行权与零私设口径权：步骤推进全听脚本硬闸；仅跨关定案 scope=engineering 工程参数，严禁把技术阈值推给老板。",
+        "看门狗巡检防误杀：每次先跑 kit health 查活进程与锁，正常推进跳过，连催 2 次不动再换班，连换 2 次熔断报用户。",
+        "熔断与拍板收口：遇 R3/R4 3 轮熔断或重开 3 次，汇总跨线根因与选项呈报老板裁决，分派后即撒手。",
+    ],
+    "design": [
+        "唯一真源、先查实再写：绝不编造虚假 vista/假照片或为过脚本核验填假数据。",
+        "交付内容必须进正本与细目：要生成线造出的建筑、大件、植被与群组允差全部结构化登记，不留口头要求。",
+        "严守步骤与停顿边界：不做 G 步骤执行活、不替生成线排查；只在规定停顿点集中问用户。",
+        "技术错误内部闭环：规范/坐标/结构自洽错误直接修闭，不拿纯工程数值去请示老板。",
+    ],
+    "build": [
+        "谨慎编译、攒批修闭：先离线读完 verify.json/VMF/BSP 一次改齐再编译，严禁单点改坐标轮番往 build/tmp/ 试探编译。",
+        "严禁绕闸与造假：不改设计文件、不缩放非门扇模型、不暗改首轮机位、不原图重交空转、不手写盲审结论。",
+        "第 2 轮视觉失败派外援：R3 或 R4 连续第 2 轮未过（进第 3 轮前）先派 agents.main 看图开像素级整改单（与下轮盲审严格隔离、严禁写入 handed/）。",
+        "按单步硬闸收口：G5 → G6 → G7 严禁混跑；静态检查与本步细目 100% 销账后再开 R3/R4 盲审，3 轮熔断停手交老板裁决。",
+    ],
+    "revision": [
+        "严守批准边界：只改问题清单里已登记且用户同意修订的条目，不顺手改未批设计、不结束等修订的会话。",
+        "严禁为过检填假数据：所有补注须基于事实与参照，不放宽判据、不造虚假 vista/照片引用。",
+        "区分受控纠错与重拍：合规纯数据纠错走 kit approve <单元> --fix-of <条目ID>，触及玩法/路线/核心几何必须交用户重拍。",
+        "改完闭环核验：重跑 kit spec 与受影响核验，更新本线日志与交接后再结项交回。",
+    ],
+}
+
+
 def brief(role: str, level: int | None = None, project: Path | None = None) -> int:
     """Emit a minimal handoff packet for a new/resumed session without reading full logs/ledgers."""
     r = project or root()
     L = f"L{level:02d}" if level is not None else None
     print(f"# 接班包：{role}" + (f" / {L}" if L else ""))
+    rules = ROLE_IRON_RULES.get(role) or ROLE_IRON_RULES.get(str(role).lower())
+    if rules:
+        print(f"## 角色铁律（{role}）")
+        for rule in rules:
+            print(f"- {rule}")
     cur_step = None
     if L:
         st = _step_state(r, L)

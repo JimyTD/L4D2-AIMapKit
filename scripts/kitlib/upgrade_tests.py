@@ -2780,6 +2780,136 @@ def test_u32_bucket_waivers_and_r4_contract() -> int:
     return bad[0]
 
 
+def test_u33_role_rules_and_round2_advisor() -> int:
+    """KIT-U33: role iron rules in sessions.md/AGENTS.md & kit brief, plus round-2 agents.main advisor reminders."""
+    import io
+    from contextlib import redirect_stdout
+    import agents
+    import blind
+    import ops
+    import project
+    import verify
+
+    bad = [0]
+    kit_root = project.KIT
+
+    # 1) sessions.md + agents.block() short iron laws
+    blk = agents.block()
+    _expect(bad, "KIT-U33：sessions.md 与 agents.block() 同步注入各角色核心短铁律",
+            all(tok in blk for tok in [
+                "只靠 `kit health`/`kit dashboard` 监工",
+                "绝不填虚假 vista/假照片",
+                "谨慎编译、攒批修闭",
+                "第 2 轮视觉失败先派 `agents.main`",
+                "严守已批准条目边界",
+                "未经负责人单独“改 Kit”命令严禁改文件",
+            ]))
+
+    # 2) subagents.md / G5-look.md / G6-dressing.md round-2 advisor & handed/ isolation
+    for rel in ("references/subagents.md", "references/steps/G5-look.md", "references/steps/G6-dressing.md"):
+        txt = (kit_root / rel).read_text(encoding="utf-8")
+        _expect(bad, f"KIT-U33：{rel} 包含第 2 轮 agents.main 整改单与 handed/ 隔离规则",
+                ("agents.main" in txt or "第 2 轮" in txt) and "像素级整改单" in txt and "handed/" in txt)
+
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u33_"))
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        (tmp / "design" / "detail" / "L01").mkdir(parents=True)
+        (tmp / "work" / "L01" / "blind").mkdir(parents=True)
+        (tmp / "sources").mkdir(parents=True)
+        (tmp / "sources" / "index.json").write_text("[]", encoding="utf-8")
+        (tmp / "design" / "detail" / "L01" / "ident.json").write_text("{}", encoding="utf-8")
+        os.environ["KIT_PROJECT"] = str(tmp)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+
+        # 3) ops.brief prints 3-4 role-specific iron rules at the very top for every role
+        for role, expected_tok in [
+            ("controller", "零放行权"),
+            ("design", "唯一真源"),
+            ("build", "agents.main"),
+            ("revision", "严守批准边界"),
+        ]:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                ops.brief(role, level=1, project=tmp)
+            out = buf.getvalue()
+            lines = out.splitlines()
+            header_ok = len(lines) >= 2 and lines[0].startswith(f"# 接班包：{role}") and lines[1] == f"## 角色铁律（{role}）"
+            rule_cnt = len(ops.ROLE_IRON_RULES[role])
+            _expect(bad, f"KIT-U33：kit brief --role {role} 顶部高亮打印 3–4 条专属铁律",
+                    header_ok and 3 <= rule_cnt <= 4 and expected_tok in out, lines[:6])
+
+        # 4) R3 check_ident_table triggers round-2 reminder ONLY when failed_rounds == 2
+        e1 = {"key": "k_r2", "what": "南门招牌", "compare": ["颜色"], "refs": ["S0001"]}
+        e2 = {"key": "k_r1", "what": "东侧花坛", "compare": ["颜色"], "refs": ["S0002"]}
+        bsp_dummy = tmp / "work" / "L01" / "dummy.bsp"
+        bsp_dummy.write_bytes(b"bsp-u33")
+        from checkcontract import file_hash
+        map_sha = file_hash(bsp_dummy)
+        reviews = [
+            {"id": "k_r2", "visual_sha": "old_sha", "image_sha256": "img1", "compare": ["颜色"], "result": {"颜色": "不一样：偏暗"}},
+            {"id": "k_r2", "visual_sha": map_sha, "image_sha256": "img2", "compare": ["颜色"], "result": {"颜色": "不一样：字小"}},
+            {"id": "k_r1", "visual_sha": map_sha, "image_sha256": "img3", "compare": ["颜色"], "result": {"颜色": "不一样：偏灰"}},
+        ]
+        (tmp / "work" / "L01" / "ident-review.json").write_text(json.dumps(reviews, ensure_ascii=False), encoding="utf-8")
+        (tmp / "work" / "L01" / "ident.done.json").write_text("[]", encoding="utf-8")
+        rep = verify.Report()
+        ctx = type("CtxStub", (), {"rep": rep, "level": 1, "bsp_path": bsp_dummy, "bsp_p": bsp_dummy, "md": None, "step": "G5"})()
+        verify.check_ident_table(ctx, {"entries": [e1, e2]})
+        f_r2 = [f for f in rep.findings if f.get("key") == "k_r2"]
+        f_r1 = [f for f in rep.findings if f.get("key") == "k_r1"]
+        _expect(bad, "KIT-U33：R3 连续第 2 轮失败在修复建议与 rep.notes 打印 agents.main 提醒，第 1 轮不误报",
+                bool(f_r2) and "agents.main" in str(f_r2[0].get("fix", "")) and "handed/" in str(f_r2[0].get("fix", ""))
+                and any("R3 第 2 轮失败提醒" in n and "k_r2" in n for n in rep.notes)
+                and bool(f_r1) and "第2轮失败提醒" not in str(f_r1[0].get("fix", "")), (f_r2, f_r1, rep.notes))
+
+        # 5) R4 blind.collect prints round-2 reminder on 2nd distinct failed picture
+        hist_init = {"room/1/a": [{"pic_sha": "pic_r1", "room_design_sha": "rd_a", "round": "r1", "visual_sha": "v1"}]}
+        (tmp / "work" / "L01" / "blind" / "history.json").write_text(json.dumps(hist_init), encoding="utf-8")
+        orig_eval = blind.evaluate
+        orig_proj = blind.review_projection
+        orig_rdsha = blind._room_design_sha
+        try:
+            blind.review_projection = lambda _d: {}
+            blind._room_design_sha = lambda _p, _k: "rd_a"
+            blind.evaluate = lambda *_a, **_kw: {
+                "problems": [],
+                "stale": [],
+                "plan": {
+                    "shots": {"room/1/a": {"entry_png_sha256": "pic_r2"}, "room/1/b": {"entry_png_sha256": "pic_b1"}},
+                    "room_design_shas": {"room/1/a": "rd_a", "room/1/b": "rd_b"},
+                },
+                "rooms": {
+                    "room/1/a": {"use_ok": False, "form_ok": True, "view_ok": True, "reasons": ["像不像差"]},
+                    "room/1/b": {"use_ok": False, "form_ok": True, "view_ok": True, "reasons": ["空"]},
+                },
+            }
+            cbuf = io.StringIO()
+            with redirect_stdout(cbuf):
+                blind.collect(1, "r2", None, None, {"visual_sha": "v2", "geom_sha": "g2"})
+            cout = cbuf.getvalue()
+            _expect(bad, "KIT-U33：kit blind collect 在房间累计第 2 轮不同画面失败时即时打印 agents.main 提醒",
+                    "【第2轮失败提醒】" in cout and "room/1/a" in cout and "room/1/b" not in cout.split("【第2轮失败提醒】")[1]
+                    and "agents.main" in cout and "handed/" in cout, cout)
+        finally:
+            blind.evaluate = orig_eval
+            blind.review_projection = orig_proj
+            blind._room_design_sha = orig_rdsha
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -2791,4 +2921,5 @@ def run() -> int:
             + test_u25_fixtures_pitch_and_diagonal_grid() + test_u26_g5_defers_g7_skybox()
             + test_u27_n1_n2_full_list_and_brief_denoise() + test_u28_r3_image_dedup_reuse_and_deferred_g9()
             + test_u29_r4_per_room_incremental_reuse() + test_u30_full_dump_batch_rules_and_brief_latest()
-            + test_u31_hardening_dual_feature_snapshot_and_auth() + test_u32_bucket_waivers_and_r4_contract())
+            + test_u31_hardening_dual_feature_snapshot_and_auth() + test_u32_bucket_waivers_and_r4_contract()
+            + test_u33_role_rules_and_round2_advisor())

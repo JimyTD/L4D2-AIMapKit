@@ -1242,7 +1242,7 @@ def check_ident_table(c, summary):
     step_now = str(getattr(c, "step", "G9") or "G9").upper()
     bsp_mtime = c.bsp_p.stat().st_mtime if getattr(c, "bsp_p", None) is not None and c.bsp_p.exists() else 0.0
     must, complete, dropped, deferred_to_g9, stopped = 0, 0, [], [], []
-    different, incomparable, all_incomparable, reused = [], [], [], []
+    different, incomparable, all_incomparable, reused, r3_round2 = [], [], [], [], []
     statuses = {}
     for e in summary["entries"]:
         key, compare = e["key"], e.get("compare") or []
@@ -1362,12 +1362,24 @@ def check_ident_table(c, summary):
                         "交负责人逐条裁决：① 继续返工；② 同意放弃（ident.done.json 写 done: \"dropped\" + reason + approval）；"
                         "③ 批准带入 G9 终验（写 done: \"deferred_to_g9\" + reason + approval，G5–G7 放行并在 G9 强制单列终验）。", key=key)
             else:
+                round2_tip = ""
+                if len(rounds) == 2:
+                    r3_round2.append(key)
+                    round2_tip = (
+                        " 【第2轮失败提醒】已连续 2 轮不同画面未过（下轮将触发 3 轮熔断）：先派 agents.main 看当前渲染图与参照照开像素级整改单再攒批修改，"
+                        "诊断子 agent 须与下轮匿名比对严格隔离、整改单严禁写入 handed/。"
+                    )
                 rep.add("R3", f"{key}（{e.get('what', '')}）和照片不一样：{diff}", "要素表上的东西做得不像，就认不出这是哪儿。",
-                        "换做法再生成；kit ident 会要求这次的 made_with 和上次不同并写 changed。", key=key)
+                        "换做法再生成；kit ident 会要求这次的 made_with 和上次不同并写 changed。" + round2_tip, key=key)
         elif assessment.status == "complete":
             complete += 1
     if reused:
         rep.notes.append(f"R3 复用 {len(reused)} 条上轮已通过且当前 BSP 重渲图无实质变化的要素（免重审）：{'、'.join(reused[:6])}{'…' if len(reused) > 6 else ''}")
+    if r3_round2:
+        rep.notes.append(
+            f"R3 第 2 轮失败提醒（{len(r3_round2)} 项，下轮将触发 3 轮熔断）：先派 agents.main 看图开像素级整改单（与下轮盲审隔离、严禁写入 handed/）："
+            f"{'、'.join(r3_round2[:8])}{'…' if len(r3_round2) > 8 else ''}"
+        )
     if deferred_to_g9 and step_now != "G9":
         rep.notes.append(f"R3（{step_now}）：{len(deferred_to_g9)} 条经负责人批准暂带入 G9 终验（G9 强制单列）：{'、'.join(x['id'] for x in deferred_to_g9[:6])}")
     pending = [key for key, status in statuses.items() if status["review_status"] == "pending"]
@@ -4219,7 +4231,7 @@ def check_interior_review(c, design):
     waivers = blind.load_waivers(c.level)
     proj_now = blind.review_projection(design)
     step_now = str(getattr(c, "step", "G9") or "G9").upper()
-    r4_stopped, r4_deferred, r4_dropped = [], [], []
+    r4_stopped, r4_deferred, r4_dropped, r4_round2 = [], [], [], []
     for key in sorted(targets):
         r = rooms.get(key)
         if r is None:
@@ -4251,11 +4263,23 @@ def check_interior_review(c, design):
                         "同一间房改了 3 版不同画面仍盲审不过，触发熔断硬停（绝不自动放行）。",
                         "交负责人逐条裁决：① 继续返工；② 批准写入 work/L<nn>/blind/waivers.json（dropped 或 deferred_to_g9，并在 design/REVIEW-LOG.md 留痕；进门读字严禁豁免）。", key=key)
             else:
+                round2_tip = ""
+                if fail_cnt == 2:
+                    r4_round2.append(key)
+                    round2_tip = (
+                        " 【第2轮失败提醒】已连续 2 轮不同画面未过（下轮将触发 3 轮熔断）：先派 agents.main 看当前进门图与参照照开像素级整改单，"
+                        "诊断子 agent 须与下轮匿名盲审严格隔离、整改单严禁写入 handed/。"
+                    )
                 rep.add("R4", f"{key} 室内盲审没过：" + "；".join(r.get("reasons") or ["没写出理由"]),
                         "认不出这间是什么房间、像不像对不上、或进门机位读得到字，都说明玩家看到的不是设计的那间。",
-                        "按 G6 第 9 条改布景或改设计里的 accept / 比对项，再重审这一间。", key=key)
+                        "按 G6 第 9 条改布景或改设计里的 accept / 比对项，再重审这一间。" + round2_tip, key=key)
     for key in sorted(set(rooms) - targets):
         rep.add("R4", f"{key} 审了，但设计里没有这个空间", "记录和设计对不上。", "按设计里的空间 key 重审。", key=key)
+    if r4_round2:
+        rep.notes.append(
+            f"R4 第 2 轮失败提醒（{len(r4_round2)} 间，下轮将触发 3 轮熔断）：先派 agents.main 看图开像素级整改单（与下轮盲审隔离、严禁写入 handed/）："
+            f"{'、'.join(r4_round2[:8])}{'…' if len(r4_round2) > 8 else ''}"
+        )
     if r4_deferred and step_now != "G9":
         rep.notes.append(f"R4（{step_now}）：{len(r4_deferred)} 间房经负责人批准暂带入 G9 终验（G9 强制单列）：{'、'.join(x['id'] for x in r4_deferred[:6])}")
     c.blind_summary = {"stopped": r4_stopped, "deferred_to_g9": r4_deferred, "dropped": r4_dropped,

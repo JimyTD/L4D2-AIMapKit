@@ -1425,7 +1425,17 @@ def collect(level: int, round_name: str, design, md, visual: dict) -> int:
                                        "visual_sha": visual["visual_sha"], "geom_sha": visual["geom_sha"]})
     good = sum(1 for r in ev["rooms"].values() if room_ok(r))
     print(f"室内盲审 {good}/{len(ev['rooms'])} 间过（Kit 从原始答案算的；kit verify 的 R4 每次重算）")
+    round2_rooms: list[str] = []
     for key, r in sorted(ev["rooms"].items()):
         if not room_ok(r):
             print(f"  {key}：" + "；".join(r["reasons"][:4]))
+            r_dsha = rd_shas.get(key) or _room_design_sha(proj_now, key)
+            if len(room_failed_rounds(level, key, r_dsha)) == 2:
+                round2_rooms.append(key)
+    if round2_rooms:
+        print(
+            f"【第2轮失败提醒】以下 {len(round2_rooms)} 间房已连续 2 轮不同画面未过（下轮将触发 3 轮熔断）："
+            + "、".join(round2_rooms[:8]) + ("…" if len(round2_rooms) > 8 else "")
+            + "；请先派 agents.main 看当前进门图与参照照片开像素级整改单（与下轮匿名盲审严格隔离，整改单严禁写入 handed/）。"
+        )
     return 0
