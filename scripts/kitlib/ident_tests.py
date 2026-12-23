@@ -118,6 +118,9 @@ print('AFTER', visual_sha(md)['visual_sha'])
                             "region_m": [[[0, 0], [2, 0], [2, 4], [0, 4]]]})
             if answer is None:
                 done.append({"id": key, "done": "dropped", "reason": "样例放弃", "approval": "样例同意"})
+                rlog_p = proj / "design" / "REVIEW-LOG.md"
+                rlog_p.parent.mkdir(parents=True, exist_ok=True)
+                rlog_p.write_text(f"# 评审与拍板记录\n- [拍板] 放弃 {key}：样例同意\n", encoding="utf-8")
                 continue
             done.append({"id": key, "done": True, "made_with": [{"entity": "sample_panel"}], "changed": "样例更新"})
             reviews.append({"id": key, "visual_sha": picture, "result": {"图案": answer}})

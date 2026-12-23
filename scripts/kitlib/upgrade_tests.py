@@ -2078,6 +2078,8 @@ def test_u28_r3_image_dedup_reuse_and_deferred_g9() -> int:
         (tmp / "standards" / "decisions.json").write_text(json.dumps({"items": []}), encoding="utf-8")
         (tmp / "sources").mkdir(parents=True, exist_ok=True)
         (tmp / "sources" / "index.json").write_text(json.dumps([]), encoding="utf-8")
+        (tmp / "design").mkdir(parents=True, exist_ok=True)
+        (tmp / "design" / "REVIEW-LOG.md").write_text("# 评审与拍板记录\n- [拍板] k_defer 授权 deferred_to_g9：负责人同意带入 G9 终验\n", encoding="utf-8")
         ld = tmp / "design" / "detail" / "L01"
         wd = tmp / "work" / "L01"
         img_dir = wd / "ident-review"
@@ -2140,6 +2142,9 @@ def test_u28_r3_image_dedup_reuse_and_deferred_g9() -> int:
             {"id": "k_stop", "visual_sha": "v1", "image_sha256": "s_a", "compare": ["颜色"], "result": {"颜色": "不一样：1"}},
             {"id": "k_stop", "visual_sha": "v2", "image_sha256": "s_b", "compare": ["颜色"], "result": {"颜色": "不一样：2"}},
             {"id": "k_stop", "visual_sha": "CUR_VIS", "image_sha256": "s_c", "compare": ["颜色"], "result": {"颜色": "不一样：3"}},
+            {"id": "k_defer", "visual_sha": "v1", "image_sha256": "d_a", "compare": ["颜色"], "result": {"颜色": "不一样：1"}},
+            {"id": "k_defer", "visual_sha": "v2", "image_sha256": "d_b", "compare": ["颜色"], "result": {"颜色": "不一样：2"}},
+            {"id": "k_defer", "visual_sha": "v3", "image_sha256": "d_c", "compare": ["颜色"], "result": {"颜色": "不一样：3"}},
         ]
         (wd / "ident-review.json").write_text(json.dumps(reviews, ensure_ascii=False), encoding="utf-8")
         done_rows = [
@@ -2166,7 +2171,7 @@ def test_u28_r3_image_dedup_reuse_and_deferred_g9() -> int:
         # Use real file_hash of bsp_fake so map_hash matches `CUR_VIS`
         from checkcontract import file_hash
         cur_h = file_hash(bsp_fake)
-        reviews[-1]["visual_sha"] = cur_h
+        reviews[4]["visual_sha"] = cur_h
         (wd / "ident-review.json").write_text(json.dumps(reviews, ensure_ascii=False), encoding="utf-8")
         done_rows[0]["image_visual_sha"] = cur_h
         done_rows[1]["image_visual_sha"] = cur_h
@@ -2469,6 +2474,206 @@ def test_u30_full_dump_batch_rules_and_brief_latest() -> int:
     return bad[0]
 
 
+def test_u31_hardening_dual_feature_snapshot_and_auth() -> int:
+    """KIT-U31:
+    1) Dual-feature render-side comparison tolerates AA micro-jitter (<=5/255) yet catches small 16x16 local sign edits
+       (even on side-by-side images where the left reference half never changes);
+    2) R3 pose-lock requires `reframe_reason`, in-place overwrite without archive is flagged, `dropped`/`deferred_to_g9`
+       must cross-check `design/REVIEW-LOG.md`, and `deferred_to_g9` requires >=3 failed rounds;
+    3) `stepgate.record_stamp` at G9 forces failed when `coverage_complete=False`;
+    4) R4 `plan.json` frozen projection snapshot prevents 1 edited room from invalidating all other rooms' reuse."""
+    import blind
+    import ident
+    import project
+    import selftest
+    import stepgate
+    import vdesign
+    import verify
+    import vmap
+    import vsamples
+    from PIL import Image
+    from types import SimpleNamespace
+    import numpy as np
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u31_"))
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        (tmp / "standards").mkdir(parents=True, exist_ok=True)
+        (tmp / "standards" / "decisions.json").write_text(json.dumps({"items": []}), encoding="utf-8")
+        (tmp / "sources").mkdir(parents=True, exist_ok=True)
+        (tmp / "sources" / "index.json").write_text(json.dumps([]), encoding="utf-8")
+        (tmp / "design").mkdir(parents=True, exist_ok=True)
+        (tmp / "design" / "REVIEW-LOG.md").write_text("# 评审与拍板记录\n- [拍板] k_auth 授权 deferred_to_g9\n", encoding="utf-8")
+        img_d = tmp / "work" / "L01" / "ident-review"
+        img_d.mkdir(parents=True, exist_ok=True)
+        bsp_fake = tmp / "build" / "L01" / "m.bsp"
+        bsp_fake.parent.mkdir(parents=True, exist_ok=True)
+        bsp_fake.write_bytes(b"u31bsp")
+        os.environ["KIT_PROJECT"] = str(tmp)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+
+        base = np.full((256, 512, 3), 100, dtype=np.uint8)
+        jitter = base.copy()
+        jitter[:, 256:] = 104
+        small_sign = base.copy()
+        small_sign[64:80, 320:336] = 180
+        p_base, p_jit, p_sign = img_d / "b.png", img_d / "j.png", img_d / "s.png"
+        Image.fromarray(base).save(p_base)
+        Image.fromarray(jitter).save(p_jit)
+        Image.fromarray(small_sign).save(p_sign)
+        same_j, _, _ = ident.images_substantially_same(p_base, p_jit, side_by_side=True)
+        same_s, _, blk_s = ident.images_substantially_same(p_base, p_sign, side_by_side=True)
+        _expect(bad, "KIT-U31：双特征图比对容忍全图 <=5 灰阶 AA 微抖，且能识别 16×16 局部小招牌真修改",
+                same_j and (not same_s) and blk_s > 12.0, (same_j, same_s, blk_s))
+
+        from checkcontract import file_hash
+        cur_h = file_hash(bsp_fake)
+        summary = {"sha": "s1", "entries": [
+            {"key": "k_pose", "what": "机位锁", "compare": ["颜色"], "refs": []},
+            {"key": "k_no_rlog", "what": "无留痕放弃", "compare": ["颜色"], "refs": []},
+            {"key": "k_early", "what": "未满三轮带入", "compare": ["颜色"], "refs": []},
+            {"key": "k_auth", "what": "合规带入", "compare": ["颜色"], "refs": []},
+        ]}
+        reviews = [
+            {"id": "k_pose", "visual_sha": "old", "image_sha256": "p1", "pose": {"pos": [0, 0, 64], "yaw": 0, "pitch": 0, "fov": 90},
+             "compare": ["颜色"], "result": {"颜色": "不一样：暗"}},
+            {"id": "k_pose", "visual_sha": cur_h, "image_sha256": "p2", "pose": {"pos": [200, 0, 64], "yaw": 90, "pitch": 0, "fov": 90},
+             "compare": ["颜色"], "result": {"颜色": "一样"}},
+            {"id": "k_early", "visual_sha": "v1", "image_sha256": "e1", "compare": ["颜色"], "result": {"颜色": "不一样：1"}},
+            {"id": "k_early", "visual_sha": "v2", "image_sha256": "e2", "compare": ["颜色"], "result": {"颜色": "不一样：2"}},
+            {"id": "k_auth", "visual_sha": "v1", "image_sha256": "a1", "compare": ["颜色"], "result": {"颜色": "不一样：1"}},
+            {"id": "k_auth", "visual_sha": "v2", "image_sha256": "a2", "compare": ["颜色"], "result": {"颜色": "不一样：2"}},
+            {"id": "k_auth", "visual_sha": "v3", "image_sha256": "a3", "compare": ["颜色"], "result": {"颜色": "不一样：3"}},
+        ]
+        done_rows = [
+            {"id": "k_pose", "done": True, "made_with": [{"material": "m1"}]},
+            {"id": "k_no_rlog", "done": "dropped", "reason": "自填放弃", "approval": "假装同意"},
+            {"id": "k_early", "done": "deferred_to_g9", "reason": "两轮就想推G9", "approval": "假装同意"},
+            {"id": "k_auth", "done": "deferred_to_g9", "reason": "三轮后获批带入", "approval": "负责人2026-12-23选项A"},
+        ]
+        (tmp / "work" / "L01" / "ident-review.json").write_text(json.dumps(reviews, ensure_ascii=False), encoding="utf-8")
+        (tmp / "work" / "L01" / "ident.done.json").write_text(json.dumps(done_rows, ensure_ascii=False), encoding="utf-8")
+        findings = []
+        class _Rep:
+            notes = []
+            def object_checked(self, *a, **kw): pass
+            def add(self, cid, what, why, fix, **kw): findings.append((kw.get("key"), what))
+            def uncovered(self, *a, **kw): pass
+        ctx = SimpleNamespace(level=1, step="G5", bsp_p=bsp_fake, bsp_path=bsp_fake, md=None, rep=_Rep())
+        verify.check_ident_table(ctx, summary)
+        _expect(bad, "KIT-U31：R3 拦截暗改机位、无 REVIEW-LOG 的 dropped 与未满 3 轮的 deferred_to_g9，放行合规 3 轮留痕项",
+                any(k == "k_pose" and "reframe_reason" in m for k, m in findings)
+                and any(k == "k_no_rlog" and "REVIEW-LOG" in m for k, m in findings)
+                and any(k == "k_early" and "未满 3 轮" in m for k, m in findings)
+                and not any(k == "k_auth" for k, _ in findings), findings)
+
+        (tmp / "design" / "detail" / "L01").mkdir(parents=True, exist_ok=True)
+        stepgate.record_stamp(1, "G3", True, project=tmp)
+        st_g9 = stepgate.record_stamp(1, "G9", True, project=tmp, coverage_complete=False)
+        _expect(bad, "KIT-U31：stepgate 在 G9 落章时 coverage_complete=False 强制记 failed",
+                st_g9.get("passed") is False and st_g9.get("status") == "failed", st_g9)
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    g = selftest.game_dir()
+    if not g or not (Path(g) / "bin" / "vbsp.exe").exists():
+        return bad[0]
+    tmp2, proj2 = selftest.fresh()
+    try:
+        selftest.chain(proj2)
+        dec_p = proj2 / "standards" / "decisions.json"
+        dec_d = json.loads(dec_p.read_text(encoding="utf-8"))
+        dec_d["items"] = [it for it in (dec_d.get("items") or []) if it.get("id") != "text_materials"]
+        dec_d["items"].append({"id": "text_materials", "value": [], "status": "暂定", "step": "G5"})
+        dec_p.write_text(json.dumps(dec_d, ensure_ascii=False, indent=1), encoding="utf-8")
+        loc_p = proj2 / "kit.local.json"
+        loc_d = json.loads(loc_p.read_text(encoding="utf-8")) if loc_p.exists() else {}
+        loc_d["game_dir"] = str(g)
+        loc_p.write_text(json.dumps(loc_d, ensure_ascii=False, indent=1), encoding="utf-8")
+        bsp2 = vsamples.build(proj2, "u31_freeze", None, Path(g) / "bin" / "vbsp.exe", Path(g))
+        os.environ["KIT_PROJECT"] = str(proj2)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        md2 = vmap.MapData(bsp2)
+        rd2 = proj2 / "design" / "detail" / "L01"
+        spec2 = json.loads((rd2 / "spec.json").read_text(encoding="utf-8"))
+        for st in spec2.get("structures") or []:
+            for it in (st.get("data") or {}).get("interiors") or []:
+                for q in it.get("items") or []:
+                    if isinstance(q.get("ask"), str):
+                        q["ask"] = q["ask"].replace("走廊", "这处空间")
+        (rd2 / "spec.json").write_text(json.dumps(spec2, ensure_ascii=False), encoding="utf-8")
+        (rd2 / "deliverables.json").unlink(missing_ok=True)
+        stepgate.record_stamp(1, "G3", True, project=proj2)
+        stepgate.record_stamp(1, "G4", True, project=proj2)
+        stepgate.record_stamp(1, "G5", True, project=proj2)
+        els2 = json.loads((rd2 / "elements.json").read_text(encoding="utf-8"))["elements"]
+        design1 = vdesign.Design(spec2, els2)
+        vis1 = vmap.visual_sha(md2)
+        vis2 = {**vis1, "visual_sha": "4444444444444444444444444444444444444444444444444444444444444444"}
+        want2 = blind.poses(design1)
+        sdir = proj2 / "work" / "L01" / "shots_u31"
+        sdir.mkdir(parents=True, exist_ok=True)
+        shot_rows = []
+        for i_k, k in enumerate(sorted(want2), 1):
+            fp = sdir / f"s{i_k:03d}.png"
+            selftest._canary_fixture_shot().save(fp)
+            shot_rows.append({"room_key": k, "pose": want2[k], "file": str(fp)})
+        sp1 = sdir / "s1.json"
+        sp1.write_text(json.dumps({"visual_sha": vis1["visual_sha"], "shots": shot_rows}), encoding="utf-8")
+        blind.plan(1, sp1, "r1", design1, md2, vis1)
+        r1_dir = proj2 / "work" / "L01" / "blind" / "r1"
+        pl1 = json.loads((r1_dir / "plan.json").read_text(encoding="utf-8"))
+        lay1 = blind.layout(design1, pl1["seed"], schema=pl1["schema"], image_for=lambda g0: r1_dir / "handed/img" / g0["image"])
+        p1_proj = blind.review_projection(design1)
+        g_ans = []
+        for g0 in lay1["groups"]:
+            if g0["key"] is None:
+                g_ans.append({"group": g0["group"], "identified_as": "", "basis": "see",
+                              "items": [{"id": q["id"], "result": q["correct"], "note": "c"} for q in g0["questions"]]})
+            else:
+                g_ans.append({"group": g0["group"], "identified_as": p1_proj[g0["key"]]["accept"][0], "basis": "see",
+                              "items": [{"id": q["id"], "result": "same", "note": ""} for q in g0["questions"]]})
+        (r1_dir / "handed" / "answers.json").write_text(json.dumps({"round": "r1", "groups": g_ans}, ensure_ascii=False), encoding="utf-8")
+        blind.collect(1, "r1", design1, md2, vis1)
+
+        spec2_mod = json.loads(json.dumps(spec2))
+        spec2_mod["structures"][0]["data"]["interiors"][0]["accept"].append("测试新增别称")
+        (rd2 / "spec.json").write_text(json.dumps(spec2_mod, ensure_ascii=False), encoding="utf-8")
+        stepgate.record_stamp(1, "G3", True, project=proj2)
+        stepgate.record_stamp(1, "G4", True, project=proj2)
+        stepgate.record_stamp(1, "G5", True, project=proj2)
+        design2 = vdesign.Design(spec2_mod, els2)
+        sp2 = sdir / "s2.json"
+        sp2.write_text(json.dumps({"visual_sha": vis2["visual_sha"], "shots": shot_rows}), encoding="utf-8")
+        blind.plan(1, sp2, "r2", design2, md2, vis2)
+        pl2 = json.loads((proj2 / "work" / "L01" / "blind" / "r2" / "plan.json").read_text(encoding="utf-8"))
+        _expect(bad, "KIT-U31：改 1 间房设计 accept 后，靠冻结快照保住其余 4 间复用不雪崩",
+                len(pl2.get("reused_rooms", {})) == len(want2) - 1, pl2.get("reused_rooms"))
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        shutil.rmtree(tmp2, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -2479,4 +2684,5 @@ def run() -> int:
             + test_u23_owner_bands_and_real_rays() + test_u24_n2_ground_models_and_sky3d()
             + test_u25_fixtures_pitch_and_diagonal_grid() + test_u26_g5_defers_g7_skybox()
             + test_u27_n1_n2_full_list_and_brief_denoise() + test_u28_r3_image_dedup_reuse_and_deferred_g9()
-            + test_u29_r4_per_room_incremental_reuse() + test_u30_full_dump_batch_rules_and_brief_latest())
+            + test_u29_r4_per_room_incremental_reuse() + test_u30_full_dump_batch_rules_and_brief_latest()
+            + test_u31_hardening_dual_feature_snapshot_and_auth())

@@ -530,11 +530,32 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def images_substantially_same(path_a: Path, path_b: Path, max_diff_ratio: float = 0.005, max_mean_abs: float = 2.0) -> tuple[bool, float, float]:
-    """Compare two rendered PNG/JPG images on disk.
+def _crop_render_region(arr, side_by_side: bool):
+    """For side-by-side (reference | render) pairs, isolate the right-hand game render half so the
+    never-changing left reference photo never dilutes pixel-change statistics."""
+    if side_by_side and arr.ndim == 3 and arr.shape[1] >= 32:
+        return arr[:, arr.shape[1] // 2:, :]
+    return arr
 
-    Returns `(same, changed_pixel_ratio, mean_abs_diff)` where `same` is True iff byte-identical
-    or `changed_pixel_ratio < max_diff_ratio` (default <0.5%) AND `mean_abs_diff < max_mean_abs` (default <2/255).
+
+def images_substantially_same(
+    path_a: Path,
+    path_b: Path,
+    *,
+    side_by_side: bool = False,
+    px_thresh: float = 5.0,
+    max_diff_ratio: float = 0.002,
+    max_p9995: float = 15.0,
+    max_block_mean: float = 12.0,
+    block_size: int = 16,
+) -> tuple[bool, float, float]:
+    """Dual-feature rendered-image comparison resilient to AA/SSAO micro-jitter yet sensitive to local edits.
+
+    When `side_by_side=True`, only the right-hand rendered half is compared.
+    Returns `(same, changed_pixel_ratio, max_block_mean_diff)` where `same` is True iff byte-identical OR:
+      1) fraction of pixels with channel-max diff > 5 is < 0.2% (`max_diff_ratio`);
+      2) 99.95th percentile of per-pixel max diff <= 15 (`max_p9995`);
+      3) no 16x16 local tile has mean per-pixel max diff > 12 (`max_block_mean`).
     """
     if not (path_a.is_file() and path_b.is_file()):
         return False, 1.0, 255.0
@@ -546,13 +567,21 @@ def images_substantially_same(path_a: Path, path_b: Path, max_diff_ratio: float 
         with Image.open(path_a) as ia, Image.open(path_b) as ib:
             if ia.size != ib.size:
                 return False, 1.0, 255.0
-            arr_a = np.asarray(ia.convert("RGB"), dtype=np.float32)
-            arr_b = np.asarray(ib.convert("RGB"), dtype=np.float32)
-        diff = np.abs(arr_a - arr_b)
-        per_px = diff.max(axis=2)
-        changed_ratio = float((per_px > 2.0).mean())
-        mean_abs = float(diff.mean())
-        return (changed_ratio < max_diff_ratio and mean_abs < max_mean_abs), changed_ratio, mean_abs
+            arr_a = _crop_render_region(np.asarray(ia.convert("RGB"), dtype=np.float32), side_by_side)
+            arr_b = _crop_render_region(np.asarray(ib.convert("RGB"), dtype=np.float32), side_by_side)
+        per_px = np.abs(arr_a - arr_b).max(axis=2)
+        changed_ratio = float((per_px > px_thresh).mean())
+        p9995 = float(np.percentile(per_px, 99.95))
+        h, w = per_px.shape
+        bh, bw = h // block_size, w // block_size
+        if bh >= 1 and bw >= 1:
+            trimmed = per_px[:bh * block_size, :bw * block_size]
+            blocks = trimmed.reshape(bh, block_size, bw, block_size).mean(axis=(1, 3))
+            worst_block = float(blocks.max())
+        else:
+            worst_block = float(per_px.mean())
+        same = (changed_ratio < max_diff_ratio) and (p9995 <= max_p9995) and (worst_block <= max_block_mean)
+        return same, changed_ratio, worst_block
     except Exception:
         return False, 1.0, 255.0
 
@@ -580,27 +609,93 @@ def row_image_key(row: dict) -> str:
     unchanged side-by-side render never burns extra rounds; falls back to whole-map `visual_sha`/`bsp_sha256`
     for legacy review rows.
     """
-    for k in ("image_sha256", "review_pair_sha256", "visual_sha", "bsp_sha256"):
+    for k in ("eye_sha256", "image_sha256", "review_pair_sha256", "visual_sha", "bsp_sha256"):
         v = row.get(k)
         if text(v):
             return str(v).strip()
     return ""
 
 
+def approval_in_review_log(key: str, mode: str, approval: str) -> tuple[bool, str]:
+    """Verify that a `dropped` or `deferred_to_g9` approval has a matching entry in `design/REVIEW-LOG.md`."""
+    if not text(approval):
+        return False, "缺少 approval 负责人同意原话"
+    rlog = root() / "design" / "REVIEW-LOG.md"
+    if not rlog.is_file():
+        return False, "缺少 design/REVIEW-LOG.md：无负责人拍板留痕"
+    content = rlog.read_text(encoding="utf-8", errors="ignore")
+    if key in content:
+        return True, ""
+    return False, f"design/REVIEW-LOG.md 中找不到 {key} 的 {mode} 批准记录（禁止仅在 ident.done.json 自填 approval）"
+
+
+def _pose_equal(p1, p2, pos_tol: float = 1.0, ang_tol: float = 1.0) -> bool:
+    """Compare two camera poses (list/dict) within small float tolerances."""
+    if p1 is None or p2 is None:
+        return True
+    try:
+        if isinstance(p1, dict) and isinstance(p2, dict):
+            pos1, pos2 = p1.get("pos"), p2.get("pos")
+            if pos1 is not None and pos2 is not None:
+                if math.dist([float(x) for x in pos1], [float(x) for x in pos2]) > pos_tol:
+                    return False
+            for k in ("yaw", "pitch", "fov"):
+                if k in p1 and k in p2:
+                    d = abs(float(p1[k]) - float(p2[k]))
+                    if k == "yaw":
+                        d = abs((d + 180.0) % 360.0 - 180.0)
+                    if d > ang_tol:
+                        return False
+            return True
+        return p1 == p2
+    except (TypeError, ValueError):
+        return p1 == p2
+
+
+def _pick_render_image(row: dict) -> tuple[Path | None, bool]:
+    """Prefer pure rendered `eye_image` / `eye` over side-by-side `image` / `review_image`.
+    Returns `(resolved_path, is_side_by_side)`."""
+    for k in ("eye_image", "eye"):
+        p = _resolve_project_file(row.get(k))
+        if p is not None:
+            return p, False
+    for k in ("image", "review_image"):
+        p = _resolve_project_file(row.get(k))
+        if p is not None:
+            return p, True
+    return None, False
+
+
 def _same_as_prev_image(cur_row: dict, prev_row: dict) -> tuple[bool, str]:
-    """Check whether current rendered image for an entry has no substantive visual change from `prev_row`."""
-    prev_sha = str(prev_row.get("image_sha256") or prev_row.get("review_pair_sha256") or "").strip()
-    cur_sha = str(cur_row.get("image_sha256") or cur_row.get("review_pair_sha256") or "").strip()
-    cur_p = _resolve_project_file(cur_row.get("image") or cur_row.get("review_image"))
+    """Check whether current rendered image for an entry has no substantive visual change from `prev_row`.
+
+    Uses pure render (`eye_image`/`eye`) when available, otherwise compares only the right render half of a
+    side-by-side pair. Detects in-place file overwrite when `cur_p == prev_p` without an archived previous image.
+    """
+    cur_p, cur_sbs = _pick_render_image(cur_row)
+    prev_sha = str(prev_row.get("eye_sha256") or prev_row.get("image_sha256") or prev_row.get("review_pair_sha256") or "").strip()
+    cur_sha = str(cur_row.get("eye_sha256") or cur_row.get("image_sha256") or cur_row.get("review_pair_sha256") or "").strip()
     if not cur_sha and cur_p is not None:
         cur_sha = file_sha256(cur_p)
     if cur_sha and prev_sha and cur_sha == prev_sha:
         return True, "字节指纹完全一致（0.0% 像素变化）"
-    prev_p = _resolve_project_file(cur_row.get("prev_image") or prev_row.get("image_archive") or prev_row.get("image") or prev_row.get("review_image"))
-    if cur_p is not None and prev_p is not None and cur_p != prev_p:
-        same, ratio, mabs = images_substantially_same(prev_p, cur_p)
+    prev_p = None
+    prev_sbs = cur_sbs
+    for k, sbs in (("prev_eye_image", False), ("prev_image", cur_sbs), ("eye_archive", False), ("image_archive", cur_sbs)):
+        cand = _resolve_project_file(cur_row.get(k) or prev_row.get(k))
+        if cand is not None:
+            prev_p, prev_sbs = cand, sbs
+            break
+    if prev_p is None:
+        prev_p, prev_sbs = _pick_render_image(prev_row)
+    if cur_p is not None and prev_p is not None:
+        if cur_p == prev_p:
+            if not prev_sha:
+                return True, "原地覆写同一路径且未归档上轮图档/指纹（请按轮次独立目录存图并写 image_sha256）"
+            return False, ""
+        same, ratio, worst_blk = images_substantially_same(prev_p, cur_p, side_by_side=(cur_sbs and prev_sbs))
         if same:
-            return True, f"变更像素 {ratio:.2%} < 0.5% 且均差 {mabs:.2f}/255 < 2"
+            return True, f"渲染区变更像素 {ratio:.2%} < 0.2% 且最大 16×16 块均差 {worst_blk:.1f} <= 12"
     return False, ""
 
 
@@ -769,10 +864,20 @@ def run_check(level_no, vmf, step):
             status = "dropped"
             if not (text(row.get("reason")) and text(row.get("approval"))):
                 problems.append("放弃（dropped）要写理由 reason 和负责人同意记录 approval")
+            else:
+                ok_ap, why_ap = approval_in_review_log(key, "dropped", row.get("approval"))
+                if not ok_ap:
+                    problems.append(why_ap)
         elif row.get("done") == "deferred_to_g9":
             status = "deferred_to_g9"
             if not (text(row.get("reason")) and text(row.get("approval"))):
                 problems.append("带入 G9 终验（deferred_to_g9）要写理由 reason 和负责人明确同意原话 approval")
+            else:
+                if len(failed) < 3:
+                    problems.append(f"带入 G9 终验（deferred_to_g9）仅限已满 3 轮熔断项（当前仅 {len(failed)} 轮不同画面）")
+                ok_ap, why_ap = approval_in_review_log(key, "deferred_to_g9", row.get("approval"))
+                if not ok_ap:
+                    problems.append(why_ap)
         else:
             made = row.get("made_with") or []
             if not made or not all(isinstance(x, dict) and len([k for k in MADE_WITH if text(x.get(k))]) == 1 for x in made):
@@ -821,6 +926,10 @@ def run_check(level_no, vmf, step):
                         problems.append(f"实体 {x['entity']} 不在这一条的位置上")
             last = next((r for r in reversed(reviews) if r.get("id") == key), None)
             review = assess_review(last, e, evidence) if last is not None else None
+            first_r = next((r for r in reviews if r.get("id") == key and r.get("pose") is not None), None)
+            if first_r is not None and row.get("pose") is not None:
+                if not _pose_equal(first_r.get("pose"), row.get("pose")) and not text(row.get("reframe_reason")):
+                    problems.append("相对首轮眼高机位（pose）发生改动但未写 reframe_reason：禁止暗改机位绕过比对")
             if review and review.differences:
                 if _sig(made) == _sig(last.get("made_with")):
                     problems.append("上次眼高比对没过，这次做法（made_with）没变：要换做法")

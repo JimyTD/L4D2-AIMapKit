@@ -180,12 +180,15 @@ def check_gate(level: int, target_step: str, project: Path | None = None, enforc
 
 
 def record_stamp(level: int, step: str, passed: bool, vmf_sha: str = "", bsp_sha: str = "",
-                 build_mode: str = "quick", project: Path | None = None) -> dict:
+                 build_mode: str = "quick", project: Path | None = None,
+                 coverage_complete: bool | None = None) -> dict:
     r = project or root()
     L = f"L{level:02d}"
     step = step.upper()
     if step not in IDX:
         raise KitError(f"未知步骤：{step}")
+    if step == "G9" and coverage_complete is False:
+        passed = False
     # Only write chained stamps once sequential tracking is active (starting from G3 or step-state exists)
     # so legacy one-shot calls at G6/G9 do not create a broken chain missing G3.
     if step != "G3" and not state_path(r, L).exists() and not stamp_path(r, L, "G3").exists():
@@ -201,6 +204,7 @@ def record_stamp(level: int, step: str, passed: bool, vmf_sha: str = "", bsp_sha
         "passed": bool(passed),
         "status": "passed" if passed else "failed",
         "build_mode": build_mode,
+        **({"coverage_complete": bool(coverage_complete)} if coverage_complete is not None else {}),
         "design_sha": _design_slice_sha(r, L),
         "upstream_stamp_sha": prev_sha,
         "vmf_sha": vmf_sha,

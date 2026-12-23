@@ -501,14 +501,14 @@ def _photo_canary(proj, rng, token):
     return position, {"key": None, "canary_of": ka, "image": f"{token()}.png", "questions": qs}
 
 
-def layout(design, seed: str, *, schema=LEGACY_PLAN, image_for=None) -> dict:
+def layout(design, seed: str, *, schema=LEGACY_PLAN, image_for=None, projection=None) -> dict:
     """Everything about a round that would give the answers away, recomputed from the seed and the design:
     group order, which group is which room, which question is which item, and the canary.
 
     {"groups": [{"group", "key" | None, "image", "questions": [{"id", "item" | None, "photo", "box", "correct"}]}],
      "canary": [group ids] | "unavailable"}"""
     rng = random.Random(seed)
-    proj = review_projection(design)
+    proj = review_projection(design) if projection is None else projection
     keys = sorted(proj)
     rng.shuffle(keys)
     token = lambda: "".join(rng.choice("0123456789abcdef") for _ in range(12))  # noqa: E731
@@ -661,9 +661,12 @@ def _verify_round_raw_integrity(level: int, round_name: str, design, _seen=None)
         if not rp.is_file() or _sha(rp) != want_h:
             return None
     reused_map = pl.get("reused_rooms") or {}
+    frozen_proj = pl.get("frozen_projection") if isinstance(pl.get("frozen_projection"), dict) else None
+    frozen_req = set(pl.get("frozen_required") or []) if isinstance(pl.get("frozen_required"), list) else None
     try:
         lay = layout(design, pl["seed"], schema=schema,
-                     image_for=lambda g: (out / reused_map[g["key"]]["entry_png"]) if g["key"] in reused_map else (handed / "img" / g["image"]))
+                     image_for=lambda g: (out / reused_map[g["key"]]["entry_png"]) if g["key"] in reused_map else (handed / "img" / g["image"]),
+                     projection=frozen_proj)
     except Exception:
         return None
     pending_keys = [g["key"] for g in lay["groups"] if g["key"] is not None and g["key"] not in reused_map]
@@ -673,7 +676,8 @@ def _verify_round_raw_integrity(level: int, round_name: str, design, _seen=None)
     if pending_keys:
         sub_groups = [g for g in lay["groups"] if g["key"] is None or g["key"] in pending_keys]
         sub_lay = {**lay, "groups": sub_groups}
-        rooms_p, p2 = judge(design, pl["seed"], answers, layout_data=sub_lay)
+        rooms_p, p2 = judge(design, pl["seed"], answers, layout_data=sub_lay,
+                            projection=frozen_proj, req_keys=frozen_req)
         if p2:
             return None
         ans_by_gid = {g.get("group"): g for g in (answers.get("groups") or []) if isinstance(g, dict)}
@@ -707,6 +711,7 @@ def _verify_round_raw_integrity(level: int, round_name: str, design, _seen=None)
         origin_by_key[k] = (sr["origin_round"], sr["origin_group"])
     proj_saved = pl.get("room_design_shas") or {}
     proj_now = review_projection(design)
+    proj_ref = frozen_proj if frozen_proj is not None else proj_now
     fviews = pl.get("feature_views") or []
     out_rooms = {}
     for g in lay["groups"]:
@@ -725,7 +730,7 @@ def _verify_round_raw_integrity(level: int, round_name: str, design, _seen=None)
             "room": rooms_eval[k],
             "pose": shot.get("pose"),
             "text_rays": shot.get("text_rays", 0),
-            "room_design_sha": proj_saved.get(k) or _room_design_sha(proj_now, k),
+            "room_design_sha": proj_saved.get(k) or _room_design_sha(proj_ref, k),
             "entry_png": ent_p,
             "origin_round": orig_r,
             "origin_group": orig_g,
@@ -946,9 +951,13 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
         wr(handed / "answers.json", {"round": round_name, "groups": []})
     files = sorted(p.relative_to(handed).as_posix() for p in handed.rglob("*") if p.is_file())
     room_design_shas = {k: _room_design_sha(projection, k) for k in want}
+    frozen_targets = sorted(want)
+    frozen_required = sorted(required(design))
     wr(out / "plan.json", {"schema": SCHEMA_PLAN, "level": level, "round": round_name, "seed": seed,
                            "visual_sha": visual["visual_sha"], "geom_sha": visual["geom_sha"],
                            "design_sha": _sha_json(projection), "room_design_shas": room_design_shas,
+                           "frozen_projection": projection, "frozen_targets": frozen_targets,
+                           "frozen_required": frozen_required,
                            "shots": shots_rec,
                            **({'feature_views': _feature_records(cams, pictures)} if cams else {}),
                            **({"reused_rooms": reused_rooms, "reused_files": reused_files} if reused_rooms else {}),
@@ -971,12 +980,12 @@ def print_poses(design, visual) -> int:
 
 # ---------------------------------------------------------------- judge
 
-def judge(design, seed: str, answers, *, layout_data=None) -> tuple[dict, list]:
+def judge(design, seed: str, answers, *, layout_data=None, projection=None, req_keys=None) -> tuple[dict, list]:
     """({key: {"use_ok", "form_ok", "reasons"}}, round-level problems) from the raw answers. The only inputs are
     what was asked (recomputed from the seed) and what the sub-agent said."""
-    lay = layout(design, seed) if layout_data is None else layout_data
-    proj = review_projection(design)
-    ints = interiors(design)
+    proj = review_projection(design) if projection is None else projection
+    lay = layout(design, seed, projection=proj) if layout_data is None else layout_data
+    req_set = (required(design) if design is not None else set()) if req_keys is None else set(req_keys)
     problems = []
     if not isinstance(answers, dict) or not isinstance(answers.get("groups"), list):
         return {}, ['answers.json 应为 {"round", "groups": [...]}']
@@ -1036,7 +1045,7 @@ def judge(design, seed: str, answers, *, layout_data=None) -> tuple[dict, list]:
             form_ok = not notsame and set(res) == qids
             if notsame:
                 reasons.append("像不像：" + "；".join(notsame))
-        elif key in required(design, ints):
+        elif key in req_set:
             form_ok = False
             reasons.append("这间要比像不像，设计没写比对项")
         out[key] = {"use_ok": use_ok, "form_ok": form_ok, "reasons": reasons}

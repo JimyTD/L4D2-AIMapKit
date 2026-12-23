@@ -1255,9 +1255,17 @@ def check_ident_table(c, summary):
                         "在 ident.done.json 写 reason 和 approval（负责人原话）。", key=key)
                 statuses[key] = {"review_status": "pending", "review_incomparable": []}
             else:
-                dropped.append({"id": key, "reason": row["reason"], "approval": row["approval"]})
-                statuses[key] = {"review_status": "dropped", "review_incomparable": []}
+                ok_ap, why_ap = ident_mod.approval_in_review_log(key, "dropped", row["approval"])
+                if not ok_ap:
+                    rep.add("R3", f"{key} 放弃未通过 REVIEW-LOG 核验：{why_ap}",
+                            "放弃记录必须有 design/REVIEW-LOG.md 中的负责人拍板留痕。",
+                            "将负责人明确批准写入 design/REVIEW-LOG.md 并写明该要素 key。", key=key)
+                    statuses[key] = {"review_status": "pending", "review_incomparable": []}
+                else:
+                    dropped.append({"id": key, "reason": row["reason"], "approval": row["approval"]})
+                    statuses[key] = {"review_status": "dropped", "review_incomparable": []}
             continue
+        rounds = ident_mod.failed_rounds(reviews, key, compare)
         if row.get("done") == "deferred_to_g9":
             if not (ident_mod.text(row.get("reason")) and ident_mod.text(row.get("approval"))):
                 rep.add("R3", f"{key} 带入 G9 终验缺理由或负责人明确同意原话",
@@ -1265,14 +1273,33 @@ def check_ident_table(c, summary):
                         "在 ident.done.json 写 reason 和 approval（负责人原话）。", key=key)
                 statuses[key] = {"review_status": "pending", "review_incomparable": []}
             else:
-                d_item = {"id": key, "what": e.get("what"), "reason": row["reason"], "approval": row["approval"]}
-                deferred_to_g9.append(d_item)
-                statuses[key] = {"review_status": "deferred_to_g9", "review_incomparable": []}
-                if step_now == "G9":
-                    rep.uncovered("R3", key, f"已获批带入 G9 终验，待负责人最终拍板（补修或改为 dropped）：{row['reason']}")
+                ok_ap, why_ap = ident_mod.approval_in_review_log(key, "deferred_to_g9", row["approval"])
+                if len(rounds) < 3:
+                    rep.add("R3", f"{key} 仅失败 {len(rounds)} 轮，未满 3 轮熔断禁止登记 deferred_to_g9",
+                            "未实改满 3 版不同画面前必须继续按步骤修闭，不能提前推给 G9。",
+                            "继续整改重渲并跑匿名比对，满 3 轮仍不过再交负责人裁决。", key=key)
+                    statuses[key] = {"review_status": "pending", "review_incomparable": []}
+                elif not ok_ap:
+                    rep.add("R3", f"{key} 带入 G9 终验未通过 REVIEW-LOG 核验：{why_ap}",
+                            "三轮熔断项带入 G9 必须有 design/REVIEW-LOG.md 的负责人明确拍板留痕。",
+                            "将负责人明确批准写入 design/REVIEW-LOG.md 并列出该要素 key。", key=key)
+                    statuses[key] = {"review_status": "pending", "review_incomparable": []}
+                else:
+                    d_item = {"id": key, "what": e.get("what"), "reason": row["reason"], "approval": row["approval"]}
+                    deferred_to_g9.append(d_item)
+                    statuses[key] = {"review_status": "deferred_to_g9", "review_incomparable": []}
+                    if step_now == "G9":
+                        rep.uncovered("R3", key, f"已获批带入 G9 终验，待负责人最终拍板（补修或改为 dropped）：{row['reason']}")
             continue
-        rounds = ident_mod.failed_rounds(reviews, key, compare)
         current = [r for r in reviews if r.get("id") == key and (r.get("visual_sha") or r.get("bsp_sha256")) == map_hash]
+        first_pose_row = next((r for r in reviews if r.get("id") == key and r.get("pose") is not None), None)
+        if first_pose_row is not None:
+            cur_pose_obj = (current[-1].get("pose") if current else None) or row.get("pose")
+            cur_reframe = (current[-1].get("reframe_reason") if current else None) or row.get("reframe_reason")
+            if cur_pose_obj is not None and not ident_mod._pose_equal(first_pose_row.get("pose"), cur_pose_obj) and not ident_mod.text(cur_reframe):
+                rep.add("R3", f"{key} 相对首轮改了眼高机位（pose）但未写 reframe_reason",
+                        "暗改机位会躲开差异部位导致比对失真。",
+                        "保持首轮 pose，或写清 reframe_reason 说明客观遮挡/对齐原因。", key=key)
         if not current:
             # Reuse a previous PASSED review ONLY if a freshly rendered picture for the current BSP exists on disk,
             # compare/refs/pose are unchanged, and the rendered picture is byte-identical or substantially unchanged.
@@ -1284,17 +1311,15 @@ def check_ident_table(c, summary):
                 same_compare = set(prev_last.get("compare") or compare) == set(compare)
                 prev_refs = prev_last.get("refs")
                 same_refs = (prev_refs is None) or (set(prev_refs) == set(e.get("refs") or []))
-                same_pose = (prev_last.get("pose") is None or row.get("pose") is None or prev_last.get("pose") == row.get("pose"))
-                cur_img_p = ident_mod._resolve_project_file(
-                    row.get("image") or row.get("review_image") or prev_last.get("image") or prev_last.get("review_image")
-                )
+                same_pose = ident_mod._pose_equal(prev_last.get("pose"), row.get("pose"))
+                cur_img_p, _ = ident_mod._pick_render_image(row)
+                if cur_img_p is None:
+                    cur_img_p, _ = ident_mod._pick_render_image(prev_last)
                 fresh_img = cur_img_p is not None and (
                     row.get("image_visual_sha") == map_hash or (bsp_mtime > 0 and cur_img_p.stat().st_mtime >= bsp_mtime)
                 )
                 if prev_assess.status == "complete" and not prev_assess.errors and same_compare and same_refs and same_pose and fresh_img:
-                    same_img, _ = ident_mod._same_as_prev_image(
-                        {**row, "image": str(cur_img_p)}, prev_last
-                    )
+                    same_img, _ = ident_mod._same_as_prev_image(row if ident_mod._pick_render_image(row)[0] else {**row, "image": str(cur_img_p)}, prev_last)
                     if same_img:
                         reused_ok = True
                         complete += 1
@@ -4636,8 +4661,10 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
         in_project = False
     if in_project and not a.only and not getattr(a, "out", None) and not getattr(a, "diagnose", False):
         import stepgate
-        stepgate.record_stamp(level, step, passed, vmf_sha=out["build"]["vmf_sha"],
-                              bsp_sha=out["map"]["bsp_sha256"], build_mode=c.build)
+        step_passed = (passed and out["coverage_complete"]) if step.upper() == "G9" else passed
+        stepgate.record_stamp(level, step, step_passed, vmf_sha=out["build"]["vmf_sha"],
+                              bsp_sha=out["map"]["bsp_sha256"], build_mode=c.build,
+                              coverage_complete=out["coverage_complete"])
     return 0 if passed else 1
 
 
