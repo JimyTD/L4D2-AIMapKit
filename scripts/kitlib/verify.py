@@ -1265,7 +1265,7 @@ def check_ident_table(c, summary):
                     dropped.append({"id": key, "reason": row["reason"], "approval": row["approval"]})
                     statuses[key] = {"review_status": "dropped", "review_incomparable": []}
             continue
-        rounds = ident_mod.failed_rounds(reviews, key, compare)
+        rounds = ident_mod.failed_rounds(reviews, key, compare, entry=e)
         if row.get("done") == "deferred_to_g9":
             if not (ident_mod.text(row.get("reason")) and ident_mod.text(row.get("approval"))):
                 rep.add("R3", f"{key} 带入 G9 终验缺理由或负责人明确同意原话",
@@ -4149,7 +4149,13 @@ def check_interior_review(c, design):
         return
     work = root() / "work" / f"L{c.level:02d}"
     path = work / "interior-review.json"
-    c.rule_input_paths = getattr(c, "rule_input_paths", set()) | {path, work / "blind"}
+    waivers_p = blind._waivers_path(c.level)
+    hist_p = blind._history_path(c.level)
+    c.rule_input_paths = getattr(c, "rule_input_paths", set()) | {path}
+    if waivers_p.is_file():
+        c.rule_input_paths.add(waivers_p)
+    if hist_p.is_file():
+        c.rule_input_paths.add(hist_p)
     rep.ran("R4", len(spaces) + 1)
     targets = set(blind.targets(design))
     if not path.exists():
@@ -4202,6 +4208,7 @@ def check_interior_review(c, design):
                 "在当前地图上 kit blind poses 重出机位、重审一轮，再 kit blind collect。")
         return
     ev = blind.evaluate(c.level, rnd, design, visual, review_map)
+    c.rule_input_paths.update(ev.get("input_files") or [])
     if ev.get("reused_rooms"):
         rep.notes.append(f"R4 增量复用 {len(ev['reused_rooms'])} 间上轮已通过且进门图无实质变化的房间（免重审）：{'、'.join(ev['reused_rooms'][:6])}{'…' if len(ev['reused_rooms']) > 6 else ''}")
     for s in ev["stale"]:
@@ -4209,6 +4216,10 @@ def check_interior_review(c, design):
     for p in ev["problems"][:20]:
         rep.add("R4", p, "这一轮的题目和答案对不上，Kit 判不了谁对谁错。", "按 G6 第 9 条重新出题、收回答案。")
     rooms = ev.get("rooms") or {}
+    waivers = blind.load_waivers(c.level)
+    proj_now = blind.review_projection(design)
+    step_now = str(getattr(c, "step", "G9") or "G9").upper()
+    r4_stopped, r4_deferred, r4_dropped = [], [], []
     for key in sorted(targets):
         r = rooms.get(key)
         if r is None:
@@ -4217,11 +4228,38 @@ def check_interior_review(c, design):
             continue
         rep.object_checked("R4", key)
         if not blind.room_ok(r):
-            rep.add("R4", f"{key} 室内盲审没过：" + "；".join(r.get("reasons") or ["没写出理由"]),
-                    "认不出这间是什么房间、像不像对不上、或进门机位读得到字，都说明玩家看到的不是设计的那间。",
-                    "按 G6 第 9 条改布景或改设计里的 accept / 比对项，再重审这一间。", key=key)
+            r_dsha = blind._room_design_sha(proj_now, key)
+            fail_cnt = len(blind.room_failed_rounds(c.level, key, r_dsha))
+            wv = waivers.get(key)
+            if wv is not None:
+                ok_w, wmode, werr = blind.check_waiver(key, wv, r, fail_cnt)
+                if ok_w:
+                    if wmode == "dropped":
+                        r4_dropped.append({"id": key, "reason": wv["reason"], "approval": wv["approval"]})
+                        continue
+                    r4_deferred.append({"id": key, "reason": wv["reason"], "approval": wv["approval"]})
+                    if step_now == "G9":
+                        rep.uncovered("R4", key, f"已获批带入 G9 终验，待负责人最终拍板：{wv['reason']}")
+                    continue
+                rep.add("R4", f"{key} 室内盲审豁免不合规：{werr}",
+                        "R4 豁免严禁绕过进门读字（view_ok=False），且须有 REVIEW-LOG 留痕与满 3 轮熔断前提。",
+                        "修正 work/L<nn>/blind/waivers.json 或先按设计消除进门读字。", key=key)
+                continue
+            if fail_cnt >= blind.STOP_ROUNDS:
+                r4_stopped.append({"id": key, "failed_rounds": fail_cnt, "reasons": r.get("reasons") or []})
+                rep.add("R4", f"{key} 室内盲审已连续 {fail_cnt} 轮不同画面未通过，触发熔断硬停：" + "；".join(r.get("reasons") or ["没写出理由"]),
+                        "同一间房改了 3 版不同画面仍盲审不过，触发熔断硬停（绝不自动放行）。",
+                        "交负责人逐条裁决：① 继续返工；② 批准写入 work/L<nn>/blind/waivers.json（dropped 或 deferred_to_g9，并在 design/REVIEW-LOG.md 留痕；进门读字严禁豁免）。", key=key)
+            else:
+                rep.add("R4", f"{key} 室内盲审没过：" + "；".join(r.get("reasons") or ["没写出理由"]),
+                        "认不出这间是什么房间、像不像对不上、或进门机位读得到字，都说明玩家看到的不是设计的那间。",
+                        "按 G6 第 9 条改布景或改设计里的 accept / 比对项，再重审这一间。", key=key)
     for key in sorted(set(rooms) - targets):
         rep.add("R4", f"{key} 审了，但设计里没有这个空间", "记录和设计对不上。", "按设计里的空间 key 重审。", key=key)
+    if r4_deferred and step_now != "G9":
+        rep.notes.append(f"R4（{step_now}）：{len(r4_deferred)} 间房经负责人批准暂带入 G9 终验（G9 强制单列）：{'、'.join(x['id'] for x in r4_deferred[:6])}")
+    c.blind_summary = {"stopped": r4_stopped, "deferred_to_g9": r4_deferred, "dropped": r4_dropped,
+                       "reused": ev.get("reused_rooms") or []}
 
 
 def check_dressing(c, md, design):
@@ -4617,6 +4655,7 @@ def report(c, level, step, groups, bsp, vmf, log, a, secs):
         "provisional": rep.provisional, "decisions_used": sorted(c.used), "notes": rep.notes,
         "checks": checks, "findings": fails + warns,
         **({"ident": c.ident} if hasattr(c, "ident") else {}),
+        **({"blind_summary": c.blind_summary} if hasattr(c, "blind_summary") else {}),
         "entity_encoding": encoding,
     })
     return out

@@ -616,6 +616,23 @@ def row_image_key(row: dict) -> str:
     return ""
 
 
+def entry_design_sha(entry: dict | None) -> str:
+    """Stable fingerprint of an ident entry's design specification & references.
+
+    When design criteria (`compare`, `refs`, `what`, `region_m`) change, failed-round buckets automatically
+    reset so prior failures under an older design do not permanently trip the 3-round breaker.
+    """
+    if not isinstance(entry, dict):
+        return ""
+    payload = {
+        "what": entry.get("what"),
+        "compare": sorted(str(x) for x in (entry.get("compare") or [])),
+        "refs": sorted(str(x) for x in (entry.get("refs") or [])),
+        "region_m": entry.get("region_m"),
+    }
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+
+
 def approval_in_review_log(key: str, mode: str, approval: str) -> tuple[bool, str]:
     """Verify that a `dropped` or `deferred_to_g9` approval has a matching entry in `design/REVIEW-LOG.md`."""
     if not text(approval):
@@ -818,14 +835,22 @@ def write_review_status(path, original, statuses, visual_sha):
             temp_path.unlink(missing_ok=True)
 
 
-def failed_rounds(rows, key, compare):
+def failed_rounds(rows, key, compare, entry: dict | None = None):
     """Distinct rendered pictures on which this entry's eye-level comparison came out different.
 
-    Keyed by per-entry `image_sha256` / `review_pair_sha256` when present (so unchanged renders never double-count
-    or falsely trip the 3-round breaker), falling back to `visual_sha` / `bsp_sha256` for legacy rows."""
+    Bucketed by `(key, entry_design_sha)` when `entry` is provided (so updating design/references automatically
+    resets the failure count) and keyed by per-entry `eye_sha256`/`image_sha256`/`review_pair_sha256`."""
+    cur_dsha = entry_design_sha(entry) if entry is not None else ""
+    want_cmp = set(compare or [])
     out = set()
     for r in rows:
-        if r.get("id") == key and review_failed(r, compare):
+        if r.get("id") != key:
+            continue
+        if cur_dsha and text(r.get("entry_design_sha")) and str(r.get("entry_design_sha")).strip() != cur_dsha:
+            continue
+        if r.get("compare") is not None and want_cmp and set(r.get("compare") or []) != want_cmp:
+            continue
+        if review_failed(r, compare):
             k = row_image_key(r)
             if k:
                 out.add(k)
@@ -856,7 +881,7 @@ def run_check(level_no, vmf, step):
         key, problems, notes, status = e["key"], [], [], "ok"
         row = done.get(key)
         compare = e.get("compare") or []
-        failed = failed_rounds(reviews, key, compare)
+        failed = failed_rounds(reviews, key, compare, entry=e)
         review = None
         if row is None:
             problems.append("ident.done.json 里没有这一条：写清在 VMF 里用什么做的")
@@ -940,7 +965,7 @@ def run_check(level_no, vmf, step):
                     problems.append(f"上次眼高比对没过，但当前渲染图与上轮画面无实质变化（{why_same}）：须真改画面重渲，禁止空转重审")
         if len(failed) >= 3 and status not in ("dropped", "deferred_to_g9") and (review is None or review.differences or not review.incomparable):
             status = "stopped"
-            notes.append(f"已比对 {len(failed)} 轮仍不一样：停止重试，G9 消息里单列，交负责人定")
+            notes.append(f"已比对 {len(failed)} 轮不同画面仍不一样：触发熔断硬停（绝不自动放行），交负责人逐条裁决（继续返工 / dropped / deferred_to_g9）")
             problems = []
         if review:
             if review.status == "incomparable":

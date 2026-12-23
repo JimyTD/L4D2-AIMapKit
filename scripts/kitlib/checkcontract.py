@@ -21,7 +21,7 @@ GROUP_FUNCTIONS = {
     "entities": ["check_entities"], "supply": ["check_supply"], "supply_support": ["check_supply_support"], "hazard": ["check_hazard"],
     "level": ["check_level"], "resources": ["check_resources", "check_ident"], "text": ["check_text"],
     "models": ["check_models"], "placement": ["check_visible", "check_placement", "check_mount_heights", "check_orientation"],
-    "looks": ["check_looks"], "dressing": ["check_dressing"], "light": ["check_light"], "vis": ["check_vis"],
+    "looks": ["check_looks"], "dressing": ["check_dressing", "check_interior_review"], "light": ["check_light"], "vis": ["check_vis"],
     # 场景组在 scenery.py 里：规则版本按那个文件的哈希算依赖（见 rule_version）
     "scenery_plan": [], "scenery_geo": [], "scenery_view": [], "scenery_surface": [], "scenery_visual": [],
 }
@@ -68,6 +68,8 @@ def rule_version(cid):
         dependencies += ["watercheck.py"]
     if cid == "R3":
         dependencies += ["ident.py"]
+    if cid == "R4":
+        dependencies += ["blind.py", "blind_feature.py"]
     versions = {p: file_hash(KIT / "scripts/kitlib" / p) for p in dependencies}
     for package in (("srctools", "numpy", "scipy", "shapely") if group != "fresh" else ()):
         try:

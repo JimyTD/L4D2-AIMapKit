@@ -2674,6 +2674,112 @@ def test_u31_hardening_dual_feature_snapshot_and_auth() -> int:
     return bad[0]
 
 
+def test_u32_bucket_waivers_and_r4_contract() -> int:
+    """KIT-U32:
+    1) R3 `failed_rounds()` buckets by `(key, entry_design_sha)` so updating design/refs resets prior failures;
+    2) R4 `blind/history.json` deduplicates per-room failed pics, `blind/waivers.json` forbids waiving
+       `view_ok=False` (doorway text) and cross-checks `REVIEW-LOG.md` + >=3 rounds for `deferred_to_g9`;
+    3) `ops.health` & `ops.dashboard` surface R3/R4 circuit-breaker counts;
+    4) `checkcontract.rule_version('R4')` covers `check_interior_review`, `blind.py`, `blind_feature.py`."""
+    import blind
+    import checkcontract
+    import ident
+    import ops
+    import project
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u32_"))
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        (tmp / "standards").mkdir(parents=True, exist_ok=True)
+        (tmp / "standards" / "decisions.json").write_text(json.dumps({"items": []}), encoding="utf-8")
+        (tmp / "design" / "detail" / "L01").mkdir(parents=True, exist_ok=True)
+        (tmp / "design" / "REVIEW-LOG.md").write_text("# 评审\n- [拍板] room/1/a 授权 deferred_to_g9\n", encoding="utf-8")
+        (tmp / "work" / "L01" / "blind").mkdir(parents=True, exist_ok=True)
+        os.environ["KIT_PROJECT"] = str(tmp)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+
+        # 1) R3 design-sha bucketing resets failure count when refs/compare change
+        e_old = {"key": "k1", "what": "门厅", "compare": ["颜色"], "refs": ["S0001"]}
+        e_new = {"key": "k1", "what": "门厅", "compare": ["颜色"], "refs": ["S0001", "S0099"]}
+        sha_old = ident.entry_design_sha(e_old)
+        rows = [
+            {"id": "k1", "entry_design_sha": sha_old, "image_sha256": f"i{x}", "compare": ["颜色"], "result": {"颜色": "不一样：差"}}
+            for x in range(3)
+        ]
+        _expect(bad, "KIT-U32：R3 按 (key, entry_design_sha) 分桶——旧设计 3 轮熔断，更新参照后自动清零重考",
+                len(ident.failed_rounds(rows, "k1", ["颜色"], entry=e_old)) == 3
+                and len(ident.failed_rounds(rows, "k1", ["颜色"], entry=e_new)) == 0)
+
+        # 2) R4 history dedup & waivers.json anti-cheat (forbid view_ok=False, enforce REVIEW-LOG & >=3 rounds)
+        hist = {"room/1/a": [
+            {"pic_sha": "p1", "room_design_sha": "d1", "round": "r1"},
+            {"pic_sha": "p1", "room_design_sha": "d1", "round": "r2"},
+            {"pic_sha": "p2", "room_design_sha": "d1", "round": "r3"},
+            {"pic_sha": "p3", "room_design_sha": "d1", "round": "r4"},
+        ]}
+        (tmp / "work" / "L01" / "blind" / "history.json").write_text(json.dumps(hist), encoding="utf-8")
+        _expect(bad, "KIT-U32：R4 history 按单间去重失败画面记轮，且房间设计变更后自动清零",
+                len(blind.room_failed_rounds(1, "room/1/a", "d1")) == 3
+                and len(blind.room_failed_rounds(1, "room/1/a", "d_new")) == 0)
+        wv = {"mode": "deferred_to_g9", "reason": "三轮不过留G9", "approval": "负责人同意"}
+        ok_text, _, err_text = blind.check_waiver("room/1/a", wv, {"view_ok": False}, 3)
+        ok_early, _, err_early = blind.check_waiver("room/1/a", wv, {"view_ok": True}, 2)
+        ok_good, mode_good, _ = blind.check_waiver("room/1/a", wv, {"view_ok": True}, 3)
+        _expect(bad, "KIT-U32：R4 waivers 严禁豁免进门读字(view_ok=False)及未满3轮，放行合规留痕项",
+                (not ok_text) and ("view_ok=False" in err_text)
+                and (not ok_early) and ("未满 3 轮" in err_early)
+                and ok_good and mode_good == "deferred_to_g9", (err_text, err_early, ok_good))
+
+        # 3) ops.health & ops.dashboard surface R3/R4 circuit breakers
+        (tmp / "work" / "L01" / "step-state.json").write_text(
+            json.dumps({"level": "L01", "current_step": "G6", "steps": {"G3": {"status": "passed"}, "G4": {"status": "passed"}, "G5": {"status": "passed"}, "G6": {"status": "active"}}}),
+            encoding="utf-8",
+        )
+        (tmp / "work" / "L01" / "verify.json").write_text(json.dumps({
+            "checks": [{"id": "R4", "group": "dressing", "state": "fail"}],
+            "ident": {"stopped": [{"id": "k_r3"}]},
+            "blind_summary": {"stopped": [{"id": "room/1/a"}, {"id": "room/1/b"}]},
+        }), encoding="utf-8")
+        orig_p = ops.active_work_processes
+        try:
+            ops.active_work_processes = lambda: []
+            bh, bd = io.StringIO(), io.StringIO()
+            with redirect_stdout(bh):
+                ops.health(level=1, as_json=True, project=tmp)
+            with redirect_stdout(bd):
+                ops.dashboard(level=1, as_json=True, project=tmp)
+            hj = json.loads(bh.getvalue())
+            dj = json.loads(bd.getvalue())
+            _expect(bad, "KIT-U32：ops.health 与 ops.dashboard 准确识别并展示 R3/R4 熔断计数",
+                    hj["levels"][0]["state"] == "circuit_breaker"
+                    and hj["levels"][0]["r3_stopped"] == 1 and hj["levels"][0]["r4_stopped"] == 2
+                    and dj["levels"][0]["r3_stopped"] == 1 and dj["levels"][0]["r4_stopped"] == 2, (hj["levels"][0], dj["levels"][0]))
+        finally:
+            ops.active_work_processes = orig_p
+
+        # 4) checkcontract R4 dependency coverage
+        rv_r4 = checkcontract.rule_version("R4")
+        deps = rv_r4.get("dependencies") or {}
+        _expect(bad, "KIT-U32：checkcontract R4 规则版本纳入 check_interior_review、blind.py 与 blind_feature.py",
+                "check_interior_review" in checkcontract.GROUP_FUNCTIONS["dressing"]
+                and "blind.py" in deps and deps["blind.py"] is not None
+                and "blind_feature.py" in deps and deps["blind_feature.py"] is not None, deps)
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -2685,4 +2791,4 @@ def run() -> int:
             + test_u25_fixtures_pitch_and_diagonal_grid() + test_u26_g5_defers_g7_skybox()
             + test_u27_n1_n2_full_list_and_brief_denoise() + test_u28_r3_image_dedup_reuse_and_deferred_g9()
             + test_u29_r4_per_room_incremental_reuse() + test_u30_full_dump_batch_rules_and_brief_latest()
-            + test_u31_hardening_dual_feature_snapshot_and_auth())
+            + test_u31_hardening_dual_feature_snapshot_and_auth() + test_u32_bucket_waivers_and_r4_contract())

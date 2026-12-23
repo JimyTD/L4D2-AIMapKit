@@ -1285,16 +1285,115 @@ def evaluate(level: int, round_name: str, design, visual, md=None) -> dict:
     else:
         rooms, p2 = judge(design, pl["seed"], answers, layout_data=lay)
         problems += p2
+    input_files: set[Path] = {plan_p}
+    if handed.exists():
+        for f in files:
+            input_files.add(handed / f)
+    if ans_p.exists():
+        input_files.add(ans_p)
+    for rf in reused_files:
+        rp = out / rf
+        if rp.is_file():
+            input_files.add(rp)
+    for rk, rec in reused_map.items():
+        sr_name = rec.get("from_round")
+        if sr_name:
+            sdir = round_dir(level, sr_name)
+            for cand in (sdir / "plan.json", sdir / "handed" / "answers.json"):
+                if cand.is_file():
+                    input_files.add(cand)
     for key, r in rooms.items():
         tr = (pl.get("shots") or {}).get(key, {}).get("text_rays", 0)
         r["view_ok"] = not tr
         if tr:
             r["reasons"].append(f"进门机位有 {tr} 条视线读得到字：认出来也可能是读出来的")
-    return {"problems": problems, "stale": stale, "rooms": rooms, "plan": pl, "reused_rooms": sorted(reused_map)}
+    return {"problems": problems, "stale": stale, "rooms": rooms, "plan": pl,
+            "reused_rooms": sorted(reused_map), "input_files": sorted(input_files)}
 
 
 def room_ok(r) -> bool:
     return bool(r.get("use_ok")) and r.get("form_ok") is not False and bool(r.get("view_ok"))
+
+
+def _history_path(level: int) -> Path:
+    return root() / "work" / f"L{level:02d}" / "blind" / "history.json"
+
+
+def _waivers_path(level: int) -> Path:
+    return root() / "work" / f"L{level:02d}" / "blind" / "waivers.json"
+
+
+def room_failed_rounds(level: int, key: str, room_design_sha: str | None = None) -> set[str]:
+    """Deduplicated failed-picture hashes for one room in `blind/history.json`.
+
+    Supports both legacy `list[str]` (visual_sha) and KIT-U32 structured rows `{pic_sha, room_design_sha, round}`.
+    When `room_design_sha` is given, structured rows from an older room design are ignored (auto-reset on design change).
+    """
+    hp = _history_path(level)
+    if not hp.is_file():
+        return set()
+    try:
+        hist = rd(hp)
+    except (OSError, ValueError):
+        return set()
+    rows = hist.get(key) if isinstance(hist, dict) else None
+    if not isinstance(rows, list):
+        return set()
+    out = set()
+    for row in rows:
+        if isinstance(row, str) and row.strip():
+            out.add(row.strip())
+        elif isinstance(row, dict):
+            if room_design_sha and row.get("room_design_sha") and row["room_design_sha"] != room_design_sha:
+                continue
+            pic = str(row.get("pic_sha") or row.get("visual_sha") or "").strip()
+            if pic:
+                out.add(pic)
+    return out
+
+
+def load_waivers(level: int) -> dict[str, dict]:
+    """Load `work/L<nn>/blind/waivers.json` (accepts dict `{room_key: {...}}` or list `[{"id": room_key, ...}]`)."""
+    wp = _waivers_path(level)
+    if not wp.is_file():
+        return {}
+    try:
+        raw = rd(wp)
+    except (OSError, ValueError):
+        return {}
+    if isinstance(raw, dict):
+        return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+    if isinstance(raw, list):
+        out = {}
+        for row in raw:
+            if isinstance(row, dict) and (row.get("id") or row.get("room_key")):
+                out[str(row.get("id") or row.get("room_key"))] = row
+        return out
+    return {}
+
+
+def check_waiver(key: str, waiver: dict, room_res: dict, failed_count: int) -> tuple[bool, str, str]:
+    """Validate an R4 owner decision entry in `blind/waivers.json`.
+
+    Returns `(ok, mode, error_msg)` where `mode` is `"dropped"` or `"deferred_to_g9"`.
+    Strictly forbids waiving `view_ok == False` (doorway text leak) and cross-checks `design/REVIEW-LOG.md`.
+    """
+    import ident as ident_mod
+    mode = str(waiver.get("mode") or waiver.get("decision") or "").strip()
+    if mode not in ("dropped", "deferred_to_g9"):
+        return False, "", f"waivers.json 中 {key} 的 mode 非法（仅允许 dropped 或 deferred_to_g9）"
+    if not bool(room_res.get("view_ok", True)):
+        return False, mode, f"{key} 存在进门视线读字（view_ok=False），严禁通过 waivers.json 豁免"
+    reason = waiver.get("reason")
+    approval = waiver.get("approval")
+    if not (ident_mod.text(reason) and ident_mod.text(approval)):
+        return False, mode, f"{key} 的 {mode} 豁免缺少 reason 或 approval（负责人原话）"
+    if mode == "deferred_to_g9" and failed_count < STOP_ROUNDS:
+        return False, mode, f"{key} 仅失败 {failed_count} 轮（未满 {STOP_ROUNDS} 轮熔断），禁止登记 deferred_to_g9"
+    ok_ap, why_ap = ident_mod.approval_in_review_log(key, mode, str(approval))
+    if not ok_ap:
+        return False, mode, why_ap
+    return True, mode, ""
 
 
 def collect(level: int, round_name: str, design, md, visual: dict) -> int:
@@ -1302,13 +1401,25 @@ def collect(level: int, round_name: str, design, md, visual: dict) -> int:
     if ev["problems"] or ev["stale"]:
         raise KitError("这一轮不能收：\n- " + "\n- ".join((ev["stale"] + ev["problems"])[:30]))
     work = root() / "work" / f"L{level:02d}"
-    hist_p = work / "blind" / "history.json"
+    hist_p = _history_path(level)
     hist = rd(hist_p) if hist_p.exists() else {}
+    pl = ev.get("plan") or {}
+    shots = pl.get("shots") or {}
+    rd_shas = pl.get("room_design_shas") or {}
+    proj_now = review_projection(design)
     for key, r in ev["rooms"].items():
         if not room_ok(r):
+            sh = shots.get(key) or {}
+            pic_sha = str(sh.get("entry_png_sha256") or sh.get("source_sha256") or visual["visual_sha"])
+            r_dsha = rd_shas.get(key) or _room_design_sha(proj_now, key)
             rows = hist.setdefault(key, [])
-            if visual["visual_sha"] not in rows:
-                rows.append(visual["visual_sha"])
+            seen_pics = {
+                (x.get("pic_sha") if isinstance(x, dict) else x)
+                for x in rows
+                if not (isinstance(x, dict) and x.get("room_design_sha") and x["room_design_sha"] != r_dsha)
+            }
+            if pic_sha not in seen_pics:
+                rows.append({"pic_sha": pic_sha, "room_design_sha": r_dsha, "round": round_name, "visual_sha": visual["visual_sha"]})
     wr(hist_p, hist)
     wr(work / "interior-review.json", {"schema": SCHEMA_RECORD, "level": level, "round": round_name,
                                        "visual_sha": visual["visual_sha"], "geom_sha": visual["geom_sha"]})

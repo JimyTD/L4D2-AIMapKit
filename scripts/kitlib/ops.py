@@ -211,10 +211,14 @@ def health(level: int | None = None, stale_minutes: int | None = None, as_json: 
         issues = _open_issues_for(r, L)
         user_wait = [i for i in issues if i.get("to") == "user"]
         reopen_trip = [i for i in issues if int(i.get("reopen_count", 0) or 0) >= 3]
+        vp = r / "work" / L / "verify.json"
+        vdata = rd(vp) if vp.exists() else {}
+        r3_stopped = len(((vdata.get("ident") or {}).get("stopped") or [])) if isinstance(vdata, dict) else 0
+        r4_stopped = len(((vdata.get("blind_summary") or {}).get("stopped") or [])) if isinstance(vdata, dict) else 0
         wd_blk = st.get("watchdog") or {}
         wakes = int(wd_blk.get("consecutive_wakes", 0) or 0)
         replaces = int(wd_blk.get("consecutive_replacements", 0) or 0)
-        if reopen_trip or replaces >= 2:
+        if reopen_trip or replaces >= 2 or r3_stopped > 0 or r4_stopped > 0:
             state, action = "circuit_breaker", "escalate_user"
         elif procs:
             state, action = "active_process", "skip"
@@ -235,7 +239,9 @@ def health(level: int | None = None, stale_minutes: int | None = None, as_json: 
             "action": action,
             "idle_minutes": idle_min,
             "user_blockers": len(user_wait),
-            "circuit_breakers": len(reopen_trip),
+            "circuit_breakers": len(reopen_trip) + r3_stopped + r4_stopped,
+            "r3_stopped": r3_stopped,
+            "r4_stopped": r4_stopped,
             "consecutive_wakes": wakes,
             "consecutive_replacements": replaces,
         })
@@ -264,7 +270,9 @@ def health(level: int | None = None, stale_minutes: int | None = None, as_json: 
               + (f" | 已唤醒 {row['consecutive_wakes']}/2" if row["consecutive_wakes"] else "")
               + (f" | 已换班 {row['consecutive_replacements']}/2" if row["consecutive_replacements"] else "")
               + (f" | 待用户 {row['user_blockers']}" if row["user_blockers"] else "")
-              + (f" | 熔断 {row['circuit_breakers']}" if row["circuit_breakers"] else ""))
+              + (f" | 熔断 {row['circuit_breakers']}" if row["circuit_breakers"] else "")
+              + (f"（R3:{row['r3_stopped']}）" if row.get("r3_stopped") else "")
+              + (f"（R4:{row['r4_stopped']}）" if row.get("r4_stopped") else ""))
     return 0
 
 
@@ -408,11 +416,15 @@ def dashboard(level: int | None = None, as_json: bool = False, project: Path | N
         deliv_p = ld / "deliverables.json"
         deliv_total = len(rd(deliv_p).get("items", [])) if deliv_p.exists() else None
         first_blocking = next((s for s in STEP_ORDER if by_step[s]["fail"] > 0), None)
+        r3_stopped = len(((vdata.get("ident") or {}).get("stopped") or [])) if isinstance(vdata, dict) else 0
+        r4_stopped = len(((vdata.get("blind_summary") or {}).get("stopped") or [])) if isinstance(vdata, dict) else 0
         out_levels.append({
             "level": L,
             "current_step": st.get("current_step", "G3"),
             "deliverables_total": deliv_total,
             "first_blocking_step": first_blocking,
+            "r3_stopped": r3_stopped,
+            "r4_stopped": r4_stopped,
             "steps": by_step,
         })
     if as_json:
@@ -425,7 +437,10 @@ def dashboard(level: int | None = None, as_json: bool = False, project: Path | N
     for lv in out_levels:
         blk = lv["first_blocking_step"] or "无失败项"
         dt = f"，交付细目 {lv['deliverables_total']} 条" if lv["deliverables_total"] is not None else ""
-        print(f"\n## {lv['level']}（当前步：{lv['current_step']}；最早阻塞步：{blk}{dt}）")
+        stop_tag = ""
+        if lv.get("r3_stopped") or lv.get("r4_stopped"):
+            stop_tag = f"；熔断 R3={lv.get('r3_stopped', 0)}/R4={lv.get('r4_stopped', 0)}"
+        print(f"\n## {lv['level']}（当前步：{lv['current_step']}；最早阻塞步：{blk}{dt}{stop_tag}）")
         for s in STEP_ORDER:
             b = lv["steps"][s]
             ids = (" [" + ", ".join(b["fail_ids"][:8]) + "]") if b["fail_ids"] else ""
