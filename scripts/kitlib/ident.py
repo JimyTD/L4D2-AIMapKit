@@ -522,6 +522,88 @@ def _sig(made):
     return json.dumps(sorted(json.dumps(x, sort_keys=True, ensure_ascii=False) for x in made or []), ensure_ascii=False)
 
 
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def images_substantially_same(path_a: Path, path_b: Path, max_diff_ratio: float = 0.005, max_mean_abs: float = 2.0) -> tuple[bool, float, float]:
+    """Compare two rendered PNG/JPG images on disk.
+
+    Returns `(same, changed_pixel_ratio, mean_abs_diff)` where `same` is True iff byte-identical
+    or `changed_pixel_ratio < max_diff_ratio` (default <0.5%) AND `mean_abs_diff < max_mean_abs` (default <2/255).
+    """
+    if not (path_a.is_file() and path_b.is_file()):
+        return False, 1.0, 255.0
+    if file_sha256(path_a) == file_sha256(path_b):
+        return True, 0.0, 0.0
+    try:
+        import numpy as np
+        from PIL import Image
+        with Image.open(path_a) as ia, Image.open(path_b) as ib:
+            if ia.size != ib.size:
+                return False, 1.0, 255.0
+            arr_a = np.asarray(ia.convert("RGB"), dtype=np.float32)
+            arr_b = np.asarray(ib.convert("RGB"), dtype=np.float32)
+        diff = np.abs(arr_a - arr_b)
+        per_px = diff.max(axis=2)
+        changed_ratio = float((per_px > 2.0).mean())
+        mean_abs = float(diff.mean())
+        return (changed_ratio < max_diff_ratio and mean_abs < max_mean_abs), changed_ratio, mean_abs
+    except Exception:
+        return False, 1.0, 255.0
+
+
+def _resolve_project_file(path_str) -> Path | None:
+    if not text(path_str):
+        return None
+    r = root()
+    p = Path(path_str)
+    if not p.is_absolute():
+        p = r / p
+    try:
+        rp = p.resolve()
+        if not rp.is_relative_to(r.resolve()):
+            return None
+        return rp if rp.is_file() else None
+    except OSError:
+        return None
+
+
+def row_image_key(row: dict) -> str:
+    """Per-entry picture fingerprint for deduplicating failed review rounds.
+
+    Prefers the entry's own rendered image hash (`image_sha256` / `review_pair_sha256`) so re-submitting an
+    unchanged side-by-side render never burns extra rounds; falls back to whole-map `visual_sha`/`bsp_sha256`
+    for legacy review rows.
+    """
+    for k in ("image_sha256", "review_pair_sha256", "visual_sha", "bsp_sha256"):
+        v = row.get(k)
+        if text(v):
+            return str(v).strip()
+    return ""
+
+
+def _same_as_prev_image(cur_row: dict, prev_row: dict) -> tuple[bool, str]:
+    """Check whether current rendered image for an entry has no substantive visual change from `prev_row`."""
+    prev_sha = str(prev_row.get("image_sha256") or prev_row.get("review_pair_sha256") or "").strip()
+    cur_sha = str(cur_row.get("image_sha256") or cur_row.get("review_pair_sha256") or "").strip()
+    cur_p = _resolve_project_file(cur_row.get("image") or cur_row.get("review_image"))
+    if not cur_sha and cur_p is not None:
+        cur_sha = file_sha256(cur_p)
+    if cur_sha and prev_sha and cur_sha == prev_sha:
+        return True, "字节指纹完全一致（0.0% 像素变化）"
+    prev_p = _resolve_project_file(cur_row.get("prev_image") or prev_row.get("image_archive") or prev_row.get("image") or prev_row.get("review_image"))
+    if cur_p is not None and prev_p is not None and cur_p != prev_p:
+        same, ratio, mabs = images_substantially_same(prev_p, cur_p)
+        if same:
+            return True, f"变更像素 {ratio:.2%} < 0.5% 且均差 {mabs:.2f}/255 < 2"
+    return False, ""
+
+
 def _reviews(level_no):
     p = root() / "work" / f"L{level_no:02d}" / "ident-review.json"
     rows = rd(p) if p.exists() else []
@@ -642,11 +724,17 @@ def write_review_status(path, original, statuses, visual_sha):
 
 
 def failed_rounds(rows, key, compare):
-    """Pictures on which this entry's eye-level comparison came out different (one round per picture).
+    """Distinct rendered pictures on which this entry's eye-level comparison came out different.
 
-    Keyed by `visual_sha` (geometry plus visible material content), so the quick and the full compile of the same
-    map count as one picture; old rows that only recorded a BSP file hash still count as one round each."""
-    return {r.get("visual_sha") or r.get("bsp_sha256") for r in rows if r.get("id") == key and review_failed(r, compare)}
+    Keyed by per-entry `image_sha256` / `review_pair_sha256` when present (so unchanged renders never double-count
+    or falsely trip the 3-round breaker), falling back to `visual_sha` / `bsp_sha256` for legacy rows."""
+    out = set()
+    for r in rows:
+        if r.get("id") == key and review_failed(r, compare):
+            k = row_image_key(r)
+            if k:
+                out.add(k)
+    return out
 
 
 def run_check(level_no, vmf, step):
@@ -681,6 +769,10 @@ def run_check(level_no, vmf, step):
             status = "dropped"
             if not (text(row.get("reason")) and text(row.get("approval"))):
                 problems.append("放弃（dropped）要写理由 reason 和负责人同意记录 approval")
+        elif row.get("done") == "deferred_to_g9":
+            status = "deferred_to_g9"
+            if not (text(row.get("reason")) and text(row.get("approval"))):
+                problems.append("带入 G9 终验（deferred_to_g9）要写理由 reason 和负责人明确同意原话 approval")
         else:
             made = row.get("made_with") or []
             if not made or not all(isinstance(x, dict) and len([k for k in MADE_WITH if text(x.get(k))]) == 1 for x in made):
@@ -734,7 +826,10 @@ def run_check(level_no, vmf, step):
                     problems.append("上次眼高比对没过，这次做法（made_with）没变：要换做法")
                 if not text(row.get("changed")):
                     problems.append("上次眼高比对没过：changed 写一句这次改了什么")
-        if len(failed) >= 3 and status != "dropped" and (review is None or review.differences or not review.incomparable):
+                same_img, why_same = _same_as_prev_image(row, last)
+                if same_img:
+                    problems.append(f"上次眼高比对没过，但当前渲染图与上轮画面无实质变化（{why_same}）：须真改画面重渲，禁止空转重审")
+        if len(failed) >= 3 and status not in ("dropped", "deferred_to_g9") and (review is None or review.differences or not review.incomparable):
             status = "stopped"
             notes.append(f"已比对 {len(failed)} 轮仍不一样：停止重试，G9 消息里单列，交负责人定")
             problems = []
@@ -782,7 +877,7 @@ def gate(level_no, vmf, step):
     if not geometry_only and rec.get("scope") != "all":
         return [f"kit ident 只查了 geometry 条目（G3、G4 的范围）：G5 起重跑 {run}"]
     rows = {r["key"]: r for r in rec.get("entries", [])}
-    miss = [e for e in need if rows.get(e["key"], {}).get("status") not in ("ok", "dropped", "stopped", "incomparable")]
+    miss = [e for e in need if rows.get(e["key"], {}).get("status") not in ("ok", "dropped", "deferred_to_g9", "stopped", "incomparable")]
     if not miss:
         return None
     return [f"要素表还差 {len(miss)} 条"] + [f"{e['key']}（{e.get('what', '')}）：" + "；".join(rows.get(e["key"], {}).get("problems") or ["没核对"])

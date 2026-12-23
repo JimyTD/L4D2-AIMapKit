@@ -1239,8 +1239,10 @@ def check_ident_table(c, summary):
     evidence = ident_mod.review_evidence(c.level)
     done_rows = rd(done_p) if done_p.exists() else []
     done = {r.get("id"): r for r in done_rows if isinstance(r, dict)}
-    must, complete, dropped, stopped = 0, 0, [], []
-    different, incomparable, all_incomparable = [], [], []
+    step_now = str(getattr(c, "step", "G9") or "G9").upper()
+    bsp_mtime = c.bsp_p.stat().st_mtime if getattr(c, "bsp_p", None) is not None and c.bsp_p.exists() else 0.0
+    must, complete, dropped, deferred_to_g9, stopped = 0, 0, [], [], []
+    different, incomparable, all_incomparable, reused = [], [], [], []
     statuses = {}
     for e in summary["entries"]:
         key, compare = e["key"], e.get("compare") or []
@@ -1256,14 +1258,61 @@ def check_ident_table(c, summary):
                 dropped.append({"id": key, "reason": row["reason"], "approval": row["approval"]})
                 statuses[key] = {"review_status": "dropped", "review_incomparable": []}
             continue
+        if row.get("done") == "deferred_to_g9":
+            if not (ident_mod.text(row.get("reason")) and ident_mod.text(row.get("approval"))):
+                rep.add("R3", f"{key} 带入 G9 终验缺理由或负责人明确同意原话",
+                        "三轮熔断项绝不能自动放行，必须经负责人逐条明确拍板。",
+                        "在 ident.done.json 写 reason 和 approval（负责人原话）。", key=key)
+                statuses[key] = {"review_status": "pending", "review_incomparable": []}
+            else:
+                d_item = {"id": key, "what": e.get("what"), "reason": row["reason"], "approval": row["approval"]}
+                deferred_to_g9.append(d_item)
+                statuses[key] = {"review_status": "deferred_to_g9", "review_incomparable": []}
+                if step_now == "G9":
+                    rep.uncovered("R3", key, f"已获批带入 G9 终验，待负责人最终拍板（补修或改为 dropped）：{row['reason']}")
+            continue
         rounds = ident_mod.failed_rounds(reviews, key, compare)
         current = [r for r in reviews if r.get("id") == key and (r.get("visual_sha") or r.get("bsp_sha256")) == map_hash]
         if not current:
+            # Reuse a previous PASSED review ONLY if a freshly rendered picture for the current BSP exists on disk,
+            # compare/refs/pose are unchanged, and the rendered picture is byte-identical or substantially unchanged.
+            key_hist = [r for r in reviews if r.get("id") == key]
+            prev_last = key_hist[-1] if key_hist else None
+            reused_ok = False
+            if prev_last is not None:
+                prev_assess = ident_mod.assess_review(prev_last, e, evidence)
+                same_compare = set(prev_last.get("compare") or compare) == set(compare)
+                prev_refs = prev_last.get("refs")
+                same_refs = (prev_refs is None) or (set(prev_refs) == set(e.get("refs") or []))
+                same_pose = (prev_last.get("pose") is None or row.get("pose") is None or prev_last.get("pose") == row.get("pose"))
+                cur_img_p = ident_mod._resolve_project_file(
+                    row.get("image") or row.get("review_image") or prev_last.get("image") or prev_last.get("review_image")
+                )
+                fresh_img = cur_img_p is not None and (
+                    row.get("image_visual_sha") == map_hash or (bsp_mtime > 0 and cur_img_p.stat().st_mtime >= bsp_mtime)
+                )
+                if prev_assess.status == "complete" and not prev_assess.errors and same_compare and same_refs and same_pose and fresh_img:
+                    same_img, _ = ident_mod._same_as_prev_image(
+                        {**row, "image": str(cur_img_p)}, prev_last
+                    )
+                    if same_img:
+                        reused_ok = True
+                        complete += 1
+                        reused.append(key)
+                        statuses[key] = {"review_status": "complete", "review_incomparable": []}
+                        c.rule_input_paths.add(cur_img_p)
+            if reused_ok:
+                continue
+            extra_hint = ""
+            if prev_last is not None and ident_mod.review_failed(prev_last, compare):
+                same_fail, why_same = ident_mod._same_as_prev_image(row, prev_last)
+                if same_fail:
+                    extra_hint = f"（检测到当前重渲图与上轮失败画面无实质变化：{why_same}，请先真改画面再送审，禁止空转）"
             statuses[key] = {"review_status": "pending", "review_incomparable": []}
             rep.add("R3", f"{key}（{e.get('what', '')}）没有当前画面的眼高比对记录",
                     "要素表每条要和实景照片并排比过，比的是这张地图。",
                     "按 G9 拍这一条的眼高画面和照片并排，交看不到设计的子 agent 按 compare 逐项答，写进 ident-review.json"
-                    "（写 visual_sha，旧记录只写 bsp_sha256 的不算当前画面）。", key=key)
+                    "（写 visual_sha 与 image_sha256，旧记录只写 bsp_sha256 的不算当前画面）。" + extra_hint, key=key)
             continue
         last = current[-1]
         assessment = ident_mod.assess_review(last, e, evidence)
@@ -1284,15 +1333,22 @@ def check_ident_table(c, summary):
             if len(rounds) >= 3:
                 stopped.append(item)
                 rep.add("R3", f"{key}（{e.get('what', '')}）比对 {len(rounds)} 轮仍不一样，已停止重试：{diff}",
-                        "同一条改了几次还不像，再改下去是凑。", "在 G9 消息里单列，交负责人定。", key=key)
+                        "同一条改了 3 版不同画面仍不像，触发熔断硬停（绝不自动放行）。",
+                        "交负责人逐条裁决：① 继续返工；② 同意放弃（ident.done.json 写 done: \"dropped\" + reason + approval）；"
+                        "③ 批准带入 G9 终验（写 done: \"deferred_to_g9\" + reason + approval，G5–G7 放行并在 G9 强制单列终验）。", key=key)
             else:
                 rep.add("R3", f"{key}（{e.get('what', '')}）和照片不一样：{diff}", "要素表上的东西做得不像，就认不出这是哪儿。",
                         "换做法再生成；kit ident 会要求这次的 made_with 和上次不同并写 changed。", key=key)
         elif assessment.status == "complete":
             complete += 1
+    if reused:
+        rep.notes.append(f"R3 复用 {len(reused)} 条上轮已通过且当前 BSP 重渲图无实质变化的要素（免重审）：{'、'.join(reused[:6])}{'…' if len(reused) > 6 else ''}")
+    if deferred_to_g9 and step_now != "G9":
+        rep.notes.append(f"R3（{step_now}）：{len(deferred_to_g9)} 条经负责人批准暂带入 G9 终验（G9 强制单列）：{'、'.join(x['id'] for x in deferred_to_g9[:6])}")
     pending = [key for key, status in statuses.items() if status["review_status"] == "pending"]
     c.ident = {"must": must, "complete": complete, "different": different, "incomparable": incomparable,
-               "dropped": dropped, "stopped": stopped, "all_incomparable": all_incomparable, "pending": pending,
+               "dropped": dropped, "deferred_to_g9": deferred_to_g9, "stopped": stopped,
+               "all_incomparable": all_incomparable, "pending": pending, "reused": reused,
                "counts": {"complete": complete, "different": len(different), "incomparable": len(incomparable),
                           "dropped": len(dropped)},
                "source": "design"}
@@ -4616,6 +4672,11 @@ def markdown(o):
             L += ["已放弃的条目", ""]
             L += [f"- {row['id']}（{row['reason'] or '缺理由'}，{row['approval'] or '缺用户同意记录'}）"
                   for row in ident["dropped"]]
+            L.append("")
+        if ident.get("deferred_to_g9"):
+            L += ["已获负责人批准带入 G9 终验的条目（G9 须最终拍板：补修或改为 dropped）", ""]
+            L += [f"- {row['id']}（{row.get('what', '')}）：{row['reason']}（批准：{row['approval']}）"
+                  for row in ident["deferred_to_g9"]]
             L.append("")
         if ident.get("stopped"):
             L += ["比对三轮仍不一样、已停止重试的条目（G9 消息单列，交负责人定）", ""]

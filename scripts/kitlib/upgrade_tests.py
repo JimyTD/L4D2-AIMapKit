@@ -2054,6 +2054,145 @@ def test_u27_n1_n2_full_list_and_brief_denoise() -> int:
     return bad[0]
 
 
+def test_u28_r3_image_dedup_reuse_and_deferred_g9() -> int:
+    """KIT-U28:
+    1) Per-entry image_sha256/review_pair_sha256 deduplicates failed_rounds (unchanged image does not burn rounds);
+    2) `images_substantially_same` detects byte-identical and <0.5% / <2 mean-abs near-identical PNGs while
+       rejecting real visual changes;
+    3) `check_ident_table` reuses previous PASSED entry when freshly rendered current image is unchanged,
+       NEVER reuses previous FAILED entry, keeps 3-round `stopped` as FAIL, and supports owner-approved
+       `deferred_to_g9` (unblocks G5/G6/G7 with note, still flags uncovered at G9 & blocks G9 approve)."""
+    import ident
+    import verify
+    import numpy as np
+    from PIL import Image
+    from types import SimpleNamespace
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u28_"))
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        (tmp / "standards").mkdir(parents=True, exist_ok=True)
+        (tmp / "standards" / "decisions.json").write_text(json.dumps({"items": []}), encoding="utf-8")
+        (tmp / "sources").mkdir(parents=True, exist_ok=True)
+        (tmp / "sources" / "index.json").write_text(json.dumps([]), encoding="utf-8")
+        ld = tmp / "design" / "detail" / "L01"
+        wd = tmp / "work" / "L01"
+        img_dir = wd / "ident-review"
+        ld.mkdir(parents=True, exist_ok=True)
+        img_dir.mkdir(parents=True, exist_ok=True)
+        bsp_fake = tmp / "build" / "L01" / "m.bsp"
+        bsp_fake.parent.mkdir(parents=True, exist_ok=True)
+        bsp_fake.write_bytes(b"fakebsp")
+        os.environ["KIT_PROJECT"] = str(tmp)
+
+        # 1) Image similarity helper
+        arr = np.full((64, 64, 3), 120, dtype=np.uint8)
+        p_base = img_dir / "base.png"
+        p_same = img_dir / "same.png"
+        p_tiny = img_dir / "tiny.png"
+        p_diff = img_dir / "diff.png"
+        Image.fromarray(arr).save(p_base)
+        Image.fromarray(arr).save(p_same)
+        arr_tiny = arr.copy()
+        arr_tiny[0, 0] = [140, 140, 140]  # 1/4096 = 0.024% < 0.5%
+        Image.fromarray(arr_tiny).save(p_tiny)
+        arr_diff = arr.copy()
+        arr_diff[:32, :] = 200
+        Image.fromarray(arr_diff).save(p_diff)
+        _expect(bad, "KIT-U28：images_substantially_same 识别字节相同与微小噪点图，并拒绝实质变化图",
+                ident.images_substantially_same(p_base, p_same)[0]
+                and ident.images_substantially_same(p_base, p_tiny)[0]
+                and not ident.images_substantially_same(p_base, p_diff)[0])
+
+        # 2) failed_rounds deduplicates by review_pair_sha256 / image_sha256
+        dup_rows = [
+            {"id": "k1", "visual_sha": "v1", "review_pair_sha256": "imgA", "result": {"颜色": "不一样：偏灰"}},
+            {"id": "k1", "visual_sha": "v2", "review_pair_sha256": "imgA", "result": {"颜色": "不一样：偏灰"}},
+            {"id": "k1", "visual_sha": "v3", "review_pair_sha256": "imgB", "result": {"颜色": "不一样：偏暗"}},
+        ]
+        _expect(bad, "KIT-U28：failed_rounds 按单项图指纹去重（2 张重复图 + 1 张新图计 2 轮而非 3 轮假熔断）",
+                len(ident.failed_rounds(dup_rows, "k1", ["颜色"])) == 2)
+
+        # 3) check_ident_table: reuse passed unchanged image, block failed unchanged image,
+        #    and verify deferred_to_g9 unblocks G5 while staying uncovered at G9
+        sha_base = ident.file_sha256(p_base)
+        summary = {
+            "sha": "s1",
+            "entries": [
+                {"key": "k_pass", "what": "已通过项", "compare": ["颜色"], "refs": []},
+                {"key": "k_fail", "what": "上轮失败项", "compare": ["颜色"], "refs": []},
+                {"key": "k_stop", "what": "三轮熔断项", "compare": ["颜色"], "refs": []},
+                {"key": "k_defer", "what": "带入G9项", "compare": ["颜色"], "refs": []},
+            ],
+        }
+        (ld / "ident.json").write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
+        reviews = [
+            {"id": "k_pass", "visual_sha": "old_vis", "image": "work/L01/ident-review/base.png",
+             "image_sha256": sha_base, "compare": ["颜色"], "result": {"颜色": "一样"}},
+            {"id": "k_fail", "visual_sha": "old_vis", "image": "work/L01/ident-review/base.png",
+             "image_sha256": sha_base, "compare": ["颜色"], "result": {"颜色": "不一样：偏暗"}},
+            {"id": "k_stop", "visual_sha": "v1", "image_sha256": "s_a", "compare": ["颜色"], "result": {"颜色": "不一样：1"}},
+            {"id": "k_stop", "visual_sha": "v2", "image_sha256": "s_b", "compare": ["颜色"], "result": {"颜色": "不一样：2"}},
+            {"id": "k_stop", "visual_sha": "CUR_VIS", "image_sha256": "s_c", "compare": ["颜色"], "result": {"颜色": "不一样：3"}},
+        ]
+        (wd / "ident-review.json").write_text(json.dumps(reviews, ensure_ascii=False), encoding="utf-8")
+        done_rows = [
+            {"id": "k_pass", "done": True, "image": "work/L01/ident-review/same.png", "image_visual_sha": "CUR_VIS", "made_with": [{"material": "m1"}]},
+            {"id": "k_fail", "done": True, "image": "work/L01/ident-review/same.png", "image_visual_sha": "CUR_VIS", "made_with": [{"material": "m2"}]},
+            {"id": "k_stop", "done": True, "made_with": [{"material": "m3"}]},
+            {"id": "k_defer", "done": "deferred_to_g9", "reason": "远景窗框比例留 G9 终验看实图", "approval": "负责人 2026-12-23：同意带入 G9 终验"},
+        ]
+        (wd / "ident.done.json").write_text(json.dumps(done_rows, ensure_ascii=False), encoding="utf-8")
+
+        def _run_ident_check(step_str: str):
+            findings, uncov, notes = [], [], []
+            class _Rep:
+                def __init__(self): self.notes = notes
+                def object_checked(self, *a, **kw): pass
+                def add(self, cid, what, why, fix, **kw):
+                    findings.append((cid, kw.get("key"), what, fix))
+                def uncovered(self, cid, key, why):
+                    uncov.append((cid, key, why))
+            ctx = SimpleNamespace(level=1, step=step_str, bsp_p=bsp_fake, bsp_path=bsp_fake, md=None, rep=_Rep())
+            # Patch file_hash via a custom bsp_path whose sha equals CUR_VIS? Easier: pass md stub? Let's write matching bsp hash!
+            return ctx, findings, uncov, notes
+
+        # Use real file_hash of bsp_fake so map_hash matches `CUR_VIS`
+        from checkcontract import file_hash
+        cur_h = file_hash(bsp_fake)
+        reviews[-1]["visual_sha"] = cur_h
+        (wd / "ident-review.json").write_text(json.dumps(reviews, ensure_ascii=False), encoding="utf-8")
+        done_rows[0]["image_visual_sha"] = cur_h
+        done_rows[1]["image_visual_sha"] = cur_h
+        (wd / "ident.done.json").write_text(json.dumps(done_rows, ensure_ascii=False), encoding="utf-8")
+
+        ctx5, f5, u5, n5 = _run_ident_check("G5")
+        verify.check_ident_table(ctx5, summary)
+        f5_keys = {x[1] for x in f5}
+        _expect(bad, "KIT-U28：G5 复用上轮已通过且未变图项 k_pass，绝不复用上轮失败项 k_fail（并提示画面无实质变化）",
+                "k_pass" not in f5_keys and "k_pass" in ctx5.ident.get("reused", [])
+                and "k_fail" in f5_keys
+                and any(x[1] == "k_fail" and "无实质变化" in x[3] for x in f5), (f5, ctx5.ident))
+        _expect(bad, "KIT-U28：3 轮不同图熔断项 k_stop 仍判 FAIL 硬停，获批 deferred_to_g9 项 k_defer 在 G5 放行并记 note",
+                "k_stop" in f5_keys and any(x["id"] == "k_stop" for x in ctx5.ident["stopped"])
+                and "k_defer" not in f5_keys and not any(u[1] == "k_defer" for u in u5)
+                and any("带入 G9 终验" in s for s in n5), (f5_keys, u5, n5))
+
+        ctx9, f9, u9, _ = _run_ident_check("G9")
+        verify.check_ident_table(ctx9, summary)
+        _expect(bad, "KIT-U28 防放水：deferred_to_g9 项到达 G9 时强制标 uncovered 并留在 ident.deferred_to_g9 拦 G9 拍板",
+                any(u[1] == "k_defer" for u in u9) and any(x["id"] == "k_defer" for x in ctx9.ident["deferred_to_g9"]), (u9, ctx9.ident))
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -2063,4 +2202,4 @@ def run() -> int:
             + test_u21_authorized_fix_approve() + test_u22_decisions_scope_and_guard()
             + test_u23_owner_bands_and_real_rays() + test_u24_n2_ground_models_and_sky3d()
             + test_u25_fixtures_pitch_and_diagonal_grid() + test_u26_g5_defers_g7_skybox()
-            + test_u27_n1_n2_full_list_and_brief_denoise())
+            + test_u27_n1_n2_full_list_and_brief_denoise() + test_u28_r3_image_dedup_reuse_and_deferred_g9())

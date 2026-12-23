@@ -510,6 +510,8 @@ def g_blockers(unit: str, deep: bool = True) -> list:
         out.append("还有待完整编译的项：" + "、".join(res["pending_full"]))
     if step == "G9" and (items := res.get("ident", {}).get("incomparable")):
         out.append(f"R3 有 {len(items)} 条要素含不可比项，待负责人处置，见 VERIFY.md 要素表。")
+    if step == "G9" and (items := res.get("ident", {}).get("deferred_to_g9")):
+        out.append(f"R3 有 {len(items)} 条带入 G9 终验的要素待负责人最终拍板（补修通过或改为 dropped），见 VERIFY.md 要素表。")
     if step == "G9" and not res["coverage_complete"]:
         out.append("静态覆盖没完成：" + "、".join(res["static_uncovered"]))
     return out
