@@ -282,18 +282,58 @@ def brief(role: str, level: int | None = None, project: Path | None = None) -> i
     r = project or root()
     L = f"L{level:02d}" if level is not None else None
     print(f"# 接班包：{role}" + (f" / {L}" if L else ""))
+    cur_step = None
     if L:
         st = _step_state(r, L)
-        print(f"- 唯一当前步：{st.get('current_step', 'G3')}")
+        cur_step = st.get("current_step", "G3")
+        print(f"- 唯一当前步：{cur_step}")
         steps_line = "  ".join(f"{s}:{st.get('steps', {}).get(s, {}).get('status', 'pending')}" for s in STEP_ORDER)
         print(f"- 步骤链：{steps_line}")
+        vp = r / "work" / L / "verify.json"
+        if vp.exists():
+            try:
+                vdata = rd(vp)
+            except Exception:
+                vdata = {}
+            fail_counts: dict[str, int] = {}
+            for f in vdata.get("findings") or []:
+                if f.get("severity", "FAIL") == "FAIL":
+                    cid = str(f.get("check") or "?")
+                    fail_counts[cid] = fail_counts.get(cid, 0) + 1
+            step_fails = []
+            for chk in vdata.get("checks") or []:
+                if chk.get("state") == "fail" and _step_of_check(chk) == cur_step:
+                    cid = str(chk.get("id") or "?")
+                    cnt = fail_counts.get(cid)
+                    step_fails.append(f"{cid}({cnt})" if cnt else cid)
+            if step_fails:
+                print(f"- 当前步（{cur_step}）失败摘要：{'、'.join(step_fails)}")
+            else:
+                print(f"- 当前步（{cur_step}）失败摘要：0 项失败")
     else:
         for ld in _level_dirs(r):
             st = _step_state(r, ld.name)
             print(f"- {ld.name} 当前步：{st.get('current_step', 'G3')}")
     issues = _open_issues_for(r, L, role)
-    print(f"- 未关闭相关条目：{len(issues)} 条")
-    for it in issues[:12]:
+    fixed_issues = [it for it in issues if str(it.get("status") or "").strip() == "已修复"]
+    active_issues = [it for it in issues if str(it.get("status") or "").strip() != "已修复"]
+
+    def _issue_prio(it: dict) -> tuple[int, str]:
+        stt = str(it.get("status") or "待处理").strip()
+        if stt == "待处理":
+            rank = 0
+        elif stt.startswith("已答复"):
+            rank = 1
+        elif stt == "已驳回":
+            rank = 2
+        else:
+            rank = 3
+        return (rank, str(it.get("id") or ""))
+
+    active_issues.sort(key=_issue_prio)
+    tail_note = f"（另已修复待关闭 {len(fixed_issues)} 条，已折叠）" if fixed_issues else ""
+    print(f"- 待办相关条目：{len(active_issues)} 条{tail_note}")
+    for it in active_issues[:12]:
         print(f"  - {it.get('id', '?')} [{it.get('status', '待处理')}] -> {it.get('to', '?')}：{str(it.get('problem', ''))[:90]}")
     import kb
     print("- KB 提醒：")

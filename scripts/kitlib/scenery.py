@@ -1638,7 +1638,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
             return last
 
         void, unowned, wall = 0, 0, 0
-        degs, wall_degs = [], []
+        degs, unowned_degs, wall_degs = [], [], []
         vert = np.zeros(360, bool)
         for i in range(360):
             j = int(hit[i])
@@ -1680,6 +1680,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 continue
             elif stray[j]:
                 unowned += 1
+                unowned_degs.append(i)
                 continue
             o = _owner_at(tris, reg, jj)
             if o is None:
@@ -1689,7 +1690,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
         if void:
             bad_void.append((void, p, degs))
         if unowned:
-            bad_unowned.append((unowned, p))
+            bad_unowned.append((unowned, p, unowned_degs))
         if wall:
             bad_wall.append((wall, p, wall_degs))
         # 声明过的开阔方位（有照片、有理由、有总量上限）在这条“竖物体撑住视线”的账上算已交代：
@@ -1723,32 +1724,34 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
             cov, worst = _sector_stats(vert)
         if cov < min_cov or worst > max_gap:
             bad_sector.append((p, cov, worst))
+    max_list = 30
     if bad_unowned:
         bad_unowned.sort(key=lambda r: -r[0])
-        n, p = bad_unowned[0]
-        rep.object_checked("N1", f"@{p[0] / U:.0f},{p[1] / U:.0f}")
-        rep.add("N1", f"视点（{p[0] / U:.0f}, {p[1] / U:.0f} 米处）有 {n} 度的画面没有出处",
-                "画面里有面，但设计数据里没有对应的结构体、景物或地面分区。",
-                "把这块面登记成景物/结构体（位置、尺寸、材质、颜色），或者按设计删掉；不要用一块大平面顶替。",
-                where=list(p))
-        if len(bad_unowned) > 1:
-            rep.notes.append(f"N1 另有 {len(bad_unowned) - 1} 个视点也有“设计里没有的面”")
+        for n, p, udegs in bad_unowned[:max_list]:
+            rep.object_checked("N1", f"@{p[0] / U:.0f},{p[1] / U:.0f}")
+            rep.add("N1", f"视点（{p[0] / U:.0f}, {p[1] / U:.0f} 米处）有 {n} 度的画面没有出处",
+                    "画面里有面，但设计数据里没有对应的结构体、景物或地面分区。",
+                    "把这块面登记成景物/结构体（位置、尺寸、材质、颜色），或者按设计删掉；不要用一块大平面顶替。",
+                    where=list(p), extra={"degrees": n, "at_deg": int(udegs[0]), "degs": udegs[:24]})
+        if len(bad_unowned) > max_list:
+            rep.notes.append(f"N1 另有 {len(bad_unowned) - max_list} 个视点也有“设计里没有的面”")
     if bad_void:
         bad_void.sort(key=lambda r: -r[0])
-        n, p, degs = bad_void[0]
-        rep.add("N2", f"视点（{p[0] / U:.0f}, {p[1] / U:.0f} 米处）有 {n} 度的方位看到天空盒/虚空，那里没声明敞开",
-                "这个方向没有任何东西撑着视线：设计没登记内容，也没写“这里本来就开阔”。",
-                "设计线在这个方位登记内容（树带、楼、地形、围挡），或写进 vista_sectors 并给照片和理由。",
-                where=list(p), extra={"degrees": n, "at_deg": int(degs[0])})
-        if len(bad_void) > 1:
-            rep.notes.append(f"N2 另有 {len(bad_void) - 1} 个视点看到未声明的虚空")
-    for p, cov, gap in bad_sector[:10]:
+        for n, p, degs in bad_void[:max_list]:
+            rep.add("N2", f"视点（{p[0] / U:.0f}, {p[1] / U:.0f} 米处）有 {n} 度的方位看到天空盒/虚空，那里没声明敞开",
+                    "这个方向没有任何东西撑着视线：设计没登记内容，也没写“这里本来就开阔”。",
+                    "设计线在这个方位登记内容（树带、楼、地形、围挡），或写进 vista_sectors 并给照片和理由。",
+                    where=list(p), extra={"degrees": n, "at_deg": int(degs[0]), "degs": degs[:24]})
+        if len(bad_void) > max_list:
+            rep.notes.append(f"N2 另有 {len(bad_void) - max_list} 个视点看到未声明的虚空")
+    bad_sector.sort(key=lambda r: (-r[2], r[1]))
+    for p, cov, gap in bad_sector[:max_list]:
         rep.add("N2", f"视点（{p[0] / U:.0f}, {p[1] / U:.0f} 米处）的视野只有 {cov:.0%} 由登记的高物体撑住，最大缺口 {gap}°",
                 "登记的物体撑不住整圈视线时，剩下的方位实际是空的；缺口越大，越容易看见虚空。",
                 "在这个方位补登记（树列、楼、地形、围挡），或把这一段写成 vista 并给照片。",
                 where=list(p), extra={"cover": round(cov, 3), "gap": gap})
-    if len(bad_sector) > 10:
-        rep.notes.append(f"N2 另有 {len(bad_sector) - 10} 个视点没过（同一批采样点）")
+    if len(bad_sector) > max_list:
+        rep.notes.append(f"N2 另有 {len(bad_sector) - max_list} 个视点没过（同一批采样点）")
     if deferred_skybox_ids:
         shown = "、".join(sorted(deferred_skybox_ids)[:6]) + ("…" if len(deferred_skybox_ids) > 6 else "")
         rep.notes.append(f"N2（{step_now}）：{len(deferred_skybox_ids)} 项归属 G7 的 3D 天空盒对象暂按待建记待，待 G7 天空盒复验（{shown}）")

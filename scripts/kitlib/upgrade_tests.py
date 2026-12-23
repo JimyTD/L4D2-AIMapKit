@@ -1938,6 +1938,122 @@ def test_u26_g5_defers_g7_skybox() -> int:
     return bad[0]
 
 
+def test_u27_n1_n2_full_list_and_brief_denoise() -> int:
+    """KIT-U27: N1/N2 list all failing viewpoints (capped at 30) with azimuth extra instead of only bad[0];
+    `kit brief` folds `已修复` items, prioritizes `待处理`->`已答复`->`已驳回`, and prints current-step fail summary."""
+    import ops
+    import scenery
+    import selftest
+    import vdesign
+    import vmap
+    import vsamples
+    from types import SimpleNamespace
+    import numpy as np
+
+    bad = [0]
+    U = scenery.U
+
+    # 1) kit brief denoising & current-step failure summary
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u27_"))
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        (tmp / "standards").mkdir(parents=True, exist_ok=True)
+        (tmp / "standards" / "decisions.json").write_text(json.dumps({"items": []}), encoding="utf-8")
+        (tmp / "design" / "detail" / "L02").mkdir(parents=True, exist_ok=True)
+        (tmp / "work" / "L02").mkdir(parents=True, exist_ok=True)
+        (tmp / "logs").mkdir(parents=True, exist_ok=True)
+        (tmp / "work" / "L02" / "step-state.json").write_text(
+            json.dumps({"level": "L02", "current_step": "G5", "steps": {"G3": {"status": "passed"}, "G4": {"status": "passed"}, "G5": {"status": "active"}}}),
+            encoding="utf-8",
+        )
+        (tmp / "work" / "L02" / "verify.json").write_text(
+            json.dumps({
+                "checks": [
+                    {"id": "R3", "group": "looks", "state": "fail"},
+                    {"id": "N2", "group": "scenery_view", "state": "fail"},
+                    {"id": "R4", "group": "dressing", "state": "fail"},
+                ],
+                "findings": [
+                    {"check": "R3", "severity": "FAIL", "what": "a"},
+                    {"check": "R3", "severity": "FAIL", "what": "b"},
+                    {"check": "N2", "severity": "FAIL", "what": "c"},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        items = [{"id": f"OLD-FIX-{i:02d}", "to": "L02 生成", "status": "已修复", "problem": "旧已修复"} for i in range(20)]
+        items.append({"id": "ACT-REPLY", "to": "L02 生成", "status": "已答复", "problem": "已答复项"})
+        items.append({"id": "ACT-TODO", "to": "L02 生成", "status": "待处理", "problem": "当前待办项"})
+        (tmp / "issues.json").write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ops.brief("build", level=2, project=tmp)
+        out = buf.getvalue()
+        _expect(bad, "KIT-U27：kit brief 折叠 20 条已修复、优先显示待处理再显示已答复，且输出当前步 G5 失败摘要",
+                "OLD-FIX-00" not in out
+                and "另已修复待关闭 20 条" in out
+                and "ACT-TODO" in out and "ACT-REPLY" in out
+                and out.index("ACT-TODO") < out.index("ACT-REPLY")
+                and "当前步（G5）失败摘要：R3(2)、N2(1)" in out, out)
+        # Verify _open_issues_for keeps original semantics for kit health
+        _expect(bad, "KIT-U27：_open_issues_for 仍保留原有口径不影响 kit health",
+                len(ops._open_issues_for(tmp, "L02", "build")) == 22)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 2) N1/N2 full-list reporting on real BSP with multiple failing sample points
+    g = selftest.game_dir()
+    if not g or not (Path(g) / "bin" / "vbsp.exe").exists():
+        print("NOTE KIT-U27：本机无 vbsp，跳过真实 BSP 测例")
+        return bad[0]
+    tmp2, proj2 = selftest.fresh()
+    try:
+        selftest.chain(proj2)
+        def add_stray(m):
+            # An unregistered wall visible from multiple sample points + open east sky visible from multiple points
+            m.box((660, 400, 0), (680, 620, 200), mat="concrete/wall_ext_01")
+        bsp2 = vsamples.build(proj2, "u27_list", add_stray, Path(g) / "bin" / "vbsp.exe", Path(g))
+        md2 = vmap.MapData(bsp2)
+        spec2 = {
+            "level": 1, "layout": {"origin_m": [0.0, 0.0]}, "structures": [],
+            "areas": [{"id": "a1", "data": {
+                "elev_m": 0.0, "area": [[15, 8], [30, 8], [30, 18], [15, 18]],
+                "route": {"main": [[18, 13], [28, 13]]}, "structures": [], "scenery": [],
+                "ground": [{"id": "G1", "surface": "paved", "elev_m": 0.0,
+                            "polys": [[[14, 6], [30, 6], [30, 20], [14, 20]]]}],
+            }}],
+        }
+        design2 = vdesign.Design(spec2, [])
+        reg2 = scenery.registry(design2)
+        tris2 = scenery.Tris(md2, reg2)
+        idx2 = scenery.Index(tris2)
+        occl2 = np.flatnonzero(tris2.hitmask)
+        dec2 = {
+            "scene_outdoor_min_samples": 1, "scene_outdoor_sample_area_m2": 2500,
+            "scene_extent_min_m": 150, "scene_near_band_min_h_m": 3.0,
+            "scene_vertical_reach_m": 150, "scene_sector_cover_min": 0.6, "scene_sector_gap_max_deg": 10.0,
+        }
+        fails = []
+        class _Rep:
+            notes = []
+            def add(self, cid, msg, *a, **kw):
+                if kw.get("severity", "FAIL") == "FAIL":
+                    fails.append((cid, msg, kw.get("extra")))
+            def object_checked(self, *a, **kw): pass
+        pts_two = [np.array([760.0, 480.0, 64.0], float), np.array([800.0, 520.0, 64.0], float)]
+        scenery._n1_n2(SimpleNamespace(level=1, step="G5", spec=spec2, dec=lambda k: dec2.get(k)), _Rep(),
+                       tris2, idx2, occl2, reg2, [], pts_two, 100.0, dec2, design2)
+        n1_rows = [f for f in fails if f[0] == "N1"]
+        n2_void_rows = [f for f in fails if f[0] == "N2" and "天空盒/虚空" in f[1]]
+        _expect(bad, "KIT-U27 真实 BSP：N1 与 N2 虚空均一次列出全部失败视点并附方位 extra（不再只报 bad[0]）",
+                len(n1_rows) == 2 and len(n2_void_rows) == 2
+                and all(isinstance(r[2], dict) and "at_deg" in r[2] and "degs" in r[2] for r in n1_rows + n2_void_rows),
+                (len(n1_rows), len(n2_void_rows), n1_rows[:1], n2_void_rows[:1]))
+    finally:
+        shutil.rmtree(tmp2, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -1946,4 +2062,5 @@ def run() -> int:
             + test_u19_scenery_owner_and_n3_labels() + test_u20_watchdog_config_and_counters()
             + test_u21_authorized_fix_approve() + test_u22_decisions_scope_and_guard()
             + test_u23_owner_bands_and_real_rays() + test_u24_n2_ground_models_and_sky3d()
-            + test_u25_fixtures_pitch_and_diagonal_grid() + test_u26_g5_defers_g7_skybox())
+            + test_u25_fixtures_pitch_and_diagonal_grid() + test_u26_g5_defers_g7_skybox()
+            + test_u27_n1_n2_full_list_and_brief_denoise())
