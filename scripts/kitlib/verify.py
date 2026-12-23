@@ -4173,6 +4173,8 @@ def check_interior_review(c, design):
                 "在当前地图上 kit blind poses 重出机位、重审一轮，再 kit blind collect。")
         return
     ev = blind.evaluate(c.level, rnd, design, visual, review_map)
+    if ev.get("reused_rooms"):
+        rep.notes.append(f"R4 增量复用 {len(ev['reused_rooms'])} 间上轮已通过且进门图无实质变化的房间（免重审）：{'、'.join(ev['reused_rooms'][:6])}{'…' if len(ev['reused_rooms']) > 6 else ''}")
     for s in ev["stale"]:
         rep.add("R4", f"这一轮过期了：{s}", "过期的一轮不能代表现在的图或现在的设计。", "重出机位重审一轮。")
     for p in ev["problems"][:20]:

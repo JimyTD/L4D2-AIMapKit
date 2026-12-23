@@ -23,6 +23,7 @@ import math
 import random
 import re
 import secrets
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -599,6 +600,154 @@ def _pose_matches(pose, want):
         return False
 
 
+def _room_design_sha(projection: dict, key: str) -> str:
+    return _sha_json(projection.get(key) or {})
+
+
+def _room_feature_views(fviews, key: str) -> list[dict]:
+    """Extract normalized per-room feature-view records from `_feature_records()` (`list[dict]`)."""
+    if isinstance(fviews, list):
+        rows = [fv for fv in fviews if isinstance(fv, dict) and fv.get("room_key") == key]
+        return sorted(rows, key=lambda r: (str(r.get("item") or ""), str(r.get("pixels_sha256") or "")))
+    return []
+
+
+def _round_entry_image(round_out: Path, pl: dict, lay_group: dict) -> Path | None:
+    """Locate the encoded entry PNG for a room in a previous round (either in handed/img or reused/)."""
+    reused = (pl.get("reused_rooms") or {}).get(lay_group["key"])
+    if isinstance(reused, dict) and reused.get("entry_png"):
+        p = round_out / reused["entry_png"]
+        return p if p.is_file() else None
+    p = round_out / "handed" / "img" / lay_group["image"]
+    return p if p.is_file() else None
+
+
+def _verify_round_raw_integrity(level: int, round_name: str, design, _seen=None) -> dict | None:
+    """Verify an earlier collected round's raw files, canary, and per-room judge results without requiring
+    current map `visual_sha` match (used for per-room incremental reuse in KIT-U29).
+
+    Returns `{round, visual_sha, design_sha, rooms: {key: {...}}}` or `None` if missing/corrupt/canary failed.
+    """
+    seen = set() if _seen is None else set(_seen)
+    if round_name in seen:
+        return None
+    seen.add(round_name)
+    out = round_dir(level, round_name)
+    plan_p, handed = out / "plan.json", out / "handed"
+    ans_p = handed / "answers.json"
+    if not (plan_p.exists() and ans_p.exists()):
+        return None
+    try:
+        pl = rd(plan_p)
+        answers = rd(ans_p)
+    except (OSError, ValueError):
+        return None
+    schema = pl.get("schema")
+    if schema not in (LEGACY_PLAN, SCHEMA_PLAN):
+        return None
+    listed = pl.get("handed") or {}
+    files = sorted(p.relative_to(handed).as_posix() for p in handed.rglob("*") if p.is_file()) if handed.exists() else []
+    for f in files:
+        if f == "answers.json":
+            continue
+        if f not in listed or _sha(handed / f) != listed[f]:
+            return None
+    for f in listed:
+        if f not in files:
+            return None
+    reused_files = pl.get("reused_files") or {}
+    for rf, want_h in reused_files.items():
+        rp = out / rf
+        if not rp.is_file() or _sha(rp) != want_h:
+            return None
+    reused_map = pl.get("reused_rooms") or {}
+    try:
+        lay = layout(design, pl["seed"], schema=schema,
+                     image_for=lambda g: (out / reused_map[g["key"]]["entry_png"]) if g["key"] in reused_map else (handed / "img" / g["image"]))
+    except Exception:
+        return None
+    pending_keys = [g["key"] for g in lay["groups"] if g["key"] is not None and g["key"] not in reused_map]
+    rooms_eval = {}
+    raw_by_key = {}
+    origin_by_key = {}
+    if pending_keys:
+        sub_groups = [g for g in lay["groups"] if g["key"] is None or g["key"] in pending_keys]
+        sub_lay = {**lay, "groups": sub_groups}
+        rooms_p, p2 = judge(design, pl["seed"], answers, layout_data=sub_lay)
+        if p2:
+            return None
+        ans_by_gid = {g.get("group"): g for g in (answers.get("groups") or []) if isinstance(g, dict)}
+        for g in sub_groups:
+            if g["key"] is None:
+                continue
+            k = g["key"]
+            r = rooms_p[k]
+            tr = (pl.get("shots") or {}).get(k, {}).get("text_rays", 0)
+            r["view_ok"] = not tr
+            if tr:
+                r["reasons"].append(f"进门机位有 {tr} 条视线读得到字：认出来也可能是读出来的")
+            rooms_eval[k] = r
+            raw_by_key[k] = ans_by_gid.get(g["group"])
+            origin_by_key[k] = (round_name, g["group"])
+    cache_prev = {}
+    for k, rec in reused_map.items():
+        src_rnd = rec.get("from_round")
+        if not src_rnd:
+            return None
+        if src_rnd not in cache_prev:
+            cache_prev[src_rnd] = _verify_round_raw_integrity(level, src_rnd, design, seen)
+        src_info = cache_prev[src_rnd]
+        if src_info is None or k not in src_info["rooms"]:
+            return None
+        sr = src_info["rooms"][k]
+        if not sr["ok"]:
+            return None
+        rooms_eval[k] = dict(sr["room"])
+        raw_by_key[k] = sr["raw_answer"]
+        origin_by_key[k] = (sr["origin_round"], sr["origin_group"])
+    proj_saved = pl.get("room_design_shas") or {}
+    proj_now = review_projection(design)
+    fviews = pl.get("feature_views") or []
+    out_rooms = {}
+    for g in lay["groups"]:
+        if g["key"] is None:
+            continue
+        k = g["key"]
+        if k not in rooms_eval:
+            continue
+        shot = (pl.get("shots") or {}).get(k) or {}
+        ent_p = _round_entry_image(out, pl, g)
+        if ent_p is None:
+            return None
+        orig_r, orig_g = origin_by_key[k]
+        out_rooms[k] = {
+            "ok": room_ok(rooms_eval[k]),
+            "room": rooms_eval[k],
+            "pose": shot.get("pose"),
+            "text_rays": shot.get("text_rays", 0),
+            "room_design_sha": proj_saved.get(k) or _room_design_sha(proj_now, k),
+            "entry_png": ent_p,
+            "origin_round": orig_r,
+            "origin_group": orig_g,
+            "raw_answer": raw_by_key.get(k),
+            "feature_views": _room_feature_views(fviews, k),
+        }
+    return {"round": round_name, "visual_sha": pl.get("visual_sha"), "design_sha": pl.get("design_sha"), "rooms": out_rooms}
+
+
+def _load_previous_round_info(level: int, design) -> dict | None:
+    rec_p = root() / "work" / f"L{level:02d}" / "interior-review.json"
+    if not rec_p.exists():
+        return None
+    try:
+        rec = rd(rec_p)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rec, dict) or rec.get("schema") != SCHEMA_RECORD or not rec.get("round"):
+        return None
+    return _verify_round_raw_integrity(level, str(rec["round"]), design)
+
+
 def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict) -> int:
     import stepgate
     gate_errs = stepgate.blind_gate(level)
@@ -659,61 +808,130 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
             img_bad.append(f"{key}（{f.name}）：" + "；".join(errs))
     if img_bad:
         raise KitError("盲审前脚本硬筛拦下废图（不浪费大模型盲审）：\n- " + "\n- ".join(img_bad[:30]))
-    seed = secrets.token_hex(16)
-    lay = layout(design, seed, schema=SCHEMA_PLAN, image_for=lambda g: got[g["key"]])
-    if lay["canary"] == "unavailable":
-        raise KitError("canary 不可判：当轮进门图找不到结构清楚且差异足够的两块画面")
     handed = out / "handed"
     if handed.exists() and any(handed.iterdir()):
         raise KitError('handed/ 已有文件：请用新轮次，避免把旧画面或标注一起交题')
-    task = {"round": round_name, "instructions": _round_prompt(SCHEMA_PLAN), "groups": []}
-    shots_rec = {}
-    text, occ = scene_tris(md, text_patterns())
-    projection = review_projection(design)
-    cams, pictures = {}, {}
-    if _has_features(projection):
-        if any(not _pose_matches(s['pose'], want[s['room_key']]) for s in shots['shots']):
-            raise KitError('补图轮次的进门机位需要完整的 pos/yaw/pitch/fov')
-        submitted = {s['room_key']: s['pose'] for s in shots['shots']}
-        cams = blind_feature.cameras(design, submitted, {k: _image_size(f) for k, f in got.items()}, projection,
-                                     blind_feature.scene(md, text_patterns()))
-        pictures = blind_feature.render(md, visual, level, cams)
-        task['instructions'] += FEATURE_PROMPT
-    photos_bad = []
-    for g in lay["groups"]:
-        if g["key"] is None:
-            folder = handed / "img"
-            folder.mkdir(parents=True, exist_ok=True)
-            for filename, pixels in lay["canary_images"].items():
-                pixels.save(folder / filename, "PNG", compress_level=lay["canary_compression"])
-            task["groups"].append(_canary_task(g))
-            continue
-        src_key = g["key"]
-        _reencode(got[src_key], handed / "img" / g["image"])
-        tg = {"group": g["group"], "image": f"img/{g['image']}", "questions": []}
-        for q in g["questions"]:
-            pf = _source_file(q["photo"])
-            if pf is None:
-                photos_bad.append(f"{q['photo']}（资料库里没有这张照片，或不是 look 用途的图片文件）")
+    import tempfile
+    tmp_enc = Path(tempfile.mkdtemp(prefix="kit-blind-enc-"))
+    try:
+        # Pre-reencode all entry images to clean RGB PNGs once so canary generation in plan()
+        # and canary verification in evaluate() always consume byte-identical RGB pixels.
+        enc_png = {}
+        for k, src_f in sorted(got.items()):
+            dst_p = tmp_enc / f"{hashlib.sha256(k.encode()).hexdigest()[:16]}.png"
+            _reencode(src_f, dst_p)
+            enc_png[k] = dst_p
+        seed = secrets.token_hex(16)
+        lay = layout(design, seed, schema=SCHEMA_PLAN, image_for=lambda g: enc_png[g["key"]])
+        if lay["canary"] == "unavailable":
+            raise KitError("canary 不可判：当轮进门图找不到结构清楚且差异足够的两块画面")
+        task = {"round": round_name, "instructions": _round_prompt(SCHEMA_PLAN), "groups": []}
+        shots_rec = {}
+        text, occ = scene_tris(md, text_patterns())
+        projection = review_projection(design)
+        cams, pictures = {}, {}
+        if _has_features(projection):
+            if any(not _pose_matches(s['pose'], want[s['room_key']]) for s in shots['shots']):
+                raise KitError('补图轮次的进门机位需要完整的 pos/yaw/pitch/fov')
+            submitted = {s['room_key']: s['pose'] for s in shots['shots']}
+            cams = blind_feature.cameras(design, submitted, {k: _image_size(enc_png[k]) for k in got}, projection,
+                                         blind_feature.scene(md, text_patterns()))
+            pictures = blind_feature.render(md, visual, level, cams)
+            task['instructions'] += FEATURE_PROMPT
+        # KIT-U29: per-room incremental reuse & anti-idle gate against the last collected round
+        import ident as ident_mod
+        prev_info = _load_previous_round_info(level, design)
+        cur_fviews = _feature_records(cams, pictures) if cams else []
+        reused_rooms = {}
+        reused_files = {}
+        unchanged_failed = []
+        reused_dir = out / "reused"
+        if prev_info is not None:
+            for g in lay["groups"]:
+                if g["key"] is None:
+                    continue
+                k = g["key"]
+                pr = prev_info["rooms"].get(k)
+                if pr is None:
+                    continue
+                cur_png = enc_png[k]
+                cur_tr = text_rays(want[k], text, occ)
+                cur_dsha = _room_design_sha(projection, k)
+                cur_pose = submitted[k] if cams else want[k]
+                cur_fv = _room_feature_views(cur_fviews, k)
+                same_img, ratio, mabs = ident_mod.images_substantially_same(pr["entry_png"], cur_png)
+                same_design = (cur_dsha == pr["room_design_sha"])
+                same_pose = _pose_matches(cur_pose, pr["pose"]) if pr.get("pose") else True
+                same_fv = (cur_fv == pr.get("feature_views", []))
+                if pr["ok"] and same_img and same_design and same_pose and same_fv and cur_tr == 0:
+                    reused_dir.mkdir(parents=True, exist_ok=True)
+                    dst = reused_dir / g["image"]
+                    dst.write_bytes(cur_png.read_bytes())
+                    rel_r = f"reused/{g['image']}"
+                    reused_files[rel_r] = _sha(dst)
+                    reused_rooms[k] = {
+                        "from_round": pr["origin_round"],
+                        "from_group": pr["origin_group"],
+                        "room_design_sha": cur_dsha,
+                        "entry_png": rel_r,
+                        "entry_png_sha256": reused_files[rel_r],
+                        "diff_ratio": round(ratio, 5),
+                        "mean_abs": round(mabs, 3),
+                    }
+                elif (not pr["ok"]) and same_img and same_design and same_pose and same_fv and cur_tr == pr.get("text_rays", 0):
+                    unchanged_failed.append(f"{k}（变更像素 {ratio:.2%}，均差 {mabs:.2f}/255）")
+        if unchanged_failed:
+            shutil.rmtree(reused_dir, ignore_errors=True)
+            raise KitError("以下上轮盲审未通过的房间进门图无实质变化，禁止空转重审（请先真改画面重渲）：\n- " + "\n- ".join(unchanged_failed[:30]))
+        pending_keys = {g["key"] for g in lay["groups"] if g["key"] is not None and g["key"] not in reused_rooms}
+        photos_bad = []
+        for g in lay["groups"]:
+            if g["key"] is None:
+                if not pending_keys:
+                    continue
+                folder = handed / "img"
+                folder.mkdir(parents=True, exist_ok=True)
+                for filename, pixels in lay["canary_images"].items():
+                    pixels.save(folder / filename, "PNG", compress_level=lay["canary_compression"])
+                task["groups"].append(_canary_task(g))
                 continue
-            _reencode(pf, handed / "img" / q["file"], q.get("box"))
-            if bin(_dhash(handed / "img" / q["file"]) ^ _dhash(handed / "img" / g["image"])).count("1") < 6:
-                photos_bad.append(f"{src_key} 的画面和参考照片 {q['photo']} 几乎一样：交的是照片，不是游戏画面")
-            tg["questions"].append({"id": q["id"], "ask": q["ask"], "photo": f"img/{q['file']}"})
-            token = blind_feature.binding(g, q)
-            if token in pictures:
-                view = 'img/'+blind_feature.filename(g, q)
-                pictures[token].save(handed/view, 'PNG')
-                if (_dhash(handed/view) ^ _dhash(handed/'img'/q['file'])).bit_count() < 6:
-                    raise KitError('补充画面和参考照片几乎一样')
-                tg['questions'][-1]['view'] = view
-        task["groups"].append(tg)
-        if g["key"]:
-            shots_rec[g["key"]] = {"pose": want[g["key"]], "source_sha256": _sha(got[g["key"]]),
-                                   "text_rays": text_rays(want[g["key"]], text, occ)}
-            if cams:
-                shots_rec[g['key']]['pose'] = submitted[g['key']]
-                shots_rec[g['key']]['entry_png_sha256'] = _sha(handed/'img'/g['image'])
+            src_key = g["key"]
+            if src_key in reused_rooms:
+                shots_rec[src_key] = {"pose": submitted[src_key] if cams else want[src_key],
+                                      "source_sha256": _sha(got[src_key]),
+                                      "text_rays": text_rays(want[src_key], text, occ)}
+                if cams:
+                    shots_rec[src_key]["entry_png_sha256"] = reused_rooms[src_key]["entry_png_sha256"]
+                continue
+            dst_img = handed / "img" / g["image"]
+            dst_img.parent.mkdir(parents=True, exist_ok=True)
+            dst_img.write_bytes(enc_png[src_key].read_bytes())
+            tg = {"group": g["group"], "image": f"img/{g['image']}", "questions": []}
+            for q in g["questions"]:
+                pf = _source_file(q["photo"])
+                if pf is None:
+                    photos_bad.append(f"{q['photo']}（资料库里没有这张照片，或不是 look 用途的图片文件）")
+                    continue
+                _reencode(pf, handed / "img" / q["file"], q.get("box"))
+                if bin(_dhash(handed / "img" / q["file"]) ^ _dhash(dst_img)).count("1") < 6:
+                    photos_bad.append(f"{src_key} 的画面和参考照片 {q['photo']} 几乎一样：交的是照片，不是游戏画面")
+                tg["questions"].append({"id": q["id"], "ask": q["ask"], "photo": f"img/{q['file']}"})
+                token = blind_feature.binding(g, q)
+                if token in pictures:
+                    view = 'img/'+blind_feature.filename(g, q)
+                    pictures[token].save(handed/view, 'PNG')
+                    if (_dhash(handed/view) ^ _dhash(handed/'img'/q['file'])).bit_count() < 6:
+                        raise KitError('补充画面和参考照片几乎一样')
+                    tg['questions'][-1]['view'] = view
+            task["groups"].append(tg)
+            if g["key"]:
+                shots_rec[g["key"]] = {"pose": want[g["key"]], "source_sha256": _sha(got[g["key"]]),
+                                       "text_rays": text_rays(want[g["key"]], text, occ)}
+                if cams:
+                    shots_rec[g['key']]['pose'] = submitted[g['key']]
+                    shots_rec[g['key']]['entry_png_sha256'] = _sha(dst_img)
+    finally:
+        shutil.rmtree(tmp_enc, ignore_errors=True)
     if photos_bad:
         raise KitError("参考照片不能用：\n- " + "\n- ".join(sorted(set(photos_bad))[:20]))
     leak = set(leaks(json.dumps(task, ensure_ascii=False), words(design)))
@@ -724,14 +942,23 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
     if leak:
         raise KitError("题目里出现了房间名、编号或用途词（" + "、".join(sorted(leak)) + "）：改设计里的 ask，再出题")
     wr(handed / "task.json", task)
+    if not pending_keys:
+        wr(handed / "answers.json", {"round": round_name, "groups": []})
     files = sorted(p.relative_to(handed).as_posix() for p in handed.rglob("*") if p.is_file())
+    room_design_shas = {k: _room_design_sha(projection, k) for k in want}
     wr(out / "plan.json", {"schema": SCHEMA_PLAN, "level": level, "round": round_name, "seed": seed,
                            "visual_sha": visual["visual_sha"], "geom_sha": visual["geom_sha"],
-                           "design_sha": _sha_json(projection), "shots": shots_rec,
+                           "design_sha": _sha_json(projection), "room_design_shas": room_design_shas,
+                           "shots": shots_rec,
                            **({'feature_views': _feature_records(cams, pictures)} if cams else {}),
-                           "handed": {f: _sha(handed / f) for f in files}})
-    print(f"出题 {len(lay['groups'])} 组（含 canary {len(lay['canary']) if isinstance(lay['canary'], list) else 0} 组）：{rel(handed)}")
-    print("只把 handed/ 交给看不到设计的主模型档子 agent；答案存成 handed/answers.json，再跑 kit blind collect")
+                           **({"reused_rooms": reused_rooms, "reused_files": reused_files} if reused_rooms else {}),
+                           "handed": {f: _sha(handed / f) for f in files if f != "answers.json"}})
+    if not pending_keys:
+        print(f"本轮全部 {len(reused_rooms)} 间已复用上轮通过答案（0 间需重审），已自动写出 answers.json；直接跑 kit blind collect {level} --round {round_name} 收卷")
+    else:
+        re_msg = f"，复用上轮已过 {len(reused_rooms)} 间" if reused_rooms else ""
+        print(f"出题 {len(task['groups'])} 组（待审 {len(pending_keys)} 间，含 canary {len(lay['canary']) if isinstance(lay['canary'], list) else 0} 组{re_msg}）：{rel(handed)}")
+        print("只把 handed/ 交给看不到设计的主模型档子 agent；答案存成 handed/answers.json，再跑 kit blind collect")
     return 0
 
 
@@ -845,7 +1072,12 @@ def _verify_features(level, round_name, design, visual, md, pl, handed, want, pr
     from PIL import Image
     task = rd(handed/'task.json')
     groups = lay['groups']
-    sizes = {g['key']: _image_size(handed/'img'/g['image']) for g in groups if g['key'] is not None}
+    out = handed.parent
+    reused_map = pl.get("reused_rooms") or {}
+    sizes = {
+        g['key']: _image_size((out / reused_map[g['key']]['entry_png']) if g['key'] in reused_map else (handed/'img'/g['image']))
+        for g in groups if g['key'] is not None
+    }
     if md is None:
         raise KitError('补充画面重算需要当前 BSP')
     entry = {key: pl['shots'][key]['pose'] for key in want}
@@ -855,10 +1087,15 @@ def _verify_features(level, round_name, design, visual, md, pl, handed, want, pr
         raise KitError('补图记录的地图、目标、机位或像素与当前重算不符')
     expected = {'round': round_name, 'instructions': _round_prompt(pl['schema']) + FEATURE_PROMPT, 'groups': []}
     allowed = {'task.json', 'answers.json'}
+    pending_keys = {g['key'] for g in groups if g['key'] is not None and g['key'] not in reused_map}
     for g in groups:
         if g['key'] is None and pl['schema'] == SCHEMA_PLAN:
+            if not pending_keys:
+                continue
             expected['groups'].append(_canary_task(g))
             allowed.update('img/' + name for name in lay['canary_images'])
+            continue
+        if g['key'] in reused_map:
             continue
         group = {'group': g['group'], 'image': 'img/'+g['image'], 'questions': []}
         allowed.add(group['image'])
@@ -923,22 +1160,34 @@ def evaluate(level: int, round_name: str, design, visual, md=None) -> dict:
     for f in listed:
         if f not in files:
             problems.append(f"handed/{f} 不见了")
+    reused_map = pl.get("reused_rooms") or {}
+    reused_files = pl.get("reused_files") or {}
+    for rf, want_h in reused_files.items():
+        rp = out / rf
+        if not rp.is_file():
+            problems.append(f"{rf} 不见了")
+        elif _sha(rp) != want_h:
+            problems.append(f"{rf} 出题后被改过")
     lay = None
+    pending_keys = set()
     if not (stale or problems) and schema == SCHEMA_PLAN:
         from PIL import Image
         try:
-            lay = layout(design, pl["seed"], schema=schema, image_for=lambda g: handed / "img" / g["image"])
+            lay = layout(design, pl["seed"], schema=schema,
+                         image_for=lambda g: (out / reused_map[g["key"]]["entry_png"]) if g["key"] in reused_map else (handed / "img" / g["image"]))
             if lay["canary"] == "unavailable":
                 raise KitError("当轮进门图找不到合格画面对：不可判")
-            g = next(g for g in lay["groups"] if g["key"] is None)
-            task = rd(handed / "task.json")
-            task_groups = [entry for entry in task["groups"] if entry["group"] == g["group"]]
-            if task_groups != [_canary_task(g)] or not task["instructions"].startswith(_round_prompt(schema)):
-                raise KitError("匿名核对题与重算不符")
-            for filename, pixels in lay["canary_images"].items():
-                with Image.open(handed / "img" / filename) as im:
-                    if im.format != "PNG" or im.mode != "RGB" or im.info or im.size != pixels.size or im.tobytes() != pixels.tobytes():
-                        raise KitError("匿名核对图与重算不符")
+            pending_keys = {g["key"] for g in lay["groups"] if g["key"] is not None and g["key"] not in reused_map}
+            if pending_keys:
+                g = next(g for g in lay["groups"] if g["key"] is None)
+                task = rd(handed / "task.json")
+                task_groups = [entry for entry in task["groups"] if entry["group"] == g["group"]]
+                if task_groups != [_canary_task(g)] or not task["instructions"].startswith(_round_prompt(schema)):
+                    raise KitError("匿名核对题与重算不符")
+                for filename, pixels in lay["canary_images"].items():
+                    with Image.open(handed / "img" / filename) as im:
+                        if im.format != "PNG" or im.mode != "RGB" or im.info or im.size != pixels.size or im.tobytes() != pixels.tobytes():
+                            raise KitError("匿名核对图与重算不符")
         except (KitError, OSError, KeyError, TypeError, ValueError) as e:
             problems.append(f"canary 核验失败：{e}")
     if not (stale or problems):
@@ -971,14 +1220,68 @@ def evaluate(level: int, round_name: str, design, visual, md=None) -> dict:
         problems.append("answers.json 里出现了房间编号（" + "、".join(hit) + "）：答题的人知道这是哪一间")
     if schema == SCHEMA_PLAN and lay is None:
         return {"problems": problems, "stale": stale, "rooms": {}, "plan": pl}
-    rooms, p2 = judge(design, pl["seed"], answers, layout_data=lay)
-    problems += p2
+    rooms = {}
+    if reused_map:
+        import ident as ident_mod
+        if lay is None:
+            lay = layout(design, pl["seed"])
+            pending_keys = {g["key"] for g in lay["groups"] if g["key"] is not None and g["key"] not in reused_map}
+        if pending_keys:
+            sub_groups = [g for g in lay["groups"] if g["key"] is None or g["key"] in pending_keys]
+            sub_lay = {**lay, "groups": sub_groups}
+            rooms_p, p2 = judge(design, pl["seed"], answers, layout_data=sub_lay)
+            rooms.update(rooms_p)
+            problems += p2
+        elif answers.get("groups"):
+            problems.append("本轮无待审房间但 answers.json 非空")
+        src_cache = {}
+        for rk, rec in sorted(reused_map.items()):
+            src_rnd = rec.get("from_round")
+            if not src_rnd or src_rnd == round_name:
+                problems.append(f"复用房间 {rk} 缺少合法来源轮次 from_round")
+                continue
+            if src_rnd not in src_cache:
+                src_cache[src_rnd] = _verify_round_raw_integrity(level, src_rnd, design, {round_name})
+            sinfo = src_cache[src_rnd]
+            if sinfo is None or rk not in sinfo["rooms"]:
+                problems.append(f"复用房间 {rk} 的来源轮次 {src_rnd} 校验失败或不存在")
+                continue
+            sr = sinfo["rooms"][rk]
+            if not sr["ok"]:
+                problems.append(f"复用房间 {rk} 在来源轮次 {src_rnd} 未通过，禁止复用")
+                continue
+            if _room_design_sha(projection, rk) != sr["room_design_sha"]:
+                problems.append(f"复用房间 {rk} 的设计比对项已变，不能复用 {src_rnd}")
+                continue
+            cur_shot = (pl.get("shots") or {}).get(rk) or {}
+            if sr.get("pose") and not _pose_matches(cur_shot.get("pose"), sr["pose"]):
+                problems.append(f"复用房间 {rk} 的进门机位与 {src_rnd} 不符，不能复用")
+                continue
+            if sr.get("text_rays", 0) or cur_shot.get("text_rays", 0):
+                problems.append(f"复用房间 {rk} 存在可读文字视线（text_rays != 0），不能复用")
+                continue
+            cur_rfv = _room_feature_views(pl.get("feature_views") or [], rk)
+            if cur_rfv != sr.get("feature_views", []):
+                problems.append(f"复用房间 {rk} 的补充画面（feature_views）与 {src_rnd} 不符，须重新盲审")
+                continue
+            cur_ep = out / str(rec.get("entry_png") or "")
+            if not cur_ep.is_file():
+                problems.append(f"复用房间 {rk} 缺当前重渲进门图 {rec.get('entry_png')}")
+                continue
+            same_img, ratio, mabs = ident_mod.images_substantially_same(sr["entry_png"], cur_ep)
+            if not same_img:
+                problems.append(f"复用房间 {rk} 当前重渲图与 {src_rnd} 差异过大（变更像素 {ratio:.2%}、均差 {mabs:.2f}/255），须重新盲审")
+                continue
+            rooms[rk] = dict(sr["room"])
+    else:
+        rooms, p2 = judge(design, pl["seed"], answers, layout_data=lay)
+        problems += p2
     for key, r in rooms.items():
         tr = (pl.get("shots") or {}).get(key, {}).get("text_rays", 0)
         r["view_ok"] = not tr
         if tr:
             r["reasons"].append(f"进门机位有 {tr} 条视线读得到字：认出来也可能是读出来的")
-    return {"problems": problems, "stale": stale, "rooms": rooms, "plan": pl}
+    return {"problems": problems, "stale": stale, "rooms": rooms, "plan": pl, "reused_rooms": sorted(reused_map)}
 
 
 def room_ok(r) -> bool:

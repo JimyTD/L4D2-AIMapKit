@@ -2063,6 +2063,7 @@ def test_u28_r3_image_dedup_reuse_and_deferred_g9() -> int:
        NEVER reuses previous FAILED entry, keeps 3-round `stopped` as FAIL, and supports owner-approved
        `deferred_to_g9` (unblocks G5/G6/G7 with note, still flags uncovered at G9 & blocks G9 approve)."""
     import ident
+    import project
     import verify
     import numpy as np
     from PIL import Image
@@ -2086,6 +2087,9 @@ def test_u28_r3_image_dedup_reuse_and_deferred_g9() -> int:
         bsp_fake.parent.mkdir(parents=True, exist_ok=True)
         bsp_fake.write_bytes(b"fakebsp")
         os.environ["KIT_PROJECT"] = str(tmp)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
 
         # 1) Image similarity helper
         arr = np.full((64, 64, 3), 120, dtype=np.uint8)
@@ -2189,6 +2193,182 @@ def test_u28_r3_image_dedup_reuse_and_deferred_g9() -> int:
             os.environ.pop("KIT_PROJECT", None)
         else:
             os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
+def test_u29_r4_per_room_incremental_reuse() -> int:
+    """KIT-U29: R4 per-room incremental blind review reuse:
+    1) Round 2 after a map visual_sha change rejects an unchanged FAILED room (anti-idle gate);
+    2) Once the failed room's image genuinely changes, Round 2 reuses all previously PASSED unchanged rooms
+       (only putting the changed/failed room + mandatory canary into handed/task.json), collects cleanly,
+       and passes independent `blind.evaluate()` with full room coverage;
+    3) When all rooms passed in Round 2 and Round 3 has unchanged images on a new visual_sha, Round 3
+       reuses 100% of rooms (0 pending) and collects cleanly;
+    4) Tampering with a reused room's entry image breaks `blind.evaluate()` (anti-cheat)."""
+    import blind
+    import project
+    import selftest
+    import stepgate
+    import vdesign
+    import vmap
+    import vsamples
+    from PIL import Image
+    import numpy as np
+
+    g = selftest.game_dir()
+    if not g or not (Path(g) / "bin" / "vbsp.exe").exists():
+        print("NOTE KIT-U29：本机无 vbsp，跳过真实 BSP 测例")
+        return 0
+    bad = [0]
+    tmp, proj = selftest.fresh()
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        selftest.chain(proj)
+        dec_p = proj / "standards" / "decisions.json"
+        dec_d = json.loads(dec_p.read_text(encoding="utf-8"))
+        dec_d["items"] = [it for it in (dec_d.get("items") or []) if it.get("id") != "text_materials"]
+        dec_d["items"].append({"id": "text_materials", "value": [], "status": "暂定", "step": "G5"})
+        dec_p.write_text(json.dumps(dec_d, ensure_ascii=False, indent=1), encoding="utf-8")
+        loc_p = proj / "kit.local.json"
+        loc_d = json.loads(loc_p.read_text(encoding="utf-8")) if loc_p.exists() else {}
+        loc_d["game_dir"] = str(g)
+        loc_p.write_text(json.dumps(loc_d, ensure_ascii=False, indent=1), encoding="utf-8")
+        bsp = vsamples.build(proj, "u29_r4", None, Path(g) / "bin" / "vbsp.exe", Path(g))
+        os.environ["KIT_PROJECT"] = str(proj)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        md = vmap.MapData(bsp)
+        rd_ = proj / "design" / "detail" / "L01"
+        spec_raw = json.loads((rd_ / "spec.json").read_text(encoding="utf-8"))
+        for st in spec_raw.get("structures") or []:
+            for it in (st.get("data") or {}).get("interiors") or []:
+                for q in it.get("items") or []:
+                    if isinstance(q.get("ask"), str):
+                        q["ask"] = q["ask"].replace("走廊", "这处空间")
+        (rd_ / "spec.json").write_text(json.dumps(spec_raw, ensure_ascii=False), encoding="utf-8")
+        (rd_ / "deliverables.json").unlink(missing_ok=True)
+        stepgate.record_stamp(1, "G3", True, project=proj)
+        stepgate.record_stamp(1, "G4", True, project=proj)
+        stepgate.record_stamp(1, "G5", True, project=proj)
+        design = vdesign.Design(spec_raw, json.loads((rd_ / "elements.json").read_text(encoding="utf-8"))["elements"])
+        vis1 = vmap.visual_sha(md)
+        vis2 = {**vis1, "visual_sha": "2222222222222222222222222222222222222222222222222222222222222222"}
+        vis3 = {**vis1, "visual_sha": "3333333333333333333333333333333333333333333333333333333333333333"}
+        want = blind.poses(design)
+        all_keys = sorted(want)
+        fail_key = all_keys[0]
+        shots_dir = proj / "work" / "L01" / "shots_u29"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+
+        def _write_shots(vis_sha: str, changed_key: str | None = None) -> Path:
+            rows = []
+            for idx_k, k in enumerate(all_keys, 1):
+                f = shots_dir / f"s{idx_k:03d}_{'mod' if k == changed_key else 'base'}.png"
+                im = selftest._canary_fixture_shot()
+                if k == changed_key:
+                    arr = np.asarray(im.convert("RGB"), dtype=np.uint8).copy()
+                    arr[:120, :160, 0] = 255 - arr[:120, :160, 0]
+                    im = Image.fromarray(arr)
+                im.save(f)
+                rows.append({"room_key": k, "pose": want[k], "file": str(f)})
+            sp = shots_dir / f"shots_{vis_sha[:8]}.json"
+            sp.write_text(json.dumps({"visual_sha": vis_sha, "shots": rows}, ensure_ascii=False), encoding="utf-8")
+            return sp
+
+        def _answer_round(rnd_name: str, fail_room: str | None = None):
+            rdir = proj / "work" / "L01" / "blind" / rnd_name
+            pl = json.loads((rdir / "plan.json").read_text(encoding="utf-8"))
+            reused_map = pl.get("reused_rooms") or {}
+            lay = blind.layout(design, pl["seed"], schema=pl["schema"],
+                               image_for=lambda g: (rdir / reused_map[g["key"]]["entry_png"]) if g["key"] in reused_map else (rdir / "handed/img" / g["image"]))
+            proj_d = blind.review_projection(design)
+            groups = []
+            for g in lay["groups"]:
+                if g["key"] in reused_map:
+                    continue
+                if g["key"] is None:
+                    items = [{"id": q["id"], "result": q["correct"], "note": "canary"} for q in g["questions"]]
+                    groups.append({"group": g["group"], "identified_as": "", "basis": "see", "items": items})
+                    continue
+                acc = proj_d[g["key"]]["accept"]
+                if g["key"] == fail_room:
+                    items = [{"id": q["id"], "result": "diff", "note": "差"} for q in g["questions"]]
+                    groups.append({"group": g["group"], "identified_as": "完全不对的屋子", "basis": "see", "items": items})
+                else:
+                    items = [{"id": q["id"], "result": "same", "note": ""} for q in g["questions"]]
+                    groups.append({"group": g["group"], "identified_as": acc[0], "basis": "see", "items": items})
+            (rdir / "handed" / "answers.json").write_text(json.dumps({"round": rnd_name, "groups": groups}, ensure_ascii=False), encoding="utf-8")
+
+        # Round 1: all rooms judged, 1 room (`fail_key`) fails, rest pass
+        sp1 = _write_shots(vis1["visual_sha"])
+        blind.plan(1, sp1, "r1", design, md, vis1)
+        _answer_round("r1", fail_room=fail_key)
+        blind.collect(1, "r1", design, md, vis1)
+
+        # Round 2a (anti-idle): fail_key image unchanged -> plan MUST reject
+        sp2_same = _write_shots(vis2["visual_sha"], changed_key=None)
+        try:
+            blind.plan(1, sp2_same, "r2_idle", design, md, vis2)
+            blocked_idle = False
+        except Exception as e:
+            blocked_idle = "未通过的房间进门图无实质变化" in str(e) and fail_key in str(e)
+        _expect(bad, "KIT-U29：上轮失败房间进门图未实质变化时 blind plan 硬拦防空转", blocked_idle)
+
+        # Round 2b: fail_key image genuinely changed -> other passed rooms reused, task.json has only fail_key + canary
+        sp2_fix = _write_shots(vis2["visual_sha"], changed_key=fail_key)
+        blind.plan(1, sp2_fix, "r2", design, md, vis2)
+        r2_dir = proj / "work" / "L01" / "blind" / "r2"
+        r2_pl = json.loads((r2_dir / "plan.json").read_text(encoding="utf-8"))
+        r2_task = json.loads((r2_dir / "handed" / "task.json").read_text(encoding="utf-8"))
+        _expect(bad, "KIT-U29：仅重修 1 间失败房时，其余已过房间自动复用且当轮 handed 必留 canary（共 2 组）",
+                len(r2_pl.get("reused_rooms", {})) == len(all_keys) - 1
+                and fail_key not in r2_pl.get("reused_rooms", {})
+                and len(r2_task["groups"]) == 2, (len(r2_pl.get("reused_rooms", {})), len(r2_task["groups"])))
+        _answer_round("r2", fail_room=None)
+        blind.collect(1, "r2", design, md, vis2)
+        ev2 = blind.evaluate(1, "r2", design, vis2, md)
+        _expect(bad, "KIT-U29：r2 增量收卷后 evaluate 独立重算全房间通过且保留复用列表",
+                not ev2["problems"] and not ev2["stale"]
+                and len(ev2["rooms"]) == len(all_keys)
+                and all(blind.room_ok(r) for r in ev2["rooms"].values()), ev2)
+
+        # Round 3: all rooms passed in r2 and unchanged on new visual_sha -> 100% reused, 0 pending, auto answers.json
+        sp3 = _write_shots(vis3["visual_sha"], changed_key=fail_key)
+        blind.plan(1, sp3, "r3", design, md, vis3)
+        blind.collect(1, "r3", design, md, vis3)
+        ev3 = blind.evaluate(1, "r3", design, vis3, md)
+        _expect(bad, "KIT-U29：全房间已过且图未变时 r3 100% 复用（0 间待审）并独立核验通过",
+                not ev3["problems"] and len(ev3.get("reused_rooms", [])) == len(all_keys)
+                and all(blind.room_ok(r) for r in ev3["rooms"].values()), ev3)
+
+        # Anti-cheat: tamper with a reused entry image in r2 -> evaluate MUST reject
+        rk0 = sorted(r2_pl["reused_rooms"])[0]
+        tamper_p = r2_dir / r2_pl["reused_rooms"][rk0]["entry_png"]
+        tamper_p.write_bytes(tamper_p.read_bytes() + b"\x00")
+        ev2_bad = blind.evaluate(1, "r2", design, vis2, md)
+        _expect(bad, "KIT-U29 防放水：篡改 reused 进门图文件时 evaluate 立即拦截",
+                any("出题后被改过" in m for m in ev2_bad["problems"]), ev2_bad["problems"])
+
+        fv_list = [
+            {"room_key": fail_key, "item": "win", "pose": want[fail_key], "bounds": [0, 0, 1, 1], "pixels_sha256": "abc"},
+            {"room_key": "other/room", "item": "door", "pose": want[fail_key], "bounds": [0, 0, 1, 1], "pixels_sha256": "def"},
+        ]
+        fv_hit = blind._room_feature_views(fv_list, fail_key)
+        _expect(bad, "KIT-U29：_room_feature_views 正确按 room_key 解析 _feature_records 的 list[dict] 补图记录",
+                len(fv_hit) == 1 and fv_hit[0]["pixels_sha256"] == "abc", fv_hit)
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
         shutil.rmtree(tmp, ignore_errors=True)
     return bad[0]
 
@@ -2202,4 +2382,5 @@ def run() -> int:
             + test_u21_authorized_fix_approve() + test_u22_decisions_scope_and_guard()
             + test_u23_owner_bands_and_real_rays() + test_u24_n2_ground_models_and_sky3d()
             + test_u25_fixtures_pitch_and_diagonal_grid() + test_u26_g5_defers_g7_skybox()
-            + test_u27_n1_n2_full_list_and_brief_denoise() + test_u28_r3_image_dedup_reuse_and_deferred_g9())
+            + test_u27_n1_n2_full_list_and_brief_denoise() + test_u28_r3_image_dedup_reuse_and_deferred_g9()
+            + test_u29_r4_per_room_incremental_reuse())
