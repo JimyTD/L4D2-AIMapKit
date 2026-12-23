@@ -1507,7 +1507,7 @@ def check_models(c, md, design):
                 rep.add("M1", f"模型 {m} 有 {mi['tris']} 个三角面，超过所在档位上限 {cap}（离路线最近 {near * 0.0254:.0f} m）",
                         "超档的模型拖帧率；远处的模型看不清细节。", "降面或做 LOD；远处的换简化版。", entity={"model": m}, where=pts[0])
     lim = c.dec("texture_stretch_max")
-    worst, n = {}, 0
+    worst, mat_counts, mat_pts, n = {}, {}, {}, 0
     for f in md.bsp.faces:
         ti = f.texinfo
         if ti is None or ti.mat.lower().startswith(("tools/", "maps/")):
@@ -1520,13 +1520,18 @@ def check_models(c, md, design):
         w, h = ti.tex_size
         # texels per unit along u and v, against the texture's own aspect: a w x h image is meant to show w:h
         st = max(ls, lt) / min(ls, lt) - 1
-        if st > lim and st > worst.get(ti.mat, (0,))[0]:
-            worst[ti.mat] = (st, f)
+        if st > lim:
+            mat_counts[ti.mat] = mat_counts.get(ti.mat, 0) + 1
+            if len(mat_pts.setdefault(ti.mat, [])) < 16 and f.edges:
+                mat_pts[ti.mat].append([round(float(f.edges[0].a.x), 1), round(float(f.edges[0].a.y), 1), round(float(f.edges[0].a.z), 1)])
+            if st > worst.get(ti.mat, (0,))[0]:
+                worst[ti.mat] = (st, f)
     rep.ran("M2", n)
-    for mat, (st, f) in sorted(worst.items(), key=lambda x: -x[1][0])[:30]:
+    for mat, (st, f) in sorted(worst.items(), key=lambda x: -x[1][0]):
         p = np.array([f.edges[0].a.x, f.edges[0].a.y, f.edges[0].a.z])
-        rep.add("M2", f"材质 {mat} 在这里横竖缩放差 {st:.0%}（上限 {lim:.0%}）", "贴图被拉长或压扁，砖缝、文字变形。",
-                "把这个面的贴图缩放改成横竖一致。", key=design.locate(p) if design else None, where=p, entity={"material": mat})
+        rep.add("M2", f"材质 {mat} 在这里横竖缩放差 {st:.0%}（上限 {lim:.0%}，共 {mat_counts[mat]} 个超标面）", "贴图被拉长或压扁，砖缝、文字变形。",
+                "把这个面的贴图缩放改成横竖一致。", key=design.locate(p) if design else None, where=p,
+                entity={"material": mat}, extra={"faces": mat_counts[mat], "max_stretch": round(st, 3), "sample_points": mat_pts.get(mat, [])})
 
 
 # ---------------------------------------------------------------- walking
@@ -4068,13 +4073,12 @@ def check_looks(c, md, design):
         if any(fnmatch.fnmatch(m, p) for p in pats):
             by.setdefault(m, []).append(pts.mean(0))
     rep.ran("Q1", n)
-    for m, ctrs in sorted(by.items(), key=lambda kv: -len(kv[1]))[:12]:
+    for m, ctrs in sorted(by.items(), key=lambda kv: -len(kv[1])):
         p = ctrs[0]
         rep.add("Q1", f"{len(ctrs)} 个看得见的面还是白盒材质 {m}", "白盒的地图过了走路、门、接线的检查，外观、文字、贴图的问题全藏到完整编译以后才暴露。",
                 "按外观规则把这些面换成成品材质（G5），带着外观和摆件重新快速编译再跑 kit verify；白盒材质的范围写在 decisions.json 的 whitebox_materials。",
-                key=design.locate(p) if design else None, where=p, entity={"material": m}, extra={"faces": len(ctrs)})
-    if len(by) > 12:
-        rep.notes.append(f"Q1 另有 {len(by) - 12} 种白盒材质没逐条列出")
+                key=design.locate(p) if design else None, where=p, entity={"material": m},
+                extra={"faces": len(ctrs), "sample_points": [[round(float(v), 1) for v in pt] for pt in ctrs[:16]]})
 
 
 def _interior_rows(data):
@@ -4622,6 +4626,8 @@ def write(c, level, step, groups, bsp, vmf, log, a, secs):
         elif ch["fail"] or ch["warn"] or ch["state"] in ("unsupported", "pending_runtime") or "-v" in sys.argv:
             print(f"  {ch['state'].upper()} {ch['id']} {ch['title']}：查了 {ch['checked']}，错 {ch['fail']}" + (f"，提醒 {ch['warn']}" if ch["warn"] else "")
                   + ("；" + "；".join(r["reason"] for r in ch["reasons"][:3]) if ch["reasons"] else ""))
+    if n_fail or n_warn:
+        print(f"  完整全量明细（含全部坐标/方位/材质）已写入 {rel(od / 'verify.json')}；修复前请先离线读全量列表攒批一次改齐")
     if out["provisional"]:
         print("  待补的待决定项（用了 Kit 起始值）：" + "、".join(sorted(out["provisional"])))
     try:

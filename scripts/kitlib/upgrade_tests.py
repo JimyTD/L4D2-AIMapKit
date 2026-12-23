@@ -2373,6 +2373,102 @@ def test_u29_r4_per_room_incremental_reuse() -> int:
     return bad[0]
 
 
+def test_u30_full_dump_batch_rules_and_brief_latest() -> int:
+    """KIT-U30:
+    1) G5-look.md and G6-dressing.md include the cautious-compile / batch-fix rule;
+    2) Q1 whitebox (>12 materials), M2 stretch (>30 materials), and N2 _bands (>10 viewpoints) emit
+       full untruncated findings with location data;
+    3) `kit brief` orders active items newest-first within status priority and prints core step FAIL lines."""
+    import ops
+    import project
+    import scenery
+    import verify
+    from shapely.geometry import LineString
+    from types import SimpleNamespace
+    import numpy as np
+
+    bad = [0]
+    g5_txt = (project.KIT / "references" / "steps" / "G5-look.md").read_text(encoding="utf-8")
+    g6_txt = (project.KIT / "references" / "steps" / "G6-dressing.md").read_text(encoding="utf-8")
+    _expect(bad, "KIT-U30：G5-look.md 与 G6-dressing.md 均补齐谨慎编译/攒批修闭规则",
+            "谨慎编译、攒批修闭" in g5_txt and "build/tmp/" in g5_txt
+            and "谨慎编译、攒批修闭" in g6_txt and "build/tmp/" in g6_txt)
+
+    class _Rep:
+        def __init__(self):
+            self.findings, self.notes = [], []
+        def ran(self, *a, **kw): pass
+        def inapplicable(self, *a, **kw): pass
+        def add(self, cid, what, why, fix, **kw):
+            self.findings.append((cid, what, kw.get("extra")))
+
+    rep_q1 = _Rep()
+    fake_faces = [
+        (None, np.array([[i * 10.0, 0.0, 0.0], [i * 10.0 + 1.0, 0.0, 0.0], [i * 10.0, 1.0, 0.0]]),
+         np.array([0.0, 0.0, 1.0]), SimpleNamespace(mat=f"dev/wb_{i:02d}"))
+        for i in range(18)
+    ]
+    md_q1 = SimpleNamespace(faces=lambda: fake_faces)
+    verify.check_looks(SimpleNamespace(rep=rep_q1, dec=lambda k: ["dev/*"]), md_q1, None)
+    _expect(bad, "KIT-U30：Q1 白盒超 12 种材质时全量写入 18 条并附 sample_points（不截断）",
+            len(rep_q1.findings) == 18 and all("sample_points" in (r[2] or {}) for r in rep_q1.findings), len(rep_q1.findings))
+
+    rep_m2 = _Rep()
+    m2_faces = [
+        SimpleNamespace(
+            texinfo=SimpleNamespace(mat=f"wall/st_{i:02d}", s_off=SimpleNamespace(x=2.0, y=0.0, z=0.0),
+                                    t_off=SimpleNamespace(x=0.5, y=0.0, z=0.0), tex_size=(256, 256)),
+            edges=[SimpleNamespace(a=SimpleNamespace(x=float(i), y=0.0, z=0.0))],
+        )
+        for i in range(36)
+    ]
+    md_m2 = SimpleNamespace(bsp=SimpleNamespace(props=[], faces=m2_faces), ents=[], content=SimpleNamespace(pak=set()))
+    verify.check_models(SimpleNamespace(rep=rep_m2, dec=lambda k: 0.25 if k == "texture_stretch_max" else {}), md_m2, None)
+    _expect(bad, "KIT-U30：M2 贴图拉伸超 30 种材质时全量写入 36 条并附超标面数与坐标（不截断）",
+            len(rep_m2.findings) == 36 and all((r[2] or {}).get("faces") == 1 for r in rep_m2.findings), len(rep_m2.findings))
+
+    rep_b = _Rep()
+    dec_b = {"scene_depth_bands_m": [25], "scene_segment_min_deg": 3, "scene_near_band_min_deg": 10, "scene_near_band_min_h_m": 3.0}
+    pts_15 = [np.array([i * 100.0, 0.0, 64.0]) for i in range(15)]
+    scenery._bands(SimpleNamespace(level=1, spec={}, dec=lambda k: dec_b[k]), rep_b, [], pts_15, [], LineString([(0, 0), (10, 0)]), dec_b)
+    _expect(bad, "KIT-U30：N2 _bands 超 10 个视点时全量写入 15 条（不再截断为 10）",
+            len(rep_b.findings) == 15, len(rep_b.findings))
+
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u30_"))
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        (tmp / "standards").mkdir(parents=True, exist_ok=True)
+        (tmp / "standards" / "decisions.json").write_text(json.dumps({"items": []}), encoding="utf-8")
+        (tmp / "design" / "detail" / "L01").mkdir(parents=True, exist_ok=True)
+        (tmp / "work" / "L01").mkdir(parents=True, exist_ok=True)
+        (tmp / "logs").mkdir(parents=True, exist_ok=True)
+        (tmp / "work" / "L01" / "step-state.json").write_text(
+            json.dumps({"level": "L01", "current_step": "G5", "steps": {"G3": {"status": "passed"}, "G4": {"status": "passed"}, "G5": {"status": "active"}}}),
+            encoding="utf-8",
+        )
+        (tmp / "work" / "L01" / "verify.json").write_text(
+            json.dumps({
+                "checks": [{"id": "N2", "group": "scenery_view", "state": "fail"}],
+                "findings": [{"check": "N2", "severity": "FAIL", "title": "视点(-33,-88)缺口18度"}],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (tmp / "issues.json").write_text(json.dumps([
+            {"id": "L01-OLD", "to": "L01 生成", "status": "待处理", "created_at": "2026-12-20", "problem": "旧待办"},
+            {"id": "L01-NEW", "to": "L01 生成", "status": "待处理", "created_at": "2026-12-23", "problem": "新待办"},
+        ], ensure_ascii=False), encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ops.brief("build", level=1, project=tmp)
+        out = buf.getvalue()
+        _expect(bad, "KIT-U30：kit brief 同状态内按最新优先排序，并打印当前步核心 FAIL 条目",
+                "L01-NEW" in out and "L01-OLD" in out and out.index("L01-NEW") < out.index("L01-OLD")
+                and "[N2] 视点(-33,-88)缺口18度" in out, out)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -2383,4 +2479,4 @@ def run() -> int:
             + test_u23_owner_bands_and_real_rays() + test_u24_n2_ground_models_and_sky3d()
             + test_u25_fixtures_pitch_and_diagonal_grid() + test_u26_g5_defers_g7_skybox()
             + test_u27_n1_n2_full_list_and_brief_denoise() + test_u28_r3_image_dedup_reuse_and_deferred_g9()
-            + test_u29_r4_per_room_incremental_reuse())
+            + test_u29_r4_per_room_incremental_reuse() + test_u30_full_dump_batch_rules_and_brief_latest())

@@ -296,18 +296,32 @@ def brief(role: str, level: int | None = None, project: Path | None = None) -> i
             except Exception:
                 vdata = {}
             fail_counts: dict[str, int] = {}
+            fail_by_cid: dict[str, list[str]] = {}
             for f in vdata.get("findings") or []:
                 if f.get("severity", "FAIL") == "FAIL":
                     cid = str(f.get("check") or "?")
                     fail_counts[cid] = fail_counts.get(cid, 0) + 1
+                    fail_by_cid.setdefault(cid, []).append(str(f.get("title") or f.get("what") or "")[:90])
             step_fails = []
+            step_fail_cids = []
             for chk in vdata.get("checks") or []:
                 if chk.get("state") == "fail" and _step_of_check(chk) == cur_step:
                     cid = str(chk.get("id") or "?")
                     cnt = fail_counts.get(cid)
                     step_fails.append(f"{cid}({cnt})" if cnt else cid)
+                    step_fail_cids.append(cid)
             if step_fails:
                 print(f"- 当前步（{cur_step}）失败摘要：{'、'.join(step_fails)}")
+                core_lines = []
+                for cid in step_fail_cids:
+                    for msg in fail_by_cid.get(cid, [])[:2]:
+                        core_lines.append(f"  - [{cid}] {msg}")
+                        if len(core_lines) >= 5:
+                            break
+                    if len(core_lines) >= 5:
+                        break
+                for cl in core_lines:
+                    print(cl)
             else:
                 print(f"- 当前步（{cur_step}）失败摘要：0 项失败")
     else:
@@ -316,9 +330,10 @@ def brief(role: str, level: int | None = None, project: Path | None = None) -> i
             print(f"- {ld.name} 当前步：{st.get('current_step', 'G3')}")
     issues = _open_issues_for(r, L, role)
     fixed_issues = [it for it in issues if str(it.get("status") or "").strip() == "已修复"]
-    active_issues = [it for it in issues if str(it.get("status") or "").strip() != "已修复"]
+    active_pairs = [(idx_i, it) for idx_i, it in enumerate(issues) if str(it.get("status") or "").strip() != "已修复"]
 
-    def _issue_prio(it: dict) -> tuple[int, str]:
+    def _issue_prio(pair: tuple[int, dict]) -> tuple[int, str, int]:
+        idx_i, it = pair
         stt = str(it.get("status") or "待处理").strip()
         if stt == "待处理":
             rank = 0
@@ -328,9 +343,13 @@ def brief(role: str, level: int | None = None, project: Path | None = None) -> i
             rank = 2
         else:
             rank = 3
-        return (rank, str(it.get("id") or ""))
+        # Newest first within the same status bucket: descending date (if any), then descending ledger order
+        dt = str(it.get("updated_at") or it.get("created_at") or "")
+        inv_dt = "".join(chr(0x10FFFF - ord(ch)) for ch in dt[:19]) if dt else "\U0010ffff"
+        return (rank, inv_dt, -idx_i)
 
-    active_issues.sort(key=_issue_prio)
+    active_pairs.sort(key=_issue_prio)
+    active_issues = [it for _, it in active_pairs]
     tail_note = f"（另已修复待关闭 {len(fixed_issues)} 条，已折叠）" if fixed_issues else ""
     print(f"- 待办相关条目：{len(active_issues)} 条{tail_note}")
     for it in active_issues[:12]:
