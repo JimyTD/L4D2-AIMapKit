@@ -2910,6 +2910,126 @@ def test_u33_role_rules_and_round2_advisor() -> int:
     return bad[0]
 
 
+def test_u34_bsp_props_entity_whitelist() -> int:
+    """KIT-U34: _bsp_props_inventory explicit whitelist covers prop_door_rotating/car_alarm/health_cabinet/etc.
+    while strictly excluding prop_car_glass, prop_ragdoll, prop_detail, weapon_* spawners, and brush *submodels."""
+    import deliverables
+    import project
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u34_"))
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        (tmp / "PROJECT.md").write_text("# u34\n", encoding="utf-8")
+        (tmp / "design" / "detail" / "L01").mkdir(parents=True)
+        (tmp / "work" / "L01").mkdir(parents=True)
+        (tmp / "work" / "models.json").write_text(json.dumps([
+            {"path": "models/custom/door_double.mdl", "category": "door_win"},
+            {"path": "models/custom/saferoom_door.mdl", "category": "door_win"},
+            {"path": "models/custom/alarm_sedan.mdl", "category": "vehicle"},
+            {"path": "models/custom/alarm_sedan_glass.mdl", "category": "vehicle"},
+            {"path": "models/custom/med_cabinet.mdl", "category": "furniture"},
+            {"path": "models/custom/fuel_barrel.mdl", "category": "equipment"},
+            {"path": "models/custom/minigun.mdl", "category": "equipment"},
+            {"path": "models/custom/break_wall.mdl", "category": "arch_prop"},
+            {"path": "models/custom/ammo_stack.mdl", "category": "equipment"},
+            {"path": "models/custom/corpse.mdl", "category": "furniture"},
+        ], ensure_ascii=False), encoding="utf-8")
+        os.environ["KIT_PROJECT"] = str(tmp)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+
+        class _ContentStub:
+            def model(self, _p):
+                return {"mesh": (None, [(0, 1, 2)] * 48)}
+
+        ents = [
+            # Positive whitelist classes
+            {"classname": "prop_door_rotating", "model": "models/custom/door_double.mdl", "origin": "100 100 50"},
+            {"classname": "prop_door_rotating_checkpoint", "model": "models/custom/saferoom_door.mdl", "origin": "110 100 50"},
+            {"classname": "prop_car_alarm", "model": "models/custom/alarm_sedan.mdl", "origin": "500 500 10"},
+            {"classname": "prop_health_cabinet", "model": "models/custom/med_cabinet.mdl", "origin": "120 120 60"},
+            {"classname": "prop_fuel_barrel", "model": "models/custom/fuel_barrel.mdl", "origin": "520 500 10"},
+            {"classname": "prop_mounted_machine_gun", "model": "models/custom/minigun.mdl", "origin": "530 500 20"},
+            {"classname": "prop_minigun_l4d1", "model": "models/custom/minigun.mdl", "origin": "540 500 20"},
+            {"classname": "prop_wall_breakable", "model": "models/custom/break_wall.mdl", "origin": "550 500 20"},
+            # Negative / anti-cheat excluded classes & non-.mdl
+            {"classname": "prop_car_glass", "model": "models/custom/alarm_sedan_glass.mdl", "origin": "500 500 20"},
+            {"classname": "prop_ragdoll", "model": "models/custom/corpse.mdl", "origin": "130 120 10"},
+            {"classname": "prop_detail", "model": "models/custom/med_cabinet.mdl", "origin": "135 120 10"},
+            {"classname": "weapon_ammo_spawn", "model": "models/custom/ammo_stack.mdl", "origin": "140 120 10"},
+            {"classname": "upgrade_ammo_incendiary", "model": "models/custom/ammo_stack.mdl", "origin": "145 120 10"},
+            {"classname": "item_ammo_pack", "model": "models/custom/ammo_stack.mdl", "origin": "150 120 10"},
+            {"classname": "prop_dynamic", "model": "*12", "origin": "100 100 50"},
+            {"classname": "prop_dynamic", "model": "sprites/glow01.spr", "origin": "100 100 50"},
+        ]
+        md_stub = type("MdStub", (), {"props": [], "ents": ents, "content": _ContentStub(), "visible_face_points": []})()
+        inv = deliverables._bsp_props_inventory(md_stub, tmp, 1)
+        models_seen = [p["model"] for p in inv]
+        _expect(bad, "KIT-U34：显式白名单纳入 prop_door_rotating*/car_alarm/health_cabinet/fuel_barrel/minigun/wall_breakable 并读出真实三角面数",
+                len(inv) == 8
+                and "models/custom/door_double.mdl" in models_seen
+                and "models/custom/saferoom_door.mdl" in models_seen
+                and "models/custom/alarm_sedan.mdl" in models_seen
+                and "models/custom/med_cabinet.mdl" in models_seen
+                and "models/custom/fuel_barrel.mdl" in models_seen
+                and "models/custom/minigun.mdl" in models_seen
+                and "models/custom/break_wall.mdl" in models_seen
+                and all(p.get("tris") == 48 for p in inv), inv)
+        _expect(bad, "KIT-U34 防放水：排除 prop_car_glass、prop_ragdoll、prop_detail、weapon_*/upgrade_*/item_* 与 *submodel/非.mdl",
+                "models/custom/alarm_sedan_glass.mdl" not in models_seen
+                and "models/custom/corpse.mdl" not in models_seen
+                and "models/custom/ammo_stack.mdl" not in models_seen
+                and "*12" not in models_seen
+                and "sprites/glow01.spr" not in models_seen, models_seen)
+
+        # End-to-end check_bsp: room requiring door_win>=1 clears via prop_door_rotating;
+        # vehicle group requiring count=2 does NOT pass with 1 prop_car_alarm + 1 prop_car_glass
+        dl_doc = {
+            "schema": "kit.deliverables/1",
+            "level": 1,
+            "items": [
+                {
+                    "id": "R-cold-door",
+                    "step": "G6",
+                    "kind": "room_dressing",
+                    "place": "main",
+                    "region_m": [[0.0, 0.0], [6.0, 0.0], [6.0, 6.0], [0.0, 6.0]],
+                    "z_band_m": [0.0, 4.0],
+                    "count": 1,
+                    "done_criteria": {"must_props": [{"category": "door_win", "min": 1}]},
+                },
+                {
+                    "id": "P-cars-2",
+                    "step": "G5",
+                    "kind": "prop_group",
+                    "place": "main",
+                    "region_m": [[10.0, 10.0], [18.0, 10.0], [18.0, 18.0], [10.0, 18.0]],
+                    "z_band_m": [0.0, 4.0],
+                    "count": 2,
+                    "done_criteria": {"required_category": "vehicle", "forbid_single_box": True},
+                },
+            ],
+        }
+        (tmp / "design" / "detail" / "L01" / "deliverables.json").write_text(json.dumps(dl_doc, ensure_ascii=False), encoding="utf-8")
+        ctx = type("CtxU34", (), {"level": 1, "spec": {"layout": {"origin_m": [0.0, 0.0]}}, "out_dir": tmp / "work" / "L01"})()
+        res = deliverables.check_bsp(ctx, md_stub, None, step="G6", project=tmp)
+        by_id = {e["id"]: e for e in res["entries"]}
+        _expect(bad, "KIT-U34：check_bsp 让 prop_door_rotating 销账 door_win，且 prop_car_glass 不能冒充第 2 辆车",
+                by_id["R-cold-door"]["status"] == "cleared" and by_id["P-cars-2"]["status"] == "missing", by_id)
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -2922,4 +3042,4 @@ def run() -> int:
             + test_u27_n1_n2_full_list_and_brief_denoise() + test_u28_r3_image_dedup_reuse_and_deferred_g9()
             + test_u29_r4_per_room_incremental_reuse() + test_u30_full_dump_batch_rules_and_brief_latest()
             + test_u31_hardening_dual_feature_snapshot_and_auth() + test_u32_bucket_waivers_and_r4_contract()
-            + test_u33_role_rules_and_round2_advisor())
+            + test_u33_role_rules_and_round2_advisor() + test_u34_bsp_props_entity_whitelist())

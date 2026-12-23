@@ -40,6 +40,23 @@ CATEGORIES = (
 )
 MODEL_ONLY_CATEGORIES = {"tree", "bush", "vehicle", "furniture", "lamp"}
 NO_SINGLE_BOX_CATEGORIES = {"tree", "bush", "vehicle"}
+DELIVERABLE_PROP_CLASSES = frozenset({
+    "prop_dynamic",
+    "prop_dynamic_override",
+    "prop_dynamic_ornament",
+    "prop_physics",
+    "prop_physics_override",
+    "prop_physics_multiplayer",
+    "prop_door_rotating",
+    "prop_door_rotating_checkpoint",
+    "prop_car_alarm",
+    "prop_health_cabinet",
+    "prop_fuel_barrel",
+    "prop_mounted_machine_gun",
+    "prop_minigun",
+    "prop_minigun_l4d1",
+    "prop_wall_breakable",
+})
 
 VANILLA_HEURISTICS: list[tuple[str, str]] = [
     ("*props_foliage*tree*", "tree"),
@@ -776,10 +793,10 @@ def _bsp_props_inventory(md, project: Path, level: int) -> list[dict]:
         out.append({"pos": pos, "model": m.lower(), "category": cat, "tris": tris})
     for ent in _md_ents(md):
         cls = str(ent.get("classname", "")).lower()
-        if not cls.startswith(("prop_dynamic", "prop_physics")):
+        if cls not in DELIVERABLE_PROP_CLASSES:
             continue
         m = str(ent.get("model", "") or "")
-        if not m or m.startswith("*"):
+        if not m or m.startswith("*") or not m.lower().endswith(".mdl"):
             continue
         parts = str(ent.get("origin", "")).split()
         if len(parts) < 3:
