@@ -36,7 +36,15 @@ EYE_U = 64.0
 POS_TOL_U = 1.0
 ANG_TOL_DEG = 1.0
 HEDGE = ("像", "差不多", "类似", "大概", "可能", "似乎", "好像", "风格接近", "看起来")
-SUPER = ("房间", "空间", "室内", "场所", "建筑", "地方", "屋子", "区域", "地点", "房子", "大楼")
+SUPER = (
+    "房间", "空间", "室内", "场所", "建筑", "地方", "屋子", "区域", "地点", "房子", "大楼",
+    "大厅", "室内大厅", "通道", "过道", "室内通道", "室内过道",
+)
+ACCEPT_SUFFIXES = (
+    "大厅", "走廊", "通道", "过道", "前厅", "展厅", "门厅", "入口", "出口",
+    "间", "室", "厅", "区", "廊", "馆", "房", "店", "库", "场", "站", "台",
+)
+ACCEPT_NEG_RE = re.compile(r"(?:不是|并非|不像|非|没有|无|没|不)")
 BASIS = ("see", "read", "guess")
 RESULTS = ("same", "diff", "unsure")
 PHOTO_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
@@ -55,6 +63,9 @@ PROMPT = """每组是一个房间：`image` 那张是游戏画面；`questions` 
   same / diff（note 里写差在哪，不超过 15 字）/ unsure（看不出、没有、被挡）。
   不许用“像”“差不多”“风格接近”作答。判断不了就是 unsure。
 不要读图里的文字回答第二问。不要根据文件名、编号、顺序推断任何东西。
+判读尺度（Source/L4D2 游戏风格与防放水双边红线）：
+- 按 Source/L4D2 游戏低模与平光渲染的主体结构、核心功能件、色族与宏观排布判读；不要因照片里有活人/行人、动态光照投影、实时反光倒影，或毫米/厘米级五金冲孔细纹而苛判 diff。
+- 防放水红线：若游戏画面空荡、缺失核心功能件或地标、模型退化为粗糙几何方块/乐高块、材质明显错配（黑顶/发花/错色族）、或宏观排布与数量明显不符，一律必须判 diff 或 unsure，绝不放过。
 
 交回 answers.json：
 {"round": "<task.json 里的 round>", "groups": [
@@ -76,6 +87,54 @@ def _normalise(deg) -> float:
 
 def _norm(s) -> str:
     return re.sub(r"[\s，。、！？,.!?“”\"']+", "", str(s or "")).lower()
+
+
+def _negated_hit(said: str, token: str) -> bool:
+    """True if `token` appears in `said` ONLY immediately preceded by a negation word."""
+    found = False
+    for m in re.finditer(re.escape(token), said):
+        found = True
+        prefix = said[max(0, m.start() - 3):m.start()]
+        if not re.search(r"(?:不是|并非|不像|没有|非|无|没|不)$", prefix):
+            return False
+    return found
+
+
+def _accept_matches(said: str, accept_raw: list[str]) -> bool:
+    """Deterministic accept matcher supporting:
+    1) exact normalized substring (excluding immediate negation);
+    2) unordered '+' morpheme co-occurrence (e.g. '闸机+大厅', >=2 tokens, >=1 non-superclass specific token);
+    3) >=3-char compound words ending in a space suffix allowing <=6 non-negated intervening characters
+       (e.g. '值班室' matches '值班登记室', while '办公大厅' still fails '值班室')."""
+    if not said:
+        return False
+    super_norm = {_norm(s) for s in SUPER}
+    for raw in accept_raw:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        if "+" in raw:
+            toks = [_norm(t) for t in raw.split("+") if _norm(t)]
+            if len(toks) >= 2 and any(len(t) >= 2 and t not in super_norm for t in toks):
+                if all((t in said and not _negated_hit(said, t)) for t in toks):
+                    return True
+            continue
+        w = _norm(raw)
+        if not w:
+            continue
+        if w in said and not _negated_hit(said, w):
+            return True
+        if len(w) >= 3:
+            for suf in ACCEPT_SUFFIXES:
+                if w.endswith(suf) and len(w) > len(suf):
+                    stem = w[:-len(suf)]
+                    if len(stem) >= 2 and stem not in super_norm:
+                        for m in re.finditer(rf"{re.escape(stem)}(.{{0,6}}){re.escape(suf)}", said):
+                            prefix = said[max(0, m.start() - 3):m.start()]
+                            mid = m.group(1)
+                            if not re.search(r"(?:不是|并非|不像|没有|非|无|没|不)$", prefix) and not ACCEPT_NEG_RE.search(mid):
+                                return True
+                    break
+    return False
 
 
 # ---------------------------------------------------------------- what is reviewed
@@ -363,14 +422,22 @@ def words(design, *, for_asks=False) -> set:
         if isinstance(e.get("id"), str) and len(e["id"]) >= 3:
             out.add(e["id"].lower())
         labels = [w.strip().lower() for w in e.get("accept") or [] if isinstance(w, str) and w.strip()]
-        out.update(labels)
+        super_low = {s.lower() for s in SUPER}
+        expanded = []
+        for lbl in labels:
+            if "+" in lbl:
+                parts = [p.strip() for p in lbl.split("+") if p.strip()]
+                expanded.extend(p for p in parts if len(p) >= 2 and p not in super_low)
+            else:
+                expanded.append(lbl)
+        out.update(expanded)
         if for_asks:
             use_type = e.get("use_type")
             if isinstance(use_type, str) and len(use_type.strip()) >= 2:
                 use_type = use_type.strip().lower()
-                labels.append(use_type)
+                expanded.append(use_type)
                 out.add(use_type)
-            for label in labels:
+            for label in expanded:
                 out.update(_purpose_parts(label))
     return {w for w in out if w and w not in {"space", "core"}}
 
@@ -1117,7 +1184,7 @@ def judge(design, seed: str, answers, *, layout_data=None, projection=None, req_
         key = g["key"]
         said = _norm(a.get("identified_as"))
         basis = a.get("basis")
-        accept = [_norm(x) for x in proj[key]["accept"] if _norm(x)]
+        accept_raw = [x for x in proj[key]["accept"] if isinstance(x, str) and _norm(x)]
         reasons = []
         if basis not in BASIS:
             problems.append(f"{g['group']} 的 basis 不是 see / read / guess")
@@ -1129,9 +1196,9 @@ def judge(design, seed: str, answers, *, layout_data=None, projection=None, req_
             reasons.append(f"答成“{a.get('identified_as')}”：带了含糊词")
         elif said in {_norm(s) for s in SUPER}:
             reasons.append(f"答成“{a.get('identified_as')}”：只说了是个房间")
-        elif not accept:
+        elif not accept_raw:
             reasons.append("设计没写 accept：判不了用途对不对")
-        elif not any(w in said for w in accept):
+        elif not _accept_matches(said, accept_raw):
             reasons.append(f"答成“{a.get('identified_as')}”，设计是 {'、'.join(proj[key]['accept'])}")
         use_ok = not reasons
         items = proj[key]["items"]

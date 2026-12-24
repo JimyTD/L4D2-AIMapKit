@@ -1327,9 +1327,16 @@ def check_interior_items(ok, spec, targets, seen, m, srcs=None):
         need = first.get(kind) == key or key in marks or e.get("must")
         why = "首次出现的房间类型" if first.get(kind) == key else ("地标" if key in marks else ("must" if e.get("must") else "可选"))
         acc = [w for w in e.get("accept") or [] if isinstance(w, str) and w.strip()] if isinstance(e.get("accept"), list) else []
-        ok("室内比对项", f"{eid}：accept 写了 1–4 个可接受的用途说法（盲审拿它判认不认得出）", 1 <= len(acc) <= 4, f"{len(acc)} 个")
+        ok("室内比对项", f"{eid}：accept 写了 1–8 个可接受的用途说法（盲审拿它判认不认得出）", 1 <= len(acc) <= 8, f"{len(acc)} 个")
         superclass = [w for w in acc if w.strip() in ident.SUPER]
-        ok("室内比对项", f"{eid}：accept 不是“房间”这类超类词", not superclass, "、".join(superclass))
+        ok("室内比对项", f"{eid}：accept 不是“房间”这类超类词（含大厅/通道/过道等空泛词）", not superclass, "、".join(superclass))
+        bad_combo = []
+        for w in acc:
+            if "+" in w:
+                parts = [p.strip() for p in w.split("+") if p.strip()]
+                if len(parts) < 2 or not any(len(p) >= 2 and p not in ident.SUPER for p in parts):
+                    bad_combo.append(w)
+        ok("室内比对项", f"{eid}：accept 的 + 共现词素至少含 2 段且至少 1 个非超类特指词素", not bad_combo, "、".join(bad_combo))
         items = e.get("items") or []
         if not items:
             if need:
@@ -1349,6 +1356,9 @@ def check_interior_items(ok, spec, targets, seen, m, srcs=None):
             ask = it.get("ask")
             ok("室内比对项", f"{eid}/{iid}：ask 是中性的，不带期望值也不让人读字",
                ident.text(ask) and not any(ch.isdigit() for ch in ask) and not ident.READS.search(ask), str(ask))
+            oob = ident.OUT_OF_BOUNDS_ASK.search(ask) if isinstance(ask, str) else None
+            ok("室内比对项", f"{eid}/{iid}：ask 不考静态地图无法表达的动态人物或实时反光/倒影",
+               not oob, f"含越界词：{oob.group(0)}" if oob else "")
             ph = it.get("photo") or {}
             ref = ph.get("ref")
             ok("室内比对项", f"{eid}/{iid}：照片在资料库里且用途含 look", ident.is_look_source(srcs, ref), str(ref))

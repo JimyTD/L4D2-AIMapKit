@@ -3305,6 +3305,165 @@ def test_u35_shallow_pose_waived_plan_and_feature_boundary() -> int:
     return bad[0]
 
 
+def test_u36_accept_morphemes_rubric_and_oob_gates() -> int:
+    """KIT-U36:
+    1) Deterministic accept matcher ('+' unordered morphemes + <=6 non-negated infix on >=3-char suffix compounds),
+       plus expanded SUPER & 1-8 accept limit in structure.py;
+    2) Bilateral Source/L4D2 game-style & anti-cheat rubric in blind.PROMPT & G9-delivery.md;
+    3) D2 out-of-bounds ask gate (dynamic people / real-time reflections) and aerial-only ident compare/incomparable."""
+    import blind
+    import ident
+    import project
+    import structure
+
+    bad = [0]
+
+    # 1) Deterministic accept matcher positive & negative cases
+    _expect(bad, "KIT-U36：accept 后缀插字匹配救回“值班登记室”与“活动中心大厅”，不误放“办公大厅”或否定句",
+            blind._accept_matches(blind._norm("值班登记室"), ["值班室", "宿管"])
+            and blind._accept_matches(blind._norm("用于举办展位活动的室内大厅"), ["活动大厅"])
+            and not blind._accept_matches(blind._norm("办公大厅，用于日常办公与资料存放"), ["门卫值班室", "值班室", "门卫室"])
+            and not blind._accept_matches(blind._norm("只有门洞和盆栽的空房间，用途不明"), ["科研楼出口门厅", "出口大厅", "门厅"])
+            and not blind._accept_matches(blind._norm("不是值班登记室而是仓库"), ["值班室"]))
+
+    _expect(bad, "KIT-U36：accept '+' 无序共现词素精准匹配“会堂前厅，供集合检票”与“设成排闸机供人员通行的入口大厅”，拒空泛词素组合",
+            blind._accept_matches(blind._norm("设签到桌与展板的会堂前厅，供集合检票"), ["检票+厅"])
+            and blind._accept_matches(blind._norm("设成排闸机供人员通行的入口大厅"), ["闸机+大厅"])
+            and not blind._accept_matches(blind._norm("普通室内大厅，无闸机"), ["闸机+大厅"])
+            and not blind._accept_matches(blind._norm("普通室内大厅"), ["大厅+房间"]))
+
+    # 2) structure.check_interior_items: 1-8 accept limit, SUPER ban on 大厅/通道/过道, '+' validation, OOB ask gate
+    checks_log: list[tuple[str, str, bool, str]] = []
+
+    def _ok(grp, msg, cond, detail=""):
+        checks_log.append((grp, msg, bool(cond), str(detail)))
+
+    srcs_stub = {
+        "S0001": {"id": "S0001", "grade": "确认", "use": ["look"], "type": "photo", "title": "室内近景"},
+        "S0002": {"id": "S0002", "grade": "确认", "use": ["look"], "type": "panorama", "title": "校园航拍全景"},
+    }
+    base_m = {"floors": {1: {"spaces": [{"id": "r1", "kind": "room"}]}}}
+    targets_stub = {(1, "r1"): ("room", {"id": "r1", "kind": "room"})}
+    seen_stub = {(1, "r1"): "i_r1"}
+
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u36_"))
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        (tmp / "PROJECT.md").write_text("# u36\n", encoding="utf-8")
+        (tmp / "design" / "detail" / "L01").mkdir(parents=True)
+        (tmp / "sources").mkdir(parents=True)
+        (tmp / "sources" / "index.json").write_text(json.dumps(list(srcs_stub.values()), ensure_ascii=False), encoding="utf-8")
+        os.environ["KIT_PROJECT"] = str(tmp)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+
+        # 2a) 6 valid accept words including '+' morpheme + clean ask -> PASS
+        checks_log.clear()
+        spec_good = {
+            "level": 1, "id": "S1",
+            "interiors": [{
+                "id": "i_r1", "space": [1, "r1"], "is": "门禁大厅", "now": "保留闸机",
+                "accept": ["门禁大厅", "闸机大厅", "闸机+大厅", "门禁厅", "刷卡大厅", "检票+大厅"],
+                "items": [{"id": "q1", "ask": "成排闸机通道有几列？", "type": "数量",
+                           "photo": {"ref": "S0001", "box": [0.1, 0.1, 0.8, 0.8]}, "expect": 4, "tolerance": 0}],
+            }]
+        }
+        structure.check_interior_items(_ok, spec_good, targets_stub, seen_stub, base_m, srcs_stub)
+        _expect(bad, "KIT-U36：structure 接受 1–8 条合规 accept（含 '+' 词素）与合规 ask",
+                all(c[2] for c in checks_log), [c for c in checks_log if not c[2]])
+
+        # 2b) Ban superclass "大厅" + invalid '+' combo "大厅+房间" + OOB asks ("操作人员" / "倒影")
+        checks_log.clear()
+        spec_bad = {
+            "level": 1, "id": "S1",
+            "interiors": [{
+                "id": "i_r1", "space": [1, "r1"], "is": "打印店", "now": "乱",
+                "accept": ["大厅", "大厅+房间"],
+                "items": [
+                    {"id": "q_ppl", "ask": "桌面纸叠相对操作人员在什么位置？", "type": "相对位置",
+                     "photo": {"ref": "S0001", "box": [0.1, 0.1, 0.5, 0.5]}, "expect": "左侧", "tolerance": 0},
+                    {"id": "q_ref", "ask": "靠窗地面上映出哪一侧亮面倒影？", "type": "图案",
+                     "photo": {"ref": "S0001", "box": [0.2, 0.2, 0.6, 0.6]}, "expect": "左侧", "tolerance": 0},
+                    {"id": "q_num", "ask": "柜台后货架有几组？", "type": "数量",
+                     "photo": {"ref": "S0001", "box": [0.3, 0.3, 0.8, 0.8]}, "expect": 3, "tolerance": 0},
+                ],
+            }]
+        }
+        structure.check_interior_items(_ok, spec_bad, targets_stub, seen_stub, base_m, srcs_stub)
+        fails_bad = [c[1] + "|" + c[3] for c in checks_log if not c[2]]
+        _expect(bad, "KIT-U36 防放水：D2 硬拦空泛超类 accept('大厅')、非法'+'组合及含操作人员/倒影的越界 ask",
+                any("超类词" in x and "大厅" in x for x in fails_bad)
+                and any("共现词素" in x and "大厅+房间" in x for x in fails_bad)
+                and any("动态人物" in x and "操作人员" in x for x in fails_bad)
+                and any("动态人物" in x and ("倒影" in x or "映出" in x) for x in fails_bad), fails_bad)
+
+        # 3) Bilateral prompt & G9-delivery.md rubric check
+        g9_txt = (project.KIT / "references/steps/G9-delivery.md").read_text(encoding="utf-8")
+        _expect(bad, "KIT-U36：blind.PROMPT 与 G9-delivery.md 同步写明 Source/L4D2 游戏风格与防放水双边红线",
+                "Source/L4D2" in blind.PROMPT and "防放水红线" in blind.PROMPT and "粗糙几何方块" in blind.PROMPT
+                and "Source/L4D2" in g9_txt and "防放水红线" in g9_txt and "粗糙几何方块" in g9_txt)
+
+        # 4) ident.check_entries D2 aerial-only compare gate & assess_review aerial-only incomparable (文字/高低/疏密)
+        checks_log.clear()
+        ident.check_entries(
+            _ok,
+            {"ident": [{"id": "k_air", "what": "远楼", "why": "标志", "refs": ["S0002"], "compare": ["文字", "颜色"], "geometry": False, "by": ["shell"]}]},
+            {"shell"}, srcs_stub, {"": 4},
+        )
+        _expect(bad, "KIT-U36：ident D2 核验拦截全高空航拍参照考文字/图案",
+                any((not c[2]) and "航拍参照" in c[1] and "文字" in c[3] for c in checks_log), checks_log)
+
+        # 4a) All-aerial refs + 文字/高低/疏密 -> compliant incomparable (NOT complete, still uncovered at G9)
+        entry_air = {"key": "A/ident/-/k_air", "refs": ["S0002"], "compare": ["颜色", "高低", "疏密", "文字"]}
+        row_air = {
+            "id": "A/ident/-/k_air", "visual_sha": "sha1",
+            "result": {
+                "颜色": "一样",
+                "高低": "不可比：S0002：高空俯角压缩无法判高低；缺：地面平视照",
+                "疏密": "不可比：S0002：航拍分辨率像素不足无法数疏密；缺：近景照",
+                "文字": "不可比：S0002：航拍拍摄距离过远字迹仅数像素；缺：正面近景照",
+            },
+        }
+        ev_air = {("A/ident/-/k_air", "sha1"): {
+            "高低": {"S0002": "航拍"}, "疏密": {"S0002": "航拍"}, "文字": {"S0002": "航拍"},
+        }}
+        ass_air = ident.assess_review(row_air, entry_air, ev_air)
+        _expect(bad, "KIT-U36：全航拍物理受限时允许文字/高低/疏密合规留证答不可比（status=incomparable，不免考）",
+                not ass_air.errors and ass_air.status == "incomparable"
+                and set(ass_air.incomparable) == {"高低", "疏密", "文字"}, (ass_air.errors, ass_air.incomparable))
+
+        # 4b) Non-aerial ref trying to answer 文字/高低 as incomparable -> MUST FAIL (anti-cheat)
+        entry_gnd = {"key": "A/ident/-/k_gnd", "refs": ["S0001"], "compare": ["颜色", "文字"]}
+        row_gnd = {
+            "id": "A/ident/-/k_gnd", "visual_sha": "sha1",
+            "result": {"颜色": "一样", "文字": "不可比：S0001：被遮挡；缺：无遮挡照"},
+        }
+        ev_gnd = {("A/ident/-/k_gnd", "sha1"): {"文字": {"S0001": "遮挡"}}}
+        ass_gnd = ident.assess_review(row_gnd, entry_gnd, ev_gnd)
+        _expect(bad, "KIT-U36 防放水：非航拍参照禁止对文字/高低/疏密答不可比",
+                bool(ass_gnd.errors) and ass_gnd.status == "pending", ass_gnd.errors)
+
+        # 4c) 颜色 remains strictly forbidden from incomparable even on aerial refs
+        row_col = {
+            "id": "A/ident/-/k_air", "visual_sha": "sha1",
+            "result": {"颜色": "不可比：S0002：俯角；缺：近景照", "高低": "一样", "疏密": "一样", "文字": "一样"},
+        }
+        ass_col = ident.assess_review(row_col, entry_air, {("A/ident/-/k_air", "sha1"): {"颜色": {"S0002": "航拍"}}})
+        _expect(bad, "KIT-U36 防放水：颜色即使全航拍仍严禁答不可比",
+                bool(ass_col.errors) and ass_col.status == "pending", ass_col.errors)
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -3318,4 +3477,4 @@ def run() -> int:
             + test_u29_r4_per_room_incremental_reuse() + test_u30_full_dump_batch_rules_and_brief_latest()
             + test_u31_hardening_dual_feature_snapshot_and_auth() + test_u32_bucket_waivers_and_r4_contract()
             + test_u33_role_rules_and_round2_advisor() + test_u34_bsp_props_entity_whitelist()
-            + test_u35_shallow_pose_waived_plan_and_feature_boundary())
+            + test_u35_shallow_pose_waived_plan_and_feature_boundary() + test_u36_accept_morphemes_rubric_and_oob_gates())

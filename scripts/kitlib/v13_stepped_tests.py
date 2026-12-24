@@ -167,7 +167,7 @@ def _setup_stepped_project(proj):
         "atmosphere": [{"id": "at_all", "scope": ["shell", [1, "st"], [2, "st"], [1, "h1"], [2, "r_start"], [2, "c2"]], "text": "退台建筑", "src": "@made"}],
         "interiors": with_items([
             {"id": "i_st", "space": ["core", "st"], "is": "楼梯间", "now": "可通行", "must": "", "src": "@made"},
-            {"id": "i_h1", "space": [1, "h1"], "is": "大厅", "now": "空旷", "must": "", "src": "@made"},
+            {"id": "i_h1", "space": [1, "h1"], "is": "一楼门厅", "now": "空旷", "must": "", "src": "@made"},
             {"id": "i_r0", "space": [2, "r_start"], "is": "起点安全屋", "now": "有补给", "must": "", "src": "@made"},
             {"id": "i_c2", "space": [2, "c2"], "is": "二层走廊", "now": "通向平台", "must": "", "src": "@made"},
         ]),

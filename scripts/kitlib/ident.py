@@ -31,7 +31,14 @@ SINGLE = ("颜色", "图案", "比例", "文字", "相对位置")  # a single th
 PATCH = ("疏密", "高低", "范围")  # a patch of many things (trees, lawn, paving)
 ROOM_TYPES = SINGLE + PATCH + ("数量",)  # 室内比对项还能数：窗洞几列、几级台阶
 READS = re.compile(r"写|读|念|文字|名字|是什么|房间身份|牌子|门牌|招牌")  # an ask that gives itself away
-SUPER = ("房间", "空间", "室内", "场所", "建筑", "地方", "屋子", "区域", "地点")  # accept 写成这些等于没写
+OUT_OF_BOUNDS_ASK = re.compile(
+    r"操作人员|工作人员|行人|顾客|员工|人影|路人|倒影|光斑|反光|映出|亮面"
+)  # dynamic people or real-time reflection/specular questions beyond static Source/L4D2 flat-lit geometry
+SUPER = (
+    "房间", "空间", "室内", "场所", "建筑", "地方", "屋子", "区域", "地点", "房子", "大楼",
+    "大厅", "室内大厅", "通道", "过道", "室内通道", "室内过道",
+)  # accept 写成这些等于没写
+AERIAL_ONLY_INCOMPARABLE = ("文字", "高低", "疏密")
 INSIDE = ("core", "space", "fixture", "object", "interior")  # parts a facade-only structure does not have
 LANDMARK_GRADES = ("官方", "确认")
 MADE_WITH = ("material", "model", "entity")
@@ -65,6 +72,10 @@ def dec(key):
 def is_look_source(srcs, r):
     s = srcs.get(r)
     return bool(s) and s.get("grade") != "无关" and "look" in (s.get("use") or [])
+
+
+def is_aerial_source(src) -> bool:
+    return isinstance(src, dict) and src.get("type") == "panorama" and "航拍" in (src.get("title") or "")
 
 
 # ---------------------------------------------------------------- single file
@@ -121,6 +132,10 @@ def check_entries(ok, spec, targets, srcs, faces, area_mode=False, facade_only=F
         wrong = [c for c in cmp if c not in SINGLE + PATCH]
         ok(G, f"{eid} 要比的项从固定词里选（{'、'.join(SINGLE)}；成片的：{'、'.join(PATCH)}）", bool(cmp) and not wrong,
            "、".join(map(str, wrong)) if wrong else ("缺 compare" if not cmp else ""))
+        if refs and not bad and all(is_aerial_source(srcs.get(r)) for r in refs):
+            aerial_bad = [c for c in cmp if c in ("文字", "图案")]
+            ok(G, f"{eid} 全为高空航拍参照时不在 compare 中考文字/图案（须补地面眼高照或改比对项）",
+               not aerial_bad, "、".join(aerial_bad))
         ok(G, f"{eid} 写了 geometry（影响几何写 true）", isinstance(e.get("geometry"), bool))
         by = e.get("by") or []
         own = [k for k in ("at", "line", "poly") if k in e]
@@ -780,8 +795,10 @@ def assess_review(row, entry, evidence):
     for item, answer in result.items():
         if not _incomparable(answer):
             continue
-        if item not in compare or item not in ("图案", "比例"):
-            assessed.errors.append(f"{item} 禁止答不可比，仅限 compare 里的图案、比例")
+        allow_general = item in ("图案", "比例")
+        allow_aerial_only = item in AERIAL_ONLY_INCOMPARABLE
+        if item not in compare or not (allow_general or allow_aerial_only):
+            assessed.errors.append(f"{item} 禁止答不可比，仅限 compare 里的图案、比例（全航拍参照物理受限时另允许文字、高低、疏密）")
             continue
         refs = facts.get(item) if isinstance(facts, dict) else None
         if not isinstance(refs, dict) or not refs or set(entry.get("refs") or []) - refs.keys():
@@ -803,10 +820,13 @@ def assess_review(row, entry, evidence):
         srcs, errors = sources(), []
         for ref, verdict in refs.items():
             src = srcs.get(ref, {})
-            aerial = src.get("type") == "panorama" and "航拍" in (src.get("title") or "")
+            aerial = is_aerial_source(src)
             if verdict == "航拍" and aerial and re.search(r"分辨率|像素|俯角|俯视|透视|拍摄距离", details[ref]):
                 continue
-            if verdict in ("遮挡", "裁切") and verdict in details[ref]:
+            if allow_general and verdict in ("遮挡", "裁切") and verdict in details[ref]:
+                continue
+            if allow_aerial_only:
+                errors.append(f"{item} 仅在全部参照均为航拍且物理受限时可答不可比，{ref} 不能答不可比")
                 continue
             errors.append(f"{item} 的参照 {ref} 按可判处理，不能答不可比")
         if errors:
