@@ -3814,6 +3814,123 @@ def test_u38_footprint_shift_and_n4_ground_skybox() -> int:
     return bad[0]
 
 
+def test_u39_blind_feature_text_boundaries() -> int:
+    """KIT-U39 (P-kit-blind-feature-text-distance-20261224):
+    1) _text_in_frame culls back-facing text triangles;
+    2) _text_in_frame filters unreadable tiny projections (<12 px or <144 px^2);
+    3) _text_in_frame filters cross-building distant outdoor signs (>20 m AND outside room+8 m) while
+       strictly catching readable indoor/same-room signs (<=20 m or inside room+8 m);
+    4) cameras() uses expanded closer/reverse/orthogonal candidates and separates text-vs-blocked errors."""
+    import blind_feature
+    import numpy as np
+    import project
+    import vdesign
+    from shapely.geometry import Polygon
+
+    bad = [0]
+    U_f = blind_feature.U
+    pose = {"pos": [0.0, 0.0, 64.0], "yaw": 0.0, "pitch": 0.0, "fov": 90.0}
+    empty = np.empty((0, 3, 3))
+    room_small = Polygon([(-2 * U_f, -2 * U_f), (4 * U_f, -2 * U_f), (4 * U_f, 2 * U_f), (-2 * U_f, 2 * U_f)])
+
+    def _quad_cw(dist_m: float, w_m: float, h_m: float, z_m: float = 1.6, flip: bool = False):
+        x = dist_m * U_f
+        hw, hh = (w_m / 2.0) * U_f, (h_m / 2.0) * U_f
+        zc = z_m * U_f
+        # Facing -x (toward camera at origin): CW from front is (-y, -z) -> (+y, -z) -> (+y, +z) -> (-y, +z)
+        q0 = [x, -hw, zc - hh]
+        q1 = [x, +hw, zc - hh]
+        q2 = [x, +hw, zc + hh]
+        q3 = [x, -hw, zc + hh]
+        if flip:
+            return np.array([[q0, q2, q1], [q0, q3, q2]], float)
+        return np.array([[q0, q1, q2], [q0, q2, q3]], float)
+
+    # 1) Back-facing text quad at 3 m -> culled; front-facing at 3 m -> caught
+    t_front_3m = _quad_cw(3.0, 1.0, 0.5, flip=False)
+    t_back_3m = _quad_cw(3.0, 1.0, 0.5, flip=True)
+    _expect(bad, "KIT-U39：背面文字面被正确剔除，正面近距室内文字面严格拦截",
+            (not blind_feature._text_in_frame(pose, t_back_3m, empty, room_poly=room_small))
+            and blind_feature._text_in_frame(pose, t_front_3m, empty, room_poly=room_small))
+
+    # 2) Tiny unreadable speck at 10 m (0.15m x 0.15m -> ~7x7 px < 12 px) -> filtered;
+    #    Readable indoor sign at 10 m (1.2m x 0.5m -> ~57x24 px) -> strictly caught!
+    t_tiny = _quad_cw(10.0, 0.15, 0.15)
+    t_indoor_10m = _quad_cw(10.0, 1.2, 0.5)
+    _expect(bad, "KIT-U39：不可辨识微斑(<12px)放行，室内 10 m 可读标牌严格拦截（守住防放水红线）",
+            (not blind_feature._text_in_frame(pose, t_tiny, empty, room_poly=room_small))
+            and blind_feature._text_in_frame(pose, t_indoor_10m, empty, room_poly=room_small))
+
+    # 3) Cross-building outdoor sign at 28 m (3.0m x 1.5m) outside room+8m -> filtered;
+    #    Same large sign at 28 m INSIDE a 35 m long hall -> strictly caught!
+    t_far_28m = _quad_cw(28.0, 3.0, 1.5)
+    room_huge_hall = Polygon([(-2 * U_f, -5 * U_f), (35 * U_f, -5 * U_f), (35 * U_f, 5 * U_f), (-2 * U_f, 5 * U_f)])
+    _expect(bad, "KIT-U39：跨楼 >20m 室外远牌放行，但同房间内 >20m 巨牌与 <=20m 室内牌仍严格拦截",
+            (not blind_feature._text_in_frame(pose, t_far_28m, empty, room_poly=room_small))
+            and blind_feature._text_in_frame(pose, t_far_28m, empty, room_poly=room_huge_hall)
+            and blind_feature._text_in_frame(pose, _quad_cw(16.0, 1.5, 0.6), empty, room_poly=room_small))
+
+    # 4) cameras() error aggregation distinguishes text rejection from occlusion
+    room_spec = {
+        "layout": {"origin_m": [0.0, 0.0]},
+        "structures": [{
+            "id": "S9",
+            "origin_hammer": [0.0, 0.0, 0.0],
+            "angles_hammer": [0.0, 0.0, 0.0],
+            "yaw_deg": 0.0,
+            "data": {
+                "frame": {"origin_m": [0.0, 0.0], "yaw_deg": 0.0},
+                "floors": [{
+                    "level": 1, "elevation_m": 0.0, "height_m": 3.5,
+                    "spaces": [{"id": "r1", "kind": "room", "rects_m": [[0.0, 0.0, 6.0, 6.0]]}],
+                    "doors": [{"id": "d0", "between": ["r1", "outside"], "segment_m": [[2.5, 0.0], [3.5, 0.0]], "height_m": 2.2, "sill_m": 0.0}],
+                }],
+                "interiors": [{"id": "i1", "space": [1, "r1"], "is": "实验间", "accept": ["实验间"], "items": []}],
+                "route": {"path": []},
+            },
+        }],
+        "areas": [],
+    }
+    ds = vdesign.Design(room_spec, [])
+    rkey = "S9/space/1/r1"
+    entry = {rkey: {"pos": [3.0 * U_f, 1.0 * U_f, 64.0], "yaw": 90.0, "pitch": 0.0, "fov": 90.0}}
+    # Target behind entry camera (at y=0.2..0.4 m) surrounded by front-facing text quads on all sides inside the room
+    proj_t = {rkey: {"accept": ["实验间"], "items": [{"id": "q1", "feature_target": {"box_m": [[2.5, 0.1, 0.8], [3.5, 0.4, 2.0]]}}]}}
+    # 4a) Single text sign on the west side of the room (x=0.1m facing +x): orthogonal/front candidates avoid it
+    def _orient_quad(q0, q1, q2, q3, n_want):
+        a, b, c, d = [np.array(p, float) for p in (q0, q1, q2, q3)]
+        return [
+            blind_feature._orient_cw(a, b, c, np.array(n_want, float)),
+            blind_feature._orient_cw(a, c, d, np.array(n_want, float)),
+        ]
+
+    x_lo, x_hi, y_w, y_hi = 0.05 * U_f, 5.95 * U_f, 0.05 * U_f, 5.95 * U_f
+    t_west = np.array(_orient_quad(
+        [x_lo, 0.5 * U_f, 0.5 * U_f], [x_lo, 2.5 * U_f, 0.5 * U_f],
+        [x_lo, 2.5 * U_f, 2.5 * U_f], [x_lo, 0.5 * U_f, 2.5 * U_f], [1.0, 0.0, 0.0]
+    ), float)
+    cams_avoid = blind_feature.cameras(ds, entry, {rkey: (960, 600)}, proj_t, (t_west, empty, []))
+    _expect(bad, "KIT-U39：cameras() 通过扩展正交/近距候选绕开单侧文字墙找到干净补充机位",
+            (rkey, "q1") in cams_avoid)
+
+    # 4b) Text directly surrounding the target on all 4 sides (no clean angle exists) -> MUST report 可见文字, NOT 视线被遮挡
+    t_all4 = np.array(
+        _orient_quad([x_lo, y_w, 0.2 * U_f], [x_hi, y_w, 0.2 * U_f], [x_hi, y_w, 3.0 * U_f], [x_lo, y_w, 3.0 * U_f], [0.0, 1.0, 0.0])
+        + _orient_quad([x_lo, y_hi, 0.2 * U_f], [x_hi, y_hi, 0.2 * U_f], [x_hi, y_hi, 3.0 * U_f], [x_lo, y_hi, 3.0 * U_f], [0.0, -1.0, 0.0])
+        + _orient_quad([x_lo, y_w, 0.2 * U_f], [x_lo, y_hi, 0.2 * U_f], [x_lo, y_hi, 3.0 * U_f], [x_lo, y_w, 3.0 * U_f], [1.0, 0.0, 0.0])
+        + _orient_quad([x_hi, y_w, 0.2 * U_f], [x_hi, y_hi, 0.2 * U_f], [x_hi, y_hi, 3.0 * U_f], [x_hi, y_w, 3.0 * U_f], [-1.0, 0.0, 0.0]),
+        float,
+    )
+    err_msg = ""
+    try:
+        blind_feature.cameras(ds, entry, {rkey: (960, 600)}, proj_t, (t_all4, empty, []))
+    except project.KitError as exc:
+        err_msg = str(exc)
+    _expect(bad, "KIT-U39：cameras() 全部清晰机位因可见文字被拒时明确报告“可见文字”而非误报“视线被遮挡”",
+            "可见文字" in err_msg and "视线被遮挡" not in err_msg, err_msg)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -3828,4 +3945,5 @@ def run() -> int:
             + test_u31_hardening_dual_feature_snapshot_and_auth() + test_u32_bucket_waivers_and_r4_contract()
             + test_u33_role_rules_and_round2_advisor() + test_u34_bsp_props_entity_whitelist()
             + test_u35_shallow_pose_waived_plan_and_feature_boundary() + test_u36_accept_morphemes_rubric_and_oob_gates()
-            + test_u37_area_omitted_and_compressed_outdoor_saferoom() + test_u38_footprint_shift_and_n4_ground_skybox())
+            + test_u37_area_omitted_and_compressed_outdoor_saferoom() + test_u38_footprint_shift_and_n4_ground_skybox()
+            + test_u39_blind_feature_text_boundaries())

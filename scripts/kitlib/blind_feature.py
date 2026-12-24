@@ -18,6 +18,17 @@ from project import KitError, local, root
 
 SIZE = (960, 600)
 U = 1 / .0254
+TEXT_MIN_PX = 12.0
+TEXT_MIN_AREA_PX2 = 144.0
+TEXT_CROSS_BLDG_DIST_M = 20.0
+TEXT_ROOM_MARGIN_M = 8.0
+
+
+def _orient_cw(a, b, c, nout):
+    """Orient triangle (a, b, c) to canonical Source CW front-facing winding (-cross(b-a, c-a) · nout >= 0)."""
+    if nout is not None and float(np.dot(-np.cross(b - a, c - a), nout)) < 0:
+        return (a, c, b)
+    return (a, b, c)
 
 
 def scene(md, patterns):
@@ -44,19 +55,27 @@ def scene(md, patterns):
             vertices = np.array([list(edge.a) for edge in face.edges])
             if not world:
                 vertices = vertices @ matrix + origin
-            dest.extend((vertices[0], vertices[i], vertices[i+1]) for i in range(1, len(vertices)-1))
+            c_sum = np.zeros(3)
+            for i in range(1, len(vertices) - 1):
+                c_sum += np.cross(vertices[i] - vertices[0], vertices[i + 1] - vertices[0])
+            n_len = float(np.linalg.norm(c_sum))
+            nout = (-c_sum / n_len) if n_len > 1e-9 else None
+            dest.extend(_orient_cw(vertices[0], vertices[i], vertices[i + 1], nout) for i in range(1, len(vertices) - 1))
     # Decals and overlays can label an otherwise anonymous wall.
     for o in md.bsp.overlays:
         if o.texture and marked(o.texture.mat):
             org, u, v = map(lambda p: np.array(list(p)), (o.origin, o.basis_u, o.basis_v))
             a, b, c, d = [org+p.x*u+p.y*v for p in (o.uv1, o.uv2, o.uv3, o.uv4)]
-            text.extend(((a,b,c), (a,c,d)))
+            nout = np.array(list(o.normal), float)
+            text.extend((_orient_cw(a, b, c, nout), _orient_cw(a, c, d, nout)))
     for ent in md.ents:
         if ent['classname'] == 'infodecal' and marked(ent['texture']):
             p = vmap.vec(ent['origin'])
             for axis in np.eye(3)*16:
                 side = np.roll(axis, 1)
-                text.extend(((p-axis-side, p+axis-side, p+axis+side), (p-axis-side, p+axis+side, p-axis+side)))
+                # Decals carry no explicit surface normal in BSP ents: emit both sides so backface culling never drops them.
+                q0, q1, q2, q3 = p - axis - side, p + axis - side, p + axis + side, p - axis + side
+                text.extend(((q0, q1, q2), (q0, q2, q3), (q0, q2, q1), (q0, q3, q2)))
     models = list(md.visible_models())
     # The regular visible_models iterator excludes moving door leaves for D1. Here the
     # closed-state leaf can be the target or an occluder in front of a different target.
@@ -185,7 +204,9 @@ def cameras(design, entry, sizes, projection, scene=None):
             centre = bounds.mean(axis=0)
             eye = np.array(original['pos'])
             inside = spaces[key][1].representative_point()
-            directions = [eye[:2]-centre[:2], np.array([inside.x, inside.y])-centre[:2]]
+            d_eye = eye[:2] - centre[:2]
+            d_in = np.array([inside.x, inside.y]) - centre[:2]
+            directions = [d_eye, d_in]
             radius = np.linalg.norm(bounds-centre, axis=1).max()
             candidates = [eye]
             for direction in directions:
@@ -197,9 +218,32 @@ def cameras(design, entry, sizes, projection, scene=None):
                             a = heading+math.radians(angle)
                             xy = centre[:2]+scale*radius*np.array([math.cos(a), math.sin(a)])
                             candidates.append(np.r_[xy, eye[2]])
-            reason = '目标不能完整入画'
+            # KIT-U39: append closer scales (1.2, 1.5) and reverse/orthogonal directions after legacy candidates
+            # so existing valid camera picks remain stable while tight rooms / text-avoidance gain clean angles.
+            for direction in directions:
+                length = np.linalg.norm(direction)
+                if length > .01:
+                    heading = math.atan2(direction[1], direction[0])
+                    for scale in (1.2, 1.5):
+                        for angle in (0, 10, -10, 20, -20, 35, -35):
+                            a = heading + math.radians(angle)
+                            xy = centre[:2] + scale * radius * np.array([math.cos(a), math.sin(a)])
+                            candidates.append(np.r_[xy, eye[2]])
+            extra_dirs = []
+            if np.linalg.norm(d_eye) > .01:
+                extra_dirs.extend([-d_eye, np.array([-d_eye[1], d_eye[0]]), np.array([d_eye[1], -d_eye[0]])])
+            for direction in extra_dirs:
+                heading = math.atan2(direction[1], direction[0])
+                for scale in (1.2, 1.5, 2., 2.5, 3., 4.):
+                    for angle in (0, 15, -15, 30, -30):
+                        a = heading + math.radians(angle)
+                        xy = centre[:2] + scale * radius * np.array([math.cos(a), math.sin(a)])
+                        candidates.append(np.r_[xy, eye[2]])
+            n_blocked = 0
+            n_text = 0
+            room_poly = spaces[key][1]
             for pos in candidates:
-                if not spaces[key][1].contains(Point(*pos[:2])):
+                if not room_poly.contains(Point(*pos[:2])):
                     continue
                 dx, dy, dz = centre-pos
                 pose = {'pos': np.round(pos, 4).tolist(), 'yaw': round(math.degrees(math.atan2(dy, dx)), 4),
@@ -214,9 +258,13 @@ def cameras(design, entry, sizes, projection, scene=None):
                         continue
                     if scene is not None:
                         try:
-                            check_sight(pose, bounds, *scene)
+                            check_sight(pose, bounds, *scene, room_poly=room_poly)
                         except KitError as e:
-                            reason = str(e)
+                            msg = str(e)
+                            if '文字' in msg:
+                                n_text += 1
+                            else:
+                                n_blocked += 1
                             continue
                     result[token] = (pose, bounds)
                     accepted = True
@@ -224,6 +272,14 @@ def cameras(design, entry, sizes, projection, scene=None):
                 if accepted:
                     break
             else:
+                if n_text and n_blocked:
+                    reason = f'{n_text} 个清晰机位因画幅含可见文字被拒，{n_blocked} 个机位视线被遮挡'
+                elif n_text:
+                    reason = f'{n_text} 个清晰机位因画幅含可见文字被拒（不能匿名交题）'
+                elif n_blocked:
+                    reason = f'{n_blocked} 个机位到目标的视线被遮挡'
+                else:
+                    reason = '目标不能完整入画'
                 raise KitError(f'{key}/{item["id"]}：没有通过核验的补充机位（{reason}）')
     return result
 
@@ -249,25 +305,45 @@ def _clipped_triangle(coords, fov, far=None):
     return np.array(poly)
 
 
-def _text_in_frame(pose, text, occ):
-    """Conservative occlusion proof: only nearer opaque triangles can hide a text triangle."""
+def _text_in_frame(pose, text, occ, room_poly=None):
+    """Conservative occlusion proof with KIT-U39 readability boundaries:
+    1) Backface culling (Source CW front-facing triangles only);
+    2) Cross-building distant outdoor filter (dist > 20 m AND outside room_poly buffered by 8 m);
+    3) Minimum readable screen projection on merged unoccluded polygons (min(w, h) >= 12 px and area >= 144 px^2).
+    Strictly preserves all readable indoor/same-room signage (<= 20 m or inside room+8 m)."""
     from shapely.ops import unary_union
     if not len(text):
         return False
     aspect = SIZE[0]/SIZE[1]
+    extent = math.tan(math.radians(pose['fov'] / 2))
+    room_buf = room_poly.buffer(TEXT_ROOM_MARGIN_M * U) if room_poly is not None else None
+
     def visible_triangles(tris):
         coords = _camera_coords(tris.reshape(-1, 3), pose).reshape(-1, 3, 3)
         planes = _planes(coords.reshape(-1, 3), aspect, pose['fov']).reshape(-1, 3, 5)
-        return coords[(planes.max(axis=1) >= 0).all(axis=1)]
+        mask = (planes.max(axis=1) >= 0).all(axis=1)
+        return coords[mask], mask
 
-    texts = visible_triangles(text)
+    texts, text_mask = visible_triangles(text)
     if not len(texts):
         return False
-    blockers = visible_triangles(occ)
-    for tri in texts:
+    texts_world = text[text_mask]
+    blockers, _ = visible_triangles(occ)
+    visible_rems = []
+    for tri, wtri in zip(texts, texts_world):
+        # 1) Backface culling: in right-handed camera space [forward, left, up], Source CW front normal is
+        #    -cross(v1-v0, v2-v0); facing camera (vector -tri.mean(0)) iff cross(v1-v0, v2-v0) · tri.mean(0) > 0.
+        if float(np.dot(np.cross(tri[1] - tri[0], tri[2] - tri[0]), tri.mean(0))) <= 0.0:
+            continue
         clipped = _clipped_triangle(tri, pose['fov'])
         if len(clipped) < 3:
             continue
+        # 2) Cross-building distant outdoor text filter (> 20 m AND outside this room + 8 m margin)
+        dist_m = float(clipped[:, 0].min()) / U
+        if room_buf is not None and dist_m > TEXT_CROSS_BLDG_DIST_M:
+            wctr = wtri.mean(0)
+            if not room_buf.contains(Point(float(wctr[0]), float(wctr[1]))):
+                continue
         uv = clipped[:, 1:]/clipped[:, :1]
         region = Polygon(uv)
         if region.area == 0:
@@ -285,7 +361,26 @@ def _text_in_frame(pose, text, occ):
                 p = Polygon(face[:,1:]/face[:,:1])
                 if p.area and p.is_valid:
                     covers.append(p)
-        if region.difference(unary_union(covers)).area > 1e-12:
+        rem = region.difference(unary_union(covers)) if covers else region
+        if not rem.is_empty and rem.area > 1e-12:
+            visible_rems.append(rem)
+    if not visible_rems:
+        return False
+    # 3) Evaluate merged unoccluded polygons so a 2-triangle sign is measured as one sign, not halved.
+    merged = unary_union(visible_rems)
+    geoms = list(merged.geoms) if hasattr(merged, 'geoms') else [merged]
+    uv_w = 2.0 * extent
+    uv_h = 2.0 * extent / aspect
+    uv_area_full = uv_w * uv_h
+    px_area_full = float(SIZE[0] * SIZE[1])
+    for g in geoms:
+        if g.is_empty or g.area <= 1e-12:
+            continue
+        min_u, min_v, max_u, max_v = g.bounds
+        px_w = (max_u - min_u) / uv_w * SIZE[0]
+        px_h = (max_v - min_v) / uv_h * SIZE[1]
+        px_area = g.area / uv_area_full * px_area_full
+        if min(px_w, px_h) >= TEXT_MIN_PX and px_area >= TEXT_MIN_AREA_PX2:
             return True
     return False
 
@@ -311,10 +406,10 @@ def _sight_blocked(pose, bounds, occ, models) -> bool:
     return bool(np.any(_hits(origin, directions, merged) < lengths-1))
 
 
-def check_sight(pose, bounds, text, occ, models):
+def check_sight(pose, bounds, text, occ, models, room_poly=None):
     if _sight_blocked(pose, bounds, occ, models):
         raise KitError('补充机位到目标的视线被遮挡')
-    if _text_in_frame(pose, text, occ):
+    if _text_in_frame(pose, text, occ, room_poly=room_poly):
         raise KitError('补充机位画幅可能包含可见文字材质，不能匿名交题')
 
 
