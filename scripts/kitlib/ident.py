@@ -239,10 +239,14 @@ def landmarks_of(spec) -> set:
     return out
 
 
-def _region(kind, spec, e, shift, world):
-    """Where the entry is, in level-world metres (structure frames and the layout shift applied), or None."""
+def _region(kind, spec, e, shift, world, outline_shifts=None):
+    """Where the entry is, in level-world metres (structure frames and the layout shift applied), or None.
+
+    For area entries whose `by` references `structure:<outline>`, `outline_shifts` supplies that
+    structure's layout `shift_m` so the entry's region aligns with the compiled shifted building."""
     from structure import level_frame, rbox
     parts = []
+    ol_shifts = outline_shifts or {}
 
     def frame(name=None):
         return level_frame(spec, name, shift)
@@ -253,7 +257,12 @@ def _region(kind, spec, e, shift, world):
 
     def outline_geom(oid, moved):
         g = world.by_id()[oid].geom
-        return affinity.translate(g, *shift) if moved else g
+        if moved:
+            return affinity.translate(g, *shift)
+        osh = ol_shifts.get(oid)
+        if osh and (abs(osh[0]) > 1e-6 or abs(osh[1]) > 1e-6):
+            return affinity.translate(g, *osh)
+        return g
 
     def item(coll, iid):
         return next((x for x in spec.get(coll, []) if x.get("id") == iid), None)
@@ -381,6 +390,21 @@ def level(level_no, lay, src, kinds, shifts, lvl, ok, warn):
     world = load()
     old = approved_before(level_no)
     G = "要素表"
+    # KIT-U40 (P-kit-ident-area-structure-shift-20261224): map every shifted structure outline
+    # (main + tiers) to its layout shift_m so area entries referencing `by: structure:<outline>` align.
+    outline_shifts: dict[str, tuple[float, float]] = {}
+    for pid, s in src.items():
+        if kinds.get(pid) != "structure":
+            continue
+        sh = shifts.get(pid, (0.0, 0.0))
+        if abs(float(sh[0])) <= 1e-6 and abs(float(sh[1])) <= 1e-6:
+            continue
+        sh_t = (float(sh[0]), float(sh[1]))
+        if s.get("outline"):
+            outline_shifts[str(s["outline"])] = sh_t
+        for t in (s.get("shell") or {}).get("tiers") or []:
+            if isinstance(t, dict) and t.get("outline"):
+                outline_shifts[str(t["outline"])] = sh_t
 
     def need(name, passed, detail=""):
         if old:
@@ -398,11 +422,19 @@ def level(level_no, lay, src, kinds, shifts, lvl, ok, warn):
         for e in spec.get("ident") or []:
             if not isinstance(e, dict) or not text(e.get("id")):
                 continue
-            geom = _region(kinds[pid], spec, e, shifts.get(pid, (0, 0)), world)
+            geom = _region(kinds[pid], spec, e, shifts.get(pid, (0, 0)), world, outline_shifts=outline_shifts)
             row = {"key": f"{pid}/ident/-/{e['id']}", "owner": pid, "piece": kinds[pid]}
             row.update({k: e[k] for k in ("id", "what", "why", "refs", "compare", "by", "face", "geometry", "at", "size_m",
                                           "line", "width_m", "poly", "density", "h_m", "how") if k in e})
             row["region_m"] = _rings(geom)
+            if kinds[pid] == "area":
+                hit_sh = [
+                    outline_shifts[b.split(":", 1)[1]]
+                    for b in (e.get("by") or [])
+                    if isinstance(b, str) and b.startswith("structure:") and b.split(":", 1)[1] in outline_shifts
+                ]
+                if hit_sh:
+                    row["shifted_m"] = [round(hit_sh[0][0], 3), round(hit_sh[0][1], 3)]
             entries.append(row)
     # landmarks: each has entries, and its photos are official or confirmed
     marks = []
@@ -430,7 +462,10 @@ def level(level_no, lay, src, kinds, shifts, lvl, ok, warn):
             spec = src[r["owner"]]
             if r["piece"] == "area":
                 oid = next(b.split(":", 1)[1] for b in r["by"] if b.startswith("structure:"))
-                foot, i = world.by_id()[oid].geom, int(face)
+                osh = outline_shifts.get(oid, (0.0, 0.0))
+                g_oid = world.by_id()[oid].geom
+                foot = affinity.translate(g_oid, *osh) if (abs(osh[0]) > 1e-6 or abs(osh[1]) > 1e-6) else g_oid
+                i = int(face)
             else:
                 tid, _, k = str(face).rpartition("/")
                 oid = next(t["outline"] for t in spec["shell"].get("tiers", []) if t.get("id") == tid) if tid else spec["outline"]
@@ -877,6 +912,38 @@ def failed_rounds(rows, key, compare, entry: dict | None = None):
     return out
 
 
+def _spec_outline_shifts(spec: dict) -> dict[str, tuple[float, float]]:
+    """Extract `{outline: (dx, dy)}` for every shifted structure (main + tiers) in spec.json."""
+    out: dict[str, tuple[float, float]] = {}
+    for s in spec.get("structures") or []:
+        sh = s.get("shift_m")
+        if not (isinstance(sh, (list, tuple)) and len(sh) >= 2):
+            continue
+        dx, dy = float(sh[0]), float(sh[1])
+        if abs(dx) <= 1e-6 and abs(dy) <= 1e-6:
+            continue
+        d = s.get("data") or {}
+        if d.get("outline"):
+            out[str(d["outline"])] = (dx, dy)
+        for t in (d.get("shell") or {}).get("tiers") or []:
+            if isinstance(t, dict) and t.get("outline"):
+                out[str(t["outline"])] = (dx, dy)
+    return out
+
+
+def _entry_legacy_area_shift(e: dict, outline_shifts: dict[str, tuple[float, float]]) -> tuple[float, float]:
+    """Fallback shift for legacy ident.json area entries lacking `shifted_m` (without double-shifting)."""
+    if e.get("piece") != "area" or e.get("shifted_m") or not outline_shifts:
+        return (0.0, 0.0)
+    bys = [b for b in (e.get("by") or []) if isinstance(b, str)]
+    if not bys or not all(b.startswith("structure:") for b in bys):
+        return (0.0, 0.0)
+    found = {outline_shifts[b.split(":", 1)[1]] for b in bys if b.split(":", 1)[1] in outline_shifts}
+    if len(found) == 1:
+        return next(iter(found))
+    return (0.0, 0.0)
+
+
 def run_check(level_no, vmf, step):
     from verify import vmf_sha
     summary = load_summary(level_no)
@@ -887,6 +954,7 @@ def run_check(level_no, vmf, step):
     scope = [e for e in summary["entries"] if e.get("geometry") or not geometry_only]
     spec = rd(level_dir(level_no) / "spec.json")
     ox, oy = spec["layout"]["origin_m"]
+    outline_shifts = _spec_outline_shifts(spec)
     work = root() / "work" / f"L{level_no:02d}"
     done_p = work / "ident.done.json"
     done_rows = rd(done_p) if done_p.exists() else []
@@ -930,6 +998,9 @@ def run_check(level_no, vmf, step):
                 made = []
             if e.get("region_m"):
                 region = unary_union([Polygon([((x - ox) / U, (y - oy) / U) for x, y in ring]) for ring in e["region_m"]])
+                ldx, ldy = _entry_legacy_area_shift(e, outline_shifts)
+                if abs(ldx) > 1e-6 or abs(ldy) > 1e-6:
+                    region = affinity.translate(region, ldx / U, ldy / U)
             else:
                 region = None
                 problems.append("设计没给出位置（只有 how）：交设计线补位置")
@@ -1080,6 +1151,7 @@ def describe(level_no):
     gtypes = {g["id"]: g for g in dec("ground_types")}
     summary = load_summary(level_no) or {"entries": []}
     things = []  # (geometry in level metres, text, ident key or None)
+    outline_shifts = _spec_outline_shifts(spec)
     for a in spec["areas"]:
         d = a["data"]
         from groundz import polygon
@@ -1101,7 +1173,11 @@ def describe(level_no):
                 things.append((LineString([b["from"], b["to"]]), f"{b.get('h_m', '')} m 高的{(b.get('five') or {}).get('挡什么', '围挡')}", None))
         for g in d.get("structures", []):
             if g.get("grade") == "远景" and g.get("outline") in world.by_id():
-                things.append((world.by_id()[g["outline"]].geom, f"远处建筑，约 {g.get('height_m', '')} m 高：{g.get('look', '')}", None))
+                g_geom = world.by_id()[g["outline"]].geom
+                osh = outline_shifts.get(str(g["outline"]), (0.0, 0.0))
+                if abs(osh[0]) > 1e-6 or abs(osh[1]) > 1e-6:
+                    g_geom = affinity.translate(g_geom, *osh)
+                things.append((g_geom, f"远处建筑，约 {g.get('height_m', '')} m 高：{g.get('look', '')}", None))
         for at in d.get("atmosphere", []):
             if "area" in at.get("scope", []):
                 things.append((Polygon(d["area"]), f"整体氛围：{at.get('text', '')}", None))
@@ -1118,6 +1194,9 @@ def describe(level_no):
     for e in summary["entries"]:
         if e.get("region_m"):
             geom = unary_union([Polygon(r) for r in e["region_m"]])
+            ldx, ldy = _entry_legacy_area_shift(e, outline_shifts)
+            if abs(ldx) > 1e-6 or abs(ldy) > 1e-6:
+                geom = affinity.translate(geom, ldx, ldy)
             things.append((geom, f"{e.get('what', '')}", e["key"]))
     out = []
     for v in views:

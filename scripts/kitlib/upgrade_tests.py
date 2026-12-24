@@ -3640,6 +3640,7 @@ def test_u37_area_omitted_and_compressed_outdoor_saferoom() -> int:
         project.local.cache_clear()
         if hasattr(project.plan, "cache_clear"):
             project.plan.cache_clear()
+        geo.load.cache_clear()
         shutil.rmtree(tmp, ignore_errors=True)
     return bad[0]
 
@@ -3810,6 +3811,7 @@ def test_u38_footprint_shift_and_n4_ground_skybox() -> int:
         project.local.cache_clear()
         if hasattr(project.plan, "cache_clear"):
             project.plan.cache_clear()
+        geo.load.cache_clear()
         shutil.rmtree(tmp, ignore_errors=True)
     return bad[0]
 
@@ -3931,6 +3933,157 @@ def test_u39_blind_feature_text_boundaries() -> int:
     return bad[0]
 
 
+def test_u40_ident_area_structure_shift() -> int:
+    """KIT-U40 (P-kit-ident-area-structure-shift-20261224):
+    1) ident.level() shifts area ident entries referencing `by: structure:<outline>` by that structure's
+       layout shift_m and tags `shifted_m` (without affecting unshifted structures);
+    2) ident.run_check() applies fallback shift on legacy un-shifted ident.json (no `shifted_m`) so
+       compressed levels pass `kit ident` without forcing a `kit spec` rerun, and never double-shifts
+       entries that already carry `shifted_m`;
+    3) Anti-cheat: a VMF brush left at the un-shifted raw OSM position fails `kit ident`."""
+    import geo
+    import ident
+    import project
+    import selftest
+    from shapely.geometry import Polygon
+
+    bad = [0]
+    tmp, proj = selftest.fresh()
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        os.environ["KIT_PROJECT"] = str(proj)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        if hasattr(project.plan, "cache_clear"):
+            project.plan.cache_clear()
+
+        selftest.chain(proj)
+        ld = proj / "design" / "detail" / "L01"
+        lay = json.loads((ld / "layout.json").read_text(encoding="utf-8"))
+        world = geo.load()
+        b0 = lay["structures"][0]
+        a0 = lay["areas"][0]
+        b_spec = json.loads((proj / b0["file"]).read_text(encoding="utf-8"))
+        a_spec = json.loads((proj / a0["file"]).read_text(encoding="utf-8"))
+        oid = b_spec["outline"]
+        raw_bounds = world.by_id()[oid].geom.bounds
+        dx, dy = -36.5, 64.0
+
+        # Add an area ident entry referencing by: ["structure:<oid>"]
+        a_spec_mod = json.loads(json.dumps(a_spec))
+        a_spec_mod["ident"] = [{
+            "id": "k_area_bldg", "what": "平移楼外观", "why": "标志",
+            "refs": ["S0002"], "compare": ["颜色"], "geometry": False,
+            "by": [f"structure:{oid}"],
+        }]
+        b_spec_mod = json.loads(json.dumps(b_spec))
+        b_spec_mod["ident"] = [{
+            "id": "k_self_bldg", "what": "本楼外观", "why": "标志",
+            "refs": ["S0002"], "compare": ["颜色"], "geometry": False,
+            "by": ["shell"],
+        }]
+
+        # 1a) Unshifted level -> zero shift, no shifted_m tag
+        src_m = {b0["id"]: b_spec_mod, a0["id"]: a_spec_mod}
+        kinds_m = {b0["id"]: "structure", a0["id"]: "area"}
+        _, lvl_plan = project.plan_level(1)
+        body_unsh = ident.level(1, lay, src_m, kinds_m, {b0["id"]: (0.0, 0.0)}, lvl_plan, lambda *a: None, lambda *a: None)
+        ent_unsh = next(e for e in body_unsh["entries"] if e["id"] == "k_area_bldg")
+        unsh_b = Polygon(ent_unsh["region_m"][0]).bounds
+        _expect(bad, "KIT-U40：无 shift 关卡开放区 structure 要素保持原位且不写 shifted_m",
+                "shifted_m" not in ent_unsh and abs(unsh_b[0] - raw_bounds[0]) < 0.05 and abs(unsh_b[1] - raw_bounds[1]) < 0.05,
+                (ent_unsh.get("shifted_m"), unsh_b, raw_bounds))
+
+        # 1b) Shifted level -> area entry aligns with structure's own shifted ident and carries shifted_m
+        body_sh = ident.level(1, lay, src_m, kinds_m, {b0["id"]: (dx, dy)}, lvl_plan, lambda *a: None, lambda *a: None)
+        ent_area = next(e for e in body_sh["entries"] if e["id"] == "k_area_bldg")
+        ent_self = next(e for e in body_sh["entries"] if e["id"] == "k_self_bldg")
+        ab = Polygon(ent_area["region_m"][0]).bounds
+        sb = Polygon(ent_self["region_m"][0]).bounds
+        _expect(bad, "KIT-U40：ident.level 对开放区 by:structure:<outline> 叠加结构体 shift_m 并标 shifted_m，与楼体自身要素完全重合",
+                ent_area.get("shifted_m") == [dx, dy]
+                and all(abs(ab[i] - sb[i]) < 0.05 for i in range(4))
+                and abs(ab[0] - (raw_bounds[0] + dx)) < 0.05 and abs(ab[1] - (raw_bounds[1] + dy)) < 0.05,
+                (ent_area.get("shifted_m"), ab, sb))
+
+        # 2) run_check() fallback on legacy un-shifted ident.json + no double-shift on new ident.json + anti-cheat
+        sp_d = json.loads((ld / "spec.json").read_text(encoding="utf-8"))
+        for s in sp_d["structures"]:
+            if s["id"] == b0["id"]:
+                s["shift_m"] = [dx, dy]
+        (ld / "spec.json").write_text(json.dumps(sp_d, ensure_ascii=False), encoding="utf-8")
+        ox, oy = sp_d["layout"]["origin_m"]
+        (proj / "work" / "L01").mkdir(parents=True, exist_ok=True)
+        (proj / "work" / "L01" / "ident.done.json").write_text(json.dumps([
+            {"id": ent_area["key"], "done": True, "made_with": [{"material": "CUSTOM/WALL"}]},
+            {"id": ent_self["key"], "done": True, "made_with": [{"material": "CUSTOM/WALL"}]},
+        ], ensure_ascii=False), encoding="utf-8")
+        vmf_dummy = proj / "work" / "L01" / "u40.vmf"
+        vmf_dummy.write_text("world\n{\n}\n", encoding="utf-8")
+
+        # Brush placed at the SHIFTED Hammer position
+        sh_cx = ((ab[0] + ab[2]) / 2.0 - ox) / ident.U
+        sh_cy = ((ab[1] + ab[3]) / 2.0 - oy) / ident.U
+        raw_cx = ((raw_bounds[0] + raw_bounds[2]) / 2.0 - ox) / ident.U
+        raw_cy = ((raw_bounds[1] + raw_bounds[3]) / 2.0 - oy) / ident.U
+        brush_shifted = Polygon([(sh_cx - 32, sh_cy - 32), (sh_cx + 32, sh_cy - 32), (sh_cx + 32, sh_cy + 32), (sh_cx - 32, sh_cy + 32)])
+        brush_raw = Polygon([(raw_cx - 32, raw_cy - 32), (raw_cx + 32, raw_cy - 32), (raw_cx + 32, raw_cy + 32), (raw_cx - 32, raw_cy + 32)])
+
+        orig_vmf_c = ident._vmf_contents
+        try:
+            # 2a) Legacy ident.json (unshifted region_m, no shifted_m) + brush at shifted pos -> PASS
+            legacy_body = {
+                "level": 1,
+                "entries": [{**ent_unsh, "key": ent_area["key"]}, ent_self],
+                "landmarks": [],
+                "sha": "legacy_u40",
+            }
+            ident.write_summary(1, legacy_body)
+            ident._vmf_contents = lambda _p: {"brushes": [({"custom/wall"}, brush_shifted, 0.0, 128.0)], "props": [], "entities": []}
+            rc_leg = ident.run_check(1, vmf_dummy, "G5")
+            _expect(bad, "KIT-U40：run_check 对旧未平移 ident.json 自动兜底平移，平移后位置笔刷直接通过 kit ident", rc_leg == 0, rc_leg)
+
+            # 2b) New ident.json (already shifted with shifted_m) + brush at shifted pos -> PASS (no double-shift!)
+            ident.write_summary(1, body_sh)
+            rc_new = ident.run_check(1, vmf_dummy, "G5")
+            _expect(bad, "KIT-U40：run_check 对已标 shifted_m 的新 ident.json 绝不二次平移，正常通过", rc_new == 0, rc_new)
+
+            # 2c) Anti-cheat: brush placed at un-shifted raw OSM pos -> MUST FAIL
+            ident._vmf_contents = lambda _p: {"brushes": [({"custom/wall"}, brush_raw, 0.0, 128.0)], "props": [], "entities": []}
+            rc_bad = ident.run_check(1, vmf_dummy, "G5")
+            _expect(bad, "KIT-U40 防放水：笔刷留在未平移原位时 kit ident 严格拦下", rc_bad != 0, rc_bad)
+        finally:
+            ident._vmf_contents = orig_vmf_c
+
+        # 3) ident.describe() exercises outline_shifts in describe() (including distant area.structures)
+        sp_desc = json.loads((ld / "spec.json").read_text(encoding="utf-8"))
+        if sp_desc.get("areas") and sp_desc["areas"][0].get("data"):
+            sp_desc["areas"][0]["data"].setdefault("structures", []).append({
+                "outline": oid, "grade": "远景", "height_m": 15, "look": "浅色教学楼",
+            })
+            (ld / "spec.json").write_text(json.dumps(sp_desc, ensure_ascii=False), encoding="utf-8")
+        (ld / "preview.json").write_text(json.dumps({
+            "views": [{"id": "v1", "at": [ab[0] - 5.0, ab[1] - 5.0], "yaw_deg": 45.0, "fov_deg": 90.0, "photo": "S0002"}]
+        }, ensure_ascii=False), encoding="utf-8")
+        desc_rc = ident.describe(1)
+        desc_p = ld / "preview" / "prompts.json"
+        _expect(bad, "KIT-U40：ident.describe() 正常执行并写出 preview/prompts.json（含 outline_shifts 远景与要素平移）",
+                desc_rc == 0 and desc_p.is_file(), (desc_rc, desc_p.is_file()))
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        if hasattr(project.plan, "cache_clear"):
+            project.plan.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -3946,4 +4099,4 @@ def run() -> int:
             + test_u33_role_rules_and_round2_advisor() + test_u34_bsp_props_entity_whitelist()
             + test_u35_shallow_pose_waived_plan_and_feature_boundary() + test_u36_accept_morphemes_rubric_and_oob_gates()
             + test_u37_area_omitted_and_compressed_outdoor_saferoom() + test_u38_footprint_shift_and_n4_ground_skybox()
-            + test_u39_blind_feature_text_boundaries())
+            + test_u39_blind_feature_text_boundaries() + test_u40_ident_area_structure_shift())
