@@ -4194,6 +4194,125 @@ def test_u41_owner_strict_water_samples_and_band_rings() -> int:
     return bad[0]
 
 
+def test_u42_elevated_ground_and_broad_plaza_band() -> int:
+    """KIT-U42 (P-kit-elevated-ground-and-plaza-band-20261224):
+    1) Elevated ground (elev_m > area_min_elev + 0.6) claims its own solid support side faces up to elev_m + 0.6,
+       while unregistered walls rising above the deck or on flat ground STILL return None (N1 anti-cheat);
+    2) Broad open plaza/lawn (>=2000 m^2, inscribed diameter >=40 m, with material) defers 0-25 m ONLY when
+       the 25-60 m band has real enclosing buildings/tree_lines; narrow streets and unenclosed plazas still fail."""
+    import numpy as np
+    import scenery
+    import vdesign
+    import verify
+    from shapely.geometry import LineString, Polygon
+    from shapely.prepared import prep
+
+    bad = [0]
+    U_s = scenery.U
+
+    # 1) Elevated steps / deck support side face ownership & anti-cheat
+    spec_el = {
+        "layout": {"origin_m": [0.0, 0.0]},
+        "structures": [],
+        "areas": [{
+            "id": "a_steps",
+            "data": {
+                "area": [[0, 0], [40, 0], [40, 40], [0, 40]],
+                "elev_m": 0.15,
+                "ground": [
+                    {"id": "g_low", "surface": "paving", "material": "custom/paving", "elev_m": 0.15,
+                     "polys": [[[0, 0], [20, 0], [20, 40], [0, 40]]]},
+                    {"id": "g_deck", "surface": "paving", "material": "custom/paving", "elev_m": 4.95,
+                     "polys": [[[20, 0], [40, 0], [40, 40], [20, 40]]]},
+                ],
+            },
+        }],
+    }
+    ds_el = vdesign.Design(spec_el, [])
+    reg_el = scenery.registry(ds_el)
+    r_low = next(r for r in reg_el if r["id"] == "ground:g_low")
+    r_deck = next(r for r in reg_el if r["id"] == "ground:g_deck")
+    _expect(bad, "KIT-U42：仅高出基准地面 >0.6 m 的高台标 is_elevated=True 并记录 support_z0，平地保持 False",
+            (not r_low["is_elevated"]) and r_deck["is_elevated"] and r_deck["support_z0"] <= 0.0, (r_low, r_deck))
+
+    # Build 3 vertical world faces:
+    # f0: solid support side wall of g_deck from z=0.15..4.95 m -> MUST belong to ground:g_deck
+    # f1: unregistered tall wall ON TOP of g_deck from z=4.95..8.0 m -> MUST return None (N1 anti-cheat!)
+    # f2: unregistered tall fence ON FLAT g_low from z=0.15..3.0 m -> MUST return None (N1 anti-cheat!)
+    ctrs = np.array([
+        [20.2 * U_s, 20.0 * U_s, 2.5 * U_s],
+        [25.0 * U_s, 20.0 * U_s, 6.5 * U_s],
+        [10.0 * U_s, 20.0 * U_s, 1.6 * U_s],
+    ])
+    los = np.array([
+        [20.2 * U_s, 18.0 * U_s, 0.15 * U_s],
+        [25.0 * U_s, 18.0 * U_s, 4.95 * U_s],
+        [10.0 * U_s, 18.0 * U_s, 0.15 * U_s],
+    ])
+    his = np.array([
+        [20.2 * U_s, 22.0 * U_s, 4.95 * U_s],
+        [25.0 * U_s, 22.0 * U_s, 8.0 * U_s],
+        [10.0 * U_s, 22.0 * U_s, 3.0 * U_s],
+    ])
+    tris_el = type("TrisEl", (), {
+        "obj": [None, None, None],
+        "ctr": ctrs, "lo": los, "hi": his,
+        "vert": np.array([True, True, True]),
+        "kind": ["face", "face", "face"],
+    })()
+    own_side = scenery._owner_at(tris_el, reg_el, 0)
+    own_above = scenery._owner_at(tris_el, reg_el, 1)
+    own_flat = scenery._owner_at(tris_el, reg_el, 2)
+    _expect(bad, "KIT-U42：高台支撑侧壁归属抬高地面，高出台面的违建挡墙与平地未登记围挡仍返回 None（零放水）",
+            (own_side or {}).get("id") == "ground:g_deck" and own_above is None and own_flat is None,
+            (own_side, own_above, own_flat))
+
+    # 2) Broad open plaza 0-25 m rule + anti-cheat (narrow street & unenclosed plaza)
+    dec_b = {
+        "scene_depth_bands_m": [25, 60, 120, 150],
+        "scene_segment_min_deg": 3,
+        "scene_near_band_min_deg": 10,
+        "scene_near_band_min_h_m": 3.0,
+    }
+    p_plaza = Polygon([(-35, -35), (35, -35), (35, 35), (-35, 35)])  # 70x70 = 4900 m^2, inscribed diam = 70 m
+    p_bldg_ring1 = Polygon([(36, -30), (65, -30), (65, 30), (36, 30)])  # in 25..60 m
+    p_bldg_ring2 = Polygon([(70, -40), (110, -40), (110, 40), (70, 40)])  # in 60..120 m
+    p_bldg_ring3 = Polygon([(125, -40), (145, -40), (145, 40), (125, 40)])  # in 120..150 m
+    reg_plaza_ok = [
+        {"id": "ground:plaza", "kind": "ground", "area_id": "plaza_a", "surface": "paved", "material": "custom/plaza",
+         "poly": p_plaza, "pb": prep(p_plaza.buffer(0.6)), "area": p_plaza.area, "z0": -0.5, "z1": 3.0},
+        {"id": "structure:b1", "kind": "structure", "type": "building", "poly": p_bldg_ring1, "z0": 0.0, "z1": 16.0},
+        {"id": "structure:b2", "kind": "structure", "type": "building", "poly": p_bldg_ring2, "z0": 0.0, "z1": 16.0},
+        {"id": "structure:b3", "kind": "structure", "type": "building", "poly": p_bldg_ring3, "z0": 0.0, "z1": 16.0},
+    ]
+    rep_ok = verify.Report()
+    scenery._bands(None, rep_ok, reg_plaza_ok, [[0.0, 0.0, 64.0]], [], LineString([(0, 0), (10, 0)]), dec_b)
+    _expect(bad, "KIT-U42：宽大开阔广场（>=2000m², 内切径>=40m）且 25–60m 已围合时放行 0–25m 首段",
+            not [f for f in rep_ok.findings if f["check"] == "N2"], rep_ok.findings)
+
+    # Anti-cheat A: Same 70x70 plaza, but NO 25-60 m enclosure -> MUST fail BOTH 0-25 m and 25-60 m
+    reg_plaza_empty = [r for r in reg_plaza_ok if r["id"] != "structure:b1"]
+    rep_emp = verify.Report()
+    scenery._bands(None, rep_emp, reg_plaza_empty, [[0.0, 0.0, 64.0]], [], LineString([(0, 0), (10, 0)]), dec_b)
+    emp_msgs = [f["what"] for f in rep_emp.findings if f["check"] == "N2"]
+    _expect(bad, "KIT-U42 防放水：四周无 25–60 m 围合的空广场绝不豁免 0–25 m",
+            any("0–25 m" in m for m in emp_msgs) and any("25–60 m" in m for m in emp_msgs), emp_msgs)
+
+    # Anti-cheat B: Long narrow street (24 m wide x 150 m long = 3600 m^2, inscribed diam 24 m < 40 m) -> MUST fail 0-25 m
+    p_street = Polygon([(-75, -12), (75, -12), (75, 12), (-75, 12)])
+    reg_street = [
+        {"id": "ground:street", "kind": "ground", "area_id": "st_a", "surface": "paved", "material": "custom/road",
+         "poly": p_street, "pb": prep(p_street.buffer(0.6)), "area": p_street.area, "z0": -0.5, "z1": 3.0},
+        *reg_plaza_ok[1:],
+    ]
+    rep_st = verify.Report()
+    scenery._bands(None, rep_st, reg_street, [[0.0, 0.0, 64.0]], [], LineString([(0, 0), (10, 0)]), dec_b)
+    st_msgs = [f["what"] for f in rep_st.findings if f["check"] == "N2"]
+    _expect(bad, "KIT-U42 防放水：面积虽大但宽度不足 40 m 的狭长街道不按大广场豁免，照报 0–25 m",
+            any("0–25 m" in m for m in st_msgs), st_msgs)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -4210,4 +4329,4 @@ def run() -> int:
             + test_u35_shallow_pose_waived_plan_and_feature_boundary() + test_u36_accept_morphemes_rubric_and_oob_gates()
             + test_u37_area_omitted_and_compressed_outdoor_saferoom() + test_u38_footprint_shift_and_n4_ground_skybox()
             + test_u39_blind_feature_text_boundaries() + test_u40_ident_area_structure_shift()
-            + test_u41_owner_strict_water_samples_and_band_rings())
+            + test_u41_owner_strict_water_samples_and_band_rings() + test_u42_elevated_ground_and_broad_plaza_band())

@@ -1241,15 +1241,24 @@ def _registry_design(design):
                             "boundary_kind": sc.get("boundary_kind"), "material": sc.get("material"),
                             "group_tol": sc.get("group_tol"),
                             "declared_h": height_of(sc) or None, "declared_area": p.area})
+        area_grounds = []
         for g in data.get("ground") or []:
             p = ground_polys(g)
-            if p.is_empty:
+            if p is None or p.is_empty:
                 continue
+            area_grounds.append((g, p, float(g.get("elev_m") or 0.0), canon_surface(g.get("surface"))))
+        non_water_z = [z for _, _, z, sf in area_grounds if sf != "water"]
+        area_min_elev = min(non_water_z) if non_water_z else (min(z for _, _, z, _ in area_grounds) if area_grounds else 0.0)
+        for g, p, z, sf in area_grounds:
             # 地面的高度带要有界：不然广场中间一个灰盒子会被算成“地面”，N6 的材质对账也永远对不上。
-            z = float(g.get("elev_m") or 0)
+            # KIT-U42：仅对明显高于本开放区基准地面（> area_min_elev + 0.6 m）的高台/立体台阶记录支撑底标高，
+            # 供 _owner_at 回退认领台面以下实心支撑侧壁（平地地面与高出台面的违建挡墙绝不放行）。
+            is_elevated = (sf != "water" and z > area_min_elev + 0.6)
+            support_z0 = min(z - 0.5, area_min_elev - 0.5) if is_elevated else (z - 0.5)
             out.append({"id": f"ground:{g.get('id')}", "kind": "ground", "poly": p, "z0": z - 0.5, "z1": z + 3.0,
+                        "elev_m": z, "is_elevated": is_elevated, "support_z0": support_z0,
                         "area_id": aid,
-                        "surface": canon_surface(g.get("surface")), "material": g.get("material"), "detail": g.get("detail"),
+                        "surface": sf, "material": g.get("material"), "detail": g.get("detail"),
                         "declared_area": p.area})
         area_elev = float(data.get("elev_m") or 0.0)
         for fx in data.get("fixtures") or []:
@@ -1539,6 +1548,22 @@ def _owner_at(tris, reg, j):
     is_tall_vert = bool(tris.vert[j]) and (tris.hi[j, 2] - tris.lo[j, 2]) / U > 0.6
     is_main_face = (tris.kind[j] == "face")
     o = owner(reg, c[0], c[1], c[2], for_face=is_main_face, exclude_ground=is_tall_vert, exclude_skybox=is_main_face)
+    if o is None and is_main_face and is_tall_vert:
+        # KIT-U42：仅在排除楼/景物/构件后无命中时，允许回退认领已登记抬高台基/立体台阶（is_elevated=True）
+        # 的台面以下实心支撑侧壁；严格限定面顶 face_hi_z <= elev_m + 0.6（高出台面的违建挡墙仍返回 None 报 N1）。
+        face_lo_z = float(tris.lo[j, 2]) / U
+        face_hi_z = float(tris.hi[j, 2]) / U
+        pt = Point(float(c[0]), float(c[1]))
+        elev_hits = [
+            r for r in reg
+            if r["kind"] == "ground" and r.get("is_elevated") and r.get("pb") is not None
+            and r.get("support_z0", r["z0"]) - 0.6 <= face_lo_z
+            and face_hi_z <= float(r.get("elev_m", r["z0"] + 0.5)) + 0.6
+            and r["pb"].contains(pt)
+        ]
+        if elev_hits:
+            strict_e = [r for r in elev_hits if r["poly"].distance(pt) <= 1e-3]
+            o = min(strict_e or elev_hits, key=lambda r: r["area"])
     return o
 
 
@@ -1669,9 +1694,12 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
             """Probe 0° eye-level first, then 3° and 6° within EL_BAND=(0°,20°) when 0° misses
             through tree-trunk gaps or hits a low foreground prop/fixture base."""
             last = (float("inf"), None, None, "")
+            hit_elev_ground = False
             for ptch in (0.0, 3.0, 6.0):
                 rd, rkind, ro, rmat = _real_ray(deg, use_inner=use_inner, pitch_deg=ptch)
                 last = (rd, rkind, ro, rmat)
+                if rkind == "face" and ro is not None and ro["kind"] == "ground" and ro.get("is_elevated"):
+                    hit_elev_ground = True
                 if rkind in ("face", "model", "skybox", "skybox_deferred") and ro is not None:
                     if not for_sector:
                         return rd, rkind, ro, rmat
@@ -1681,6 +1709,14 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                         # otherwise keep probing 3°/6° above it to verify the tall building/tree behind.
                         if ro["kind"] == "fixture" and rkind == "face" and ptch == 0.0:
                             continue
+                        return rd, rkind, ro, rmat
+            # KIT-U42：仅当 0°/3°/6° 被已登记抬高台基/立体台阶侧壁挡住时，在 EL_BAND=(0°, 20°) 内补探 10°/15° 越台基验证后方真实高物。
+            if for_sector and hit_elev_ground:
+                for ptch in (10.0, 15.0):
+                    rd, rkind, ro, rmat = _real_ray(deg, use_inner=use_inner, pitch_deg=ptch)
+                    last = (rd, rkind, ro, rmat)
+                    if rkind in ("face", "model", "skybox", "skybox_deferred") and ro is not None \
+                            and ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
                         return rd, rkind, ro, rmat
             return last
 
@@ -1805,10 +1841,26 @@ def _bands(c, rep, reg, pts, vista, route, dec):
     near_min = float(val(dec, "scene_near_band_min_deg"))
     near_h = float(val(dec, "scene_near_band_min_h_m"))
     objs = [r for r in reg if r["kind"] in ("structure", "scenery") and not r["poly"].is_empty and (r["z1"] - r["z0"]) >= near_h]
+    # KIT-U42：识别真宽大开阔广场/草坪（单开放区合法带材质非水连通地面面积 >= 2000 m² 且最大内切圆直径 >= 40 m）。
+    # 狭长街道/普通院落无法容下直径 40 m 内切圆，绝不触发；且广场点仅在 25–60 m 第二环带已有合法围合时放行 0–25 m 首段。
+    broad_plazas = []
+    by_area_g: dict[str, list] = {}
+    for r in reg:
+        if r["kind"] == "ground" and r.get("material") and r.get("surface") != "water" and not r["poly"].is_empty:
+            by_area_g.setdefault(str(r.get("area_id") or ""), []).append(r["poly"])
+    min_plaza_r = max(15.0, float(bands[0]) * 0.8) if bands else 20.0
+    for gpolys in by_area_g.values():
+        gu = unary_union(gpolys)
+        comps = list(gu.geoms) if hasattr(gu, "geoms") else [gu]
+        for comp in comps:
+            if comp.geom_type == "Polygon" and comp.area >= 2000.0 and not comp.buffer(-min_plaza_r).is_empty:
+                broad_plazas.append(comp)
+    broad_plaza_union = unary_union(broad_plazas) if broad_plazas else None
     bad = []
     for p in _pick(pts, 200):
         q = Point(p[0] / U, p[1] / U)
         rings = [q.buffer(far, quad_segs=16) for far in bands]
+        band_hit_ok = []
         for k, far in enumerate(bands):
             near = 0.0 if k == 0 else bands[k - 1]
             ring = rings[0] if k == 0 else rings[k].difference(rings[k - 1])
@@ -1842,8 +1894,14 @@ def _bands(c, rep, reg, pts, vista, route, dec):
                 elif deg < seg_min:
                     continue
                 hits.append(o["id"])
-            if hits:
+            band_hit_ok.append(bool(hits))
+        in_broad_plaza = broad_plaza_union is not None and broad_plaza_union.contains(q)
+        for k, far in enumerate(bands):
+            if band_hit_ok[k]:
                 continue
+            if k == 0 and in_broad_plaza and len(band_hit_ok) > 1 and band_hit_ok[1]:
+                continue
+            near = 0.0 if k == 0 else bands[k - 1]
             # 这一整圈环带一件登记的高物体都没有：开阔声明有总量上限，撑不住整圈，所以不豁免
             bad.append((q, near, far))
     for q, near, far in bad:
