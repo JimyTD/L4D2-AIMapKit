@@ -140,6 +140,7 @@ def poses(design) -> dict:
     1 m inside a door of the space (a door to a route space first), eye height 64 u, looking at the space's
     representative point, level, fov 90. A space with no door: its representative point, looking along the long
     side of its bounding rectangle."""
+    from shapely.geometry import Point
     route = {}
     for sid, st in design.structs.items():
         path = (st["data"].get("route") or {}).get("path") or []
@@ -171,7 +172,30 @@ def poses(design) -> dict:
                 n /= ln
                 if n @ (np.array([cx, cy]) - m) < 0:
                     n = -n
-                cand = (rank, str(dr.get("id")), m + n * U)
+                # KIT-U35: adaptive entry depth so shallow rooms (depth < 2 m) never overshoot representative_point
+                # and flip the camera 180° back toward the doorway.
+                d_c = float(n @ (np.array([cx, cy]) - m))
+                step = min(U, max(0.25 * U, 0.35 * d_c)) if d_c > 1e-3 else 0.25 * U
+                if d_c > 1e-3 and step >= d_c - 1.0:
+                    step = max(0.1 * U, 0.35 * d_c)
+                pt_cam = m + n * step
+                if not poly.contains(Point(float(pt_cam[0]), float(pt_cam[1]))):
+                    found = None
+                    for frac in (0.75, 0.5, 0.35, 0.25, 0.15):
+                        cp = m + n * (step * frac)
+                        if poly.contains(Point(float(cp[0]), float(cp[1]))):
+                            found = cp
+                            break
+                    if found is None:
+                        vec_mc = np.array([cx, cy]) - m
+                        for frac in (0.35, 0.25, 0.5, 0.15):
+                            cp = m + vec_mc * frac
+                            if poly.contains(Point(float(cp[0]), float(cp[1]))):
+                                found = cp
+                                break
+                    if found is not None:
+                        pt_cam = found
+                cand = (rank, str(dr.get("id")), pt_cam)
                 if best is None or cand[:2] < best[:2]:
                     best = cand
         if best is not None:
@@ -613,13 +637,27 @@ def _room_feature_views(fviews, key: str) -> list[dict]:
 
 
 def _round_entry_image(round_out: Path, pl: dict, lay_group: dict) -> Path | None:
-    """Locate the encoded entry PNG for a room in a previous round (either in handed/img or reused/)."""
+    """Locate the encoded entry PNG for a room in a previous round (handed/img, reused/, or waived/)."""
     reused = (pl.get("reused_rooms") or {}).get(lay_group["key"])
     if isinstance(reused, dict) and reused.get("entry_png"):
         p = round_out / reused["entry_png"]
         return p if p.is_file() else None
+    waived = (pl.get("waived_rooms") or {}).get(lay_group["key"])
+    if isinstance(waived, dict) and waived.get("entry_png"):
+        p = round_out / waived["entry_png"]
+        return p if p.is_file() else None
     p = round_out / "handed" / "img" / lay_group["image"]
     return p if p.is_file() else None
+
+
+def _group_entry_path(round_out: Path, pl: dict, lay_group: dict) -> Path:
+    reused = (pl.get("reused_rooms") or {}).get(lay_group["key"])
+    if isinstance(reused, dict) and reused.get("entry_png"):
+        return round_out / reused["entry_png"]
+    waived = (pl.get("waived_rooms") or {}).get(lay_group["key"])
+    if isinstance(waived, dict) and waived.get("entry_png"):
+        return round_out / waived["entry_png"]
+    return round_out / "handed" / "img" / lay_group["image"]
 
 
 def _verify_round_raw_integrity(level: int, round_name: str, design, _seen=None) -> dict | None:
@@ -660,16 +698,23 @@ def _verify_round_raw_integrity(level: int, round_name: str, design, _seen=None)
         rp = out / rf
         if not rp.is_file() or _sha(rp) != want_h:
             return None
+    waived_files = pl.get("waived_files") or {}
+    for wf, want_h in waived_files.items():
+        wp = out / wf
+        if not wp.is_file() or _sha(wp) != want_h:
+            return None
     reused_map = pl.get("reused_rooms") or {}
+    waived_map = pl.get("waived_rooms") or {}
     frozen_proj = pl.get("frozen_projection") if isinstance(pl.get("frozen_projection"), dict) else None
     frozen_req = set(pl.get("frozen_required") or []) if isinstance(pl.get("frozen_required"), list) else None
     try:
         lay = layout(design, pl["seed"], schema=schema,
-                     image_for=lambda g: (out / reused_map[g["key"]]["entry_png"]) if g["key"] in reused_map else (handed / "img" / g["image"]),
+                     image_for=lambda g: _group_entry_path(out, pl, g),
                      projection=frozen_proj)
     except Exception:
         return None
-    pending_keys = [g["key"] for g in lay["groups"] if g["key"] is not None and g["key"] not in reused_map]
+    pending_keys = [g["key"] for g in lay["groups"]
+                    if g["key"] is not None and g["key"] not in reused_map and g["key"] not in waived_map]
     rooms_eval = {}
     raw_by_key = {}
     origin_by_key = {}
@@ -706,6 +751,19 @@ def _verify_round_raw_integrity(level: int, round_name: str, design, _seen=None)
         sr = src_info["rooms"][k]
         if not sr["ok"]:
             return None
+        rooms_eval[k] = dict(sr["room"])
+        raw_by_key[k] = sr["raw_answer"]
+        origin_by_key[k] = (sr["origin_round"], sr["origin_group"])
+    for k, rec in waived_map.items():
+        src_rnd = rec.get("from_round")
+        if not src_rnd:
+            return None
+        if src_rnd not in cache_prev:
+            cache_prev[src_rnd] = _verify_round_raw_integrity(level, src_rnd, design, seen)
+        src_info = cache_prev[src_rnd]
+        if src_info is None or k not in src_info["rooms"]:
+            return None
+        sr = src_info["rooms"][k]
         rooms_eval[k] = dict(sr["room"])
         raw_by_key[k] = sr["raw_answer"]
         origin_by_key[k] = (sr["origin_round"], sr["origin_group"])
@@ -846,11 +904,15 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
         # KIT-U29: per-room incremental reuse & anti-idle gate against the last collected round
         import ident as ident_mod
         prev_info = _load_previous_round_info(level, design)
+        waivers = load_waivers(level)
         cur_fviews = _feature_records(cams, pictures) if cams else []
         reused_rooms = {}
         reused_files = {}
+        waived_rooms = {}
+        waived_files = {}
         unchanged_failed = []
         reused_dir = out / "reused"
+        waived_dir = out / "waived"
         if prev_info is not None:
             for g in lay["groups"]:
                 if g["key"] is None:
@@ -884,11 +946,36 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
                         "mean_abs": round(mabs, 3),
                     }
                 elif (not pr["ok"]) and same_img and same_design and same_pose and same_fv and cur_tr == pr.get("text_rays", 0):
-                    unchanged_failed.append(f"{k}（变更像素 {ratio:.2%}，均差 {mabs:.2f}/255）")
+                    wv = waivers.get(k)
+                    waived_ok = False
+                    if wv is not None and cur_tr == 0:
+                        fail_cnt = len(room_failed_rounds(level, k, cur_dsha))
+                        ok_w, wmode, _werr = check_waiver(k, wv, pr["room"], fail_cnt)
+                        if ok_w:
+                            waived_ok = True
+                            waived_dir.mkdir(parents=True, exist_ok=True)
+                            dst_w = waived_dir / g["image"]
+                            dst_w.write_bytes(cur_png.read_bytes())
+                            rel_w = f"waived/{g['image']}"
+                            waived_files[rel_w] = _sha(dst_w)
+                            waived_rooms[k] = {
+                                "from_round": pr["origin_round"],
+                                "from_group": pr["origin_group"],
+                                "mode": wmode,
+                                "room_design_sha": cur_dsha,
+                                "entry_png": rel_w,
+                                "entry_png_sha256": waived_files[rel_w],
+                                "diff_ratio": round(ratio, 5),
+                                "mean_abs": round(mabs, 3),
+                            }
+                    if not waived_ok:
+                        unchanged_failed.append(f"{k}（变更像素 {ratio:.2%}，均差 {mabs:.2f}/255）")
         if unchanged_failed:
             shutil.rmtree(reused_dir, ignore_errors=True)
+            shutil.rmtree(waived_dir, ignore_errors=True)
             raise KitError("以下上轮盲审未通过的房间进门图无实质变化，禁止空转重审（请先真改画面重渲）：\n- " + "\n- ".join(unchanged_failed[:30]))
-        pending_keys = {g["key"] for g in lay["groups"] if g["key"] is not None and g["key"] not in reused_rooms}
+        pending_keys = {g["key"] for g in lay["groups"]
+                        if g["key"] is not None and g["key"] not in reused_rooms and g["key"] not in waived_rooms}
         photos_bad = []
         for g in lay["groups"]:
             if g["key"] is None:
@@ -907,6 +994,12 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
                                       "text_rays": text_rays(want[src_key], text, occ)}
                 if cams:
                     shots_rec[src_key]["entry_png_sha256"] = reused_rooms[src_key]["entry_png_sha256"]
+                continue
+            if src_key in waived_rooms:
+                shots_rec[src_key] = {"pose": submitted[src_key] if cams else want[src_key],
+                                      "source_sha256": _sha(got[src_key]),
+                                      "text_rays": text_rays(want[src_key], text, occ),
+                                      "entry_png_sha256": waived_rooms[src_key]["entry_png_sha256"]}
                 continue
             dst_img = handed / "img" / g["image"]
             dst_img.parent.mkdir(parents=True, exist_ok=True)
@@ -961,12 +1054,15 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
                            "shots": shots_rec,
                            **({'feature_views': _feature_records(cams, pictures)} if cams else {}),
                            **({"reused_rooms": reused_rooms, "reused_files": reused_files} if reused_rooms else {}),
+                           **({"waived_rooms": waived_rooms, "waived_files": waived_files} if waived_rooms else {}),
                            "handed": {f: _sha(handed / f) for f in files if f != "answers.json"}})
     if not pending_keys:
-        print(f"本轮全部 {len(reused_rooms)} 间已复用上轮通过答案（0 间需重审），已自动写出 answers.json；直接跑 kit blind collect {level} --round {round_name} 收卷")
+        w_msg = f"、合法豁免跳过 {len(waived_rooms)} 间" if waived_rooms else ""
+        print(f"本轮已复用上轮通过 {len(reused_rooms)} 间{w_msg}（0 间需重审），已自动写出 answers.json；直接跑 kit blind collect {level} --round {round_name} 收卷")
     else:
         re_msg = f"，复用上轮已过 {len(reused_rooms)} 间" if reused_rooms else ""
-        print(f"出题 {len(task['groups'])} 组（待审 {len(pending_keys)} 间，含 canary {len(lay['canary']) if isinstance(lay['canary'], list) else 0} 组{re_msg}）：{rel(handed)}")
+        w_msg = f"，豁免跳过 {len(waived_rooms)} 间" if waived_rooms else ""
+        print(f"出题 {len(task['groups'])} 组（待审 {len(pending_keys)} 间，含 canary {len(lay['canary']) if isinstance(lay['canary'], list) else 0} 组{re_msg}{w_msg}）：{rel(handed)}")
         print("只把 handed/ 交给看不到设计的主模型档子 agent；答案存成 handed/answers.json，再跑 kit blind collect")
     return 0
 
@@ -1083,8 +1179,9 @@ def _verify_features(level, round_name, design, visual, md, pl, handed, want, pr
     groups = lay['groups']
     out = handed.parent
     reused_map = pl.get("reused_rooms") or {}
+    waived_map = pl.get("waived_rooms") or {}
     sizes = {
-        g['key']: _image_size((out / reused_map[g['key']]['entry_png']) if g['key'] in reused_map else (handed/'img'/g['image']))
+        g['key']: _image_size(_group_entry_path(out, pl, g))
         for g in groups if g['key'] is not None
     }
     if md is None:
@@ -1096,7 +1193,7 @@ def _verify_features(level, round_name, design, visual, md, pl, handed, want, pr
         raise KitError('补图记录的地图、目标、机位或像素与当前重算不符')
     expected = {'round': round_name, 'instructions': _round_prompt(pl['schema']) + FEATURE_PROMPT, 'groups': []}
     allowed = {'task.json', 'answers.json'}
-    pending_keys = {g['key'] for g in groups if g['key'] is not None and g['key'] not in reused_map}
+    pending_keys = {g['key'] for g in groups if g['key'] is not None and g['key'] not in reused_map and g['key'] not in waived_map}
     for g in groups:
         if g['key'] is None and pl['schema'] == SCHEMA_PLAN:
             if not pending_keys:
@@ -1104,7 +1201,7 @@ def _verify_features(level, round_name, design, visual, md, pl, handed, want, pr
             expected['groups'].append(_canary_task(g))
             allowed.update('img/' + name for name in lay['canary_images'])
             continue
-        if g['key'] in reused_map:
+        if g['key'] in reused_map or g['key'] in waived_map:
             continue
         group = {'group': g['group'], 'image': 'img/'+g['image'], 'questions': []}
         allowed.add(group['image'])
@@ -1177,16 +1274,25 @@ def evaluate(level: int, round_name: str, design, visual, md=None) -> dict:
             problems.append(f"{rf} 不见了")
         elif _sha(rp) != want_h:
             problems.append(f"{rf} 出题后被改过")
+    waived_map = pl.get("waived_rooms") or {}
+    waived_files = pl.get("waived_files") or {}
+    for wf, want_h in waived_files.items():
+        wp = out / wf
+        if not wp.is_file():
+            problems.append(f"{wf} 不见了")
+        elif _sha(wp) != want_h:
+            problems.append(f"{wf} 出题后被改过")
     lay = None
     pending_keys = set()
     if not (stale or problems) and schema == SCHEMA_PLAN:
         from PIL import Image
         try:
             lay = layout(design, pl["seed"], schema=schema,
-                         image_for=lambda g: (out / reused_map[g["key"]]["entry_png"]) if g["key"] in reused_map else (handed / "img" / g["image"]))
+                         image_for=lambda g: _group_entry_path(out, pl, g))
             if lay["canary"] == "unavailable":
                 raise KitError("当轮进门图找不到合格画面对：不可判")
-            pending_keys = {g["key"] for g in lay["groups"] if g["key"] is not None and g["key"] not in reused_map}
+            pending_keys = {g["key"] for g in lay["groups"]
+                            if g["key"] is not None and g["key"] not in reused_map and g["key"] not in waived_map}
             if pending_keys:
                 g = next(g for g in lay["groups"] if g["key"] is None)
                 task = rd(handed / "task.json")
@@ -1230,11 +1336,12 @@ def evaluate(level: int, round_name: str, design, visual, md=None) -> dict:
     if schema == SCHEMA_PLAN and lay is None:
         return {"problems": problems, "stale": stale, "rooms": {}, "plan": pl}
     rooms = {}
-    if reused_map:
+    if reused_map or waived_map:
         import ident as ident_mod
         if lay is None:
             lay = layout(design, pl["seed"])
-            pending_keys = {g["key"] for g in lay["groups"] if g["key"] is not None and g["key"] not in reused_map}
+            pending_keys = {g["key"] for g in lay["groups"]
+                            if g["key"] is not None and g["key"] not in reused_map and g["key"] not in waived_map}
         if pending_keys:
             sub_groups = [g for g in lay["groups"] if g["key"] is None or g["key"] in pending_keys]
             sub_lay = {**lay, "groups": sub_groups}
@@ -1282,6 +1389,42 @@ def evaluate(level: int, round_name: str, design, visual, md=None) -> dict:
                 problems.append(f"复用房间 {rk} 当前重渲图与 {src_rnd} 差异过大（变更像素 {ratio:.2%}、均差 {mabs:.2f}/255），须重新盲审")
                 continue
             rooms[rk] = dict(sr["room"])
+        cur_waivers = load_waivers(level)
+        for wk, rec in sorted(waived_map.items()):
+            src_rnd = rec.get("from_round")
+            if not src_rnd or src_rnd == round_name:
+                problems.append(f"豁免房间 {wk} 缺少合法来源轮次 from_round")
+                continue
+            if src_rnd not in src_cache:
+                src_cache[src_rnd] = _verify_round_raw_integrity(level, src_rnd, design, {round_name})
+            sinfo = src_cache[src_rnd]
+            if sinfo is None or wk not in sinfo["rooms"]:
+                problems.append(f"豁免房间 {wk} 的来源轮次 {src_rnd} 校验失败或不存在")
+                continue
+            sr = sinfo["rooms"][wk]
+            cur_shot = (pl.get("shots") or {}).get(wk) or {}
+            if sr.get("text_rays", 0) or cur_shot.get("text_rays", 0):
+                problems.append(f"豁免房间 {wk} 存在可读文字视线（text_rays != 0），严禁豁免跳过")
+                continue
+            wv = cur_waivers.get(wk)
+            if wv is None:
+                problems.append(f"豁免房间 {wk} 在 work/L{level:02d}/blind/waivers.json 中已无有效登记")
+                continue
+            fail_cnt = len(room_failed_rounds(level, wk, _room_design_sha(projection, wk)))
+            ok_w, _wmode, werr = check_waiver(wk, wv, sr["room"], fail_cnt)
+            if not ok_w:
+                problems.append(f"豁免房间 {wk} 豁免校验未通过：{werr}")
+                continue
+            cur_ep = out / str(rec.get("entry_png") or "")
+            if not cur_ep.is_file():
+                problems.append(f"豁免房间 {wk} 缺当前重渲进门图 {rec.get('entry_png')}")
+                continue
+            same_img, ratio, mabs = ident_mod.images_substantially_same(sr["entry_png"], cur_ep)
+            if not same_img:
+                problems.append(f"豁免房间 {wk} 当前画面已实质变化（变更像素 {ratio:.2%}），须重新盲审而非沿用豁免")
+                continue
+            # Preserve original FAILED room verdict (never launder into passed); R4/G9 enforces waiver & G9 listing.
+            rooms[wk] = dict(sr["room"])
     else:
         rooms, p2 = judge(design, pl["seed"], answers, layout_data=lay)
         problems += p2
@@ -1295,7 +1438,11 @@ def evaluate(level: int, round_name: str, design, visual, md=None) -> dict:
         rp = out / rf
         if rp.is_file():
             input_files.add(rp)
-    for rk, rec in reused_map.items():
+    for wf in waived_files:
+        wp = out / wf
+        if wp.is_file():
+            input_files.add(wp)
+    for rk, rec in list(reused_map.items()) + list(waived_map.items()):
         sr_name = rec.get("from_round")
         if sr_name:
             sdir = round_dir(level, sr_name)
@@ -1308,7 +1455,8 @@ def evaluate(level: int, round_name: str, design, visual, md=None) -> dict:
         if tr:
             r["reasons"].append(f"进门机位有 {tr} 条视线读得到字：认出来也可能是读出来的")
     return {"problems": problems, "stale": stale, "rooms": rooms, "plan": pl,
-            "reused_rooms": sorted(reused_map), "input_files": sorted(input_files)}
+            "reused_rooms": sorted(reused_map), "waived_rooms": sorted(waived_map),
+            "input_files": sorted(input_files)}
 
 
 def room_ok(r) -> bool:

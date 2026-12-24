@@ -166,9 +166,22 @@ def cameras(design, entry, sizes, projection, scene=None):
             bounds = _target(design, spaces[key], item['feature_target'])
             original = entry[key]
             w, h = sizes[key]
-            # One separating frustum plane must exclude every corner of the convex target.
-            if not np.any(np.max(_planes(_camera_coords(bounds, original), w/h, original['fov']), axis=0) < -1e-5):
-                raise KitError(f'{key}/{item["id"]}：目标未完全位于进门图画幅外')
+            # KIT-U35: allow supplementary view whenever the target is not fully inside the entry frustum,
+            # OR spans < 32 px on either axis in the entry shot, OR its entry-camera sightline is occluded.
+            orig_coords = _camera_coords(bounds, original)
+            orig_planes = _planes(orig_coords, w / h, original['fov'])
+            all_inside = bool((orig_planes > 1e-5).all())
+            orig_span = (
+                np.ptp(orig_coords[:, 1:] / np.maximum(orig_coords[:, :1], 1e-6), axis=0)
+                * w / (2 * math.tan(math.radians(original['fov'] / 2)))
+            ) if all_inside else np.zeros(2)
+            big_enough = bool(all_inside and (orig_span >= 32).all())
+            orig_blocked = False
+            if all_inside and big_enough and scene is not None:
+                _, occ_tris, sc_models = scene
+                orig_blocked = _sight_blocked(original, bounds, occ_tris, sc_models)
+            if all_inside and big_enough and not orig_blocked:
+                raise KitError(f'{key}/{item["id"]}：目标已在进门图画幅内清晰可见，无需补图')
             centre = bounds.mean(axis=0)
             eye = np.array(original['pos'])
             inside = spaces[key][1].representative_point()
@@ -277,20 +290,29 @@ def _text_in_frame(pose, text, occ):
     return False
 
 
-def check_sight(pose, bounds, text, occ, models):
+def _sight_blocked(pose, bounds, occ, models) -> bool:
     from blind import _hits
     origin = np.array(pose['pos'])
     # Use the near target face, not a ray through a closed door to its centre.
     probes = _target_probes(bounds, pose)
     rays = probes-origin
     lengths = np.linalg.norm(rays, axis=1)
-    directions = rays/lengths[:, None]
+    directions = rays/np.maximum(lengths[:, None], 1e-9)
     lo, hi = np.minimum(origin, bounds.min(0))-1, np.maximum(origin, bounds.max(0))+1
-    occluders = [occ[(occ.max(1)>=lo).all(1) & (occ.min(1)<=hi).all(1)]]
+    occluders = [occ[(occ.max(1)>=lo).all(1) & (occ.min(1)<=hi).all(1)]] if len(occ) else []
     for m in models:
         if np.all(m['hi']>=lo) and np.all(m['lo']<=hi):
             occluders.append(m['verts'][m['tris']])
-    if np.any(_hits(origin, directions, np.concatenate(occluders)) < lengths-1):
+    if not occluders:
+        return False
+    merged = np.concatenate(occluders)
+    if not len(merged):
+        return False
+    return bool(np.any(_hits(origin, directions, merged) < lengths-1))
+
+
+def check_sight(pose, bounds, text, occ, models):
+    if _sight_blocked(pose, bounds, occ, models):
         raise KitError('补充机位到目标的视线被遮挡')
     if _text_in_frame(pose, text, occ):
         raise KitError('补充机位画幅可能包含可见文字材质，不能匿名交题')

@@ -1325,9 +1325,9 @@ for view in request['views']:
         write(design_path,spec)
         expect('错房间及错目标拒绝出题', '不在本房间' in plan('wrong')[1])
         expect('改绑设计使旧轮过期',collect()[0]!=0)
-        wrong['feature_target']={'box_m':[[30.4,5.3,.2],[31.6,8.0,2]]}
+        wrong['feature_target']={'box_m':[[30.7,7.2,.8],[31.3,8.0,2.0]]}
         write(design_path,spec)
-        expect('目标跨过原图画边时拒绝补图', '未完全位于' in plan('partial')[1])
+        expect('目标已在进门图清晰可见时拒绝补图', '清晰可见' in plan('visible')[1])
         request=json.loads(manifest.read_bytes())
         request['feature_shots']=[{'file':'anything.png'}]
         write(manifest,request)

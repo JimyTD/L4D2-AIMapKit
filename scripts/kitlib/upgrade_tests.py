@@ -3030,6 +3030,281 @@ def test_u34_bsp_props_entity_whitelist() -> int:
     return bad[0]
 
 
+def test_u35_shallow_pose_waived_plan_and_feature_boundary() -> int:
+    """KIT-U35:
+    1) Shallow rooms (< 2 m depth) use adaptive entry camera depth so look·inward_normal > 0 (never 180° flipped);
+    2) P-kit-blind-waived-anti-idle-20261224: valid waived rooms skip unchanged_failed via waived_rooms (never
+       laundered into reused/passed, still flagged uncovered at G9), while invalid waivers stay blocked;
+    3) blind_feature.cameras() allows partially-out-of-frame or occluded targets while still rejecting targets
+       that are already fully visible and unobstructed in the entry shot."""
+    import blind
+    import blind_feature
+    import math
+    import project
+    import selftest
+    import stepgate
+    import vdesign
+    import verify
+    import vmap
+    import vsamples
+    from PIL import Image
+    from shapely.geometry import Point
+    import numpy as np
+
+    bad = [0]
+
+    # 1) Shallow room adaptive pose (1.7 m deep balcony, door on y=0 facing +y)
+    shallow_spec = {
+        "layout": {"origin_m": [0.0, 0.0]},
+        "structures": [{
+            "id": "S1",
+            "origin_hammer": [0.0, 0.0, 0.0],
+            "angles_hammer": [0.0, 0.0, 0.0],
+            "yaw_deg": 0.0,
+            "data": {
+                "frame": {"origin_m": [0.0, 0.0], "yaw_deg": 0.0},
+                "floors": [{
+                    "level": 1,
+                    "elevation_m": 0.0,
+                    "height_m": 3.0,
+                    "spaces": [{"id": "balc", "kind": "room", "rects_m": [[0.0, 0.0, 3.0, 1.7]]}],
+                    "doors": [{"id": "d_balc", "between": ["balc", "outside"], "segment_m": [[1.0, 0.0], [2.0, 0.0]], "height_m": 2.1, "sill_m": 0.0}],
+                }],
+                "interiors": [{"id": "i_balc", "space": [1, "balc"], "is": "阳台", "accept": ["阳台"], "items": []}],
+                "route": {"path": []},
+            },
+        }],
+        "areas": [],
+    }
+    ds_shallow = vdesign.Design(shallow_spec, [])
+    ps_sh = blind.poses(ds_shallow)
+    sp_poly = ds_shallow.spaces()[0][1]
+    pose_sh = ps_sh["S1/space/1/balc"]
+    yaw_rad = math.radians(pose_sh["yaw"])
+    inward_dot = math.sin(yaw_rad)  # door inward normal is +y (0, 1)
+    _expect(bad, "KIT-U35：浅房（进深 1.7 m）自适应入室深度，相机严格在房内且朝室内拍（不反拍门板）",
+            sp_poly.contains(Point(pose_sh["pos"][0], pose_sh["pos"][1])) and inward_dot > 0.5,
+            (pose_sh, inward_dot))
+
+    # 2) blind_feature.cameras() boundary: partial out-of-frame allowed, occluded allowed, clearly visible rejected
+    room_spec = {
+        "layout": {"origin_m": [0.0, 0.0]},
+        "structures": [{
+            "id": "S2",
+            "origin_hammer": [0.0, 0.0, 0.0],
+            "angles_hammer": [0.0, 0.0, 0.0],
+            "yaw_deg": 0.0,
+            "data": {
+                "frame": {"origin_m": [0.0, 0.0], "yaw_deg": 0.0},
+                "floors": [{
+                    "level": 1,
+                    "elevation_m": 0.0,
+                    "height_m": 3.5,
+                    "spaces": [{"id": "r1", "kind": "room", "rects_m": [[0.0, 0.0, 8.0, 8.0]]}],
+                    "doors": [{"id": "d0", "between": ["r1", "outside"], "segment_m": [[3.5, 0.0], [4.5, 0.0]], "height_m": 2.2, "sill_m": 0.0}],
+                }],
+                "interiors": [{"id": "i1", "space": [1, "r1"], "is": "大厅", "accept": ["大厅"], "items": []}],
+                "route": {"path": []},
+            },
+        }],
+        "areas": [],
+    }
+    ds_feat = vdesign.Design(room_spec, [])
+    entry_feat = blind.poses(ds_feat)
+    rkey = "S2/space/1/r1"
+    sizes_feat = {rkey: (960, 600)}
+    empty_t = np.empty((0, 3, 3))
+
+    # 2a) Clearly visible & unobstructed box right in front of camera -> MUST reject
+    proj_vis = {rkey: {"accept": ["大厅"], "items": [{"id": "q_vis", "feature_target": {"box_m": [[3.5, 4.5, 0.5], [4.5, 5.5, 2.2]]}}]}}
+    vis_rejected = False
+    try:
+        blind_feature.cameras(ds_feat, entry_feat, sizes_feat, proj_vis, (empty_t, empty_t, []))
+    except project.KitError as exc:
+        vis_rejected = "清晰可见" in str(exc)
+    _expect(bad, "KIT-U35：目标已在进门图完整清晰可见且无遮挡时拒绝补图（防滥用）", vis_rejected)
+
+    # 2b) Partially crossing entry camera frustum (y from 0.4 m behind cam to 2.5 m ahead) -> MUST allow
+    proj_part = {rkey: {"accept": ["大厅"], "items": [{"id": "q_part", "feature_target": {"box_m": [[0.2, 0.4, 0.5], [1.2, 2.5, 2.2]]}}]}}
+    cams_part = blind_feature.cameras(ds_feat, entry_feat, sizes_feat, proj_part, (empty_t, empty_t, []))
+    _expect(bad, "KIT-U35：目标部分出画时允许合法触发补充机位", (rkey, "q_part") in cams_part)
+
+    # 2c) Fully inside entry frustum but blocked from entry camera by an opaque pillar/screen -> MUST allow
+    # Entry camera is at (4.0m, 1.0m, 64u); target is at (3.5..4.5m, 5.5..6.5m); put an opaque screen at y=2.8m, x=3.0..5.0m
+    U_f = 1.0 / 0.0254
+    p0 = [3.0 * U_f, 2.8 * U_f, 0.0]
+    p1 = [5.0 * U_f, 2.8 * U_f, 0.0]
+    p2 = [5.0 * U_f, 2.8 * U_f, 3.0 * U_f]
+    p3 = [3.0 * U_f, 2.8 * U_f, 3.0 * U_f]
+    occ_screen = np.array([[p0, p1, p2], [p0, p2, p3]], float)
+    proj_occ = {rkey: {"accept": ["大厅"], "items": [{"id": "q_occ", "feature_target": {"box_m": [[3.5, 5.5, 0.5], [4.5, 6.5, 2.2]]}}]}}
+    cams_occ = blind_feature.cameras(ds_feat, entry_feat, sizes_feat, proj_occ, (empty_t, occ_screen, []))
+    _expect(bad, "KIT-U35：目标在进门画幅内但被障碍遮挡时允许绕开障碍出补充机位", (rkey, "q_occ") in cams_occ)
+
+    # 3) Real BSP round-trip for P-kit-blind-waived-anti-idle-20261224
+    g = selftest.game_dir()
+    if not g or not (Path(g) / "bin" / "vbsp.exe").exists():
+        return bad[0]
+    tmp2, proj2 = selftest.fresh()
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        selftest.chain(proj2)
+        dec_p = proj2 / "standards" / "decisions.json"
+        dec_d = json.loads(dec_p.read_text(encoding="utf-8"))
+        dec_d["items"] = [it for it in (dec_d.get("items") or []) if it.get("id") != "text_materials"]
+        dec_d["items"].append({"id": "text_materials", "value": [], "status": "暂定", "step": "G5"})
+        dec_p.write_text(json.dumps(dec_d, ensure_ascii=False, indent=1), encoding="utf-8")
+        loc_p = proj2 / "kit.local.json"
+        loc_d = json.loads(loc_p.read_text(encoding="utf-8")) if loc_p.exists() else {}
+        loc_d["game_dir"] = str(g)
+        loc_p.write_text(json.dumps(loc_d, ensure_ascii=False, indent=1), encoding="utf-8")
+        bsp2 = vsamples.build(proj2, "u35_waive", None, Path(g) / "bin" / "vbsp.exe", Path(g))
+        os.environ["KIT_PROJECT"] = str(proj2)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        md2 = vmap.MapData(bsp2)
+        rd2 = proj2 / "design" / "detail" / "L01"
+        spec2 = json.loads((rd2 / "spec.json").read_text(encoding="utf-8"))
+        for st in spec2.get("structures") or []:
+            for it in (st.get("data") or {}).get("interiors") or []:
+                for q in it.get("items") or []:
+                    if isinstance(q.get("ask"), str):
+                        q["ask"] = q["ask"].replace("走廊", "这处空间")
+        (rd2 / "spec.json").write_text(json.dumps(spec2, ensure_ascii=False), encoding="utf-8")
+        (rd2 / "deliverables.json").unlink(missing_ok=True)
+        stepgate.record_stamp(1, "G3", True, project=proj2)
+        stepgate.record_stamp(1, "G4", True, project=proj2)
+        stepgate.record_stamp(1, "G5", True, project=proj2)
+        els2 = json.loads((rd2 / "elements.json").read_text(encoding="utf-8"))["elements"]
+        design2 = vdesign.Design(spec2, els2)
+        vis1 = vmap.visual_sha(md2)
+        vis2 = {**vis1, "visual_sha": "5555555555555555555555555555555555555555555555555555555555555555"}
+        want2 = blind.poses(design2)
+        keys_sorted = sorted(want2)
+        k_waive, k_fix = keys_sorted[0], keys_sorted[1]
+        sdir = proj2 / "work" / "L01" / "shots_u35"
+        sdir.mkdir(parents=True, exist_ok=True)
+        shot_rows = []
+        for i_k, k in enumerate(keys_sorted, 1):
+            fp = sdir / f"s{i_k:03d}.png"
+            selftest._canary_fixture_shot().save(fp)
+            shot_rows.append({"room_key": k, "pose": want2[k], "file": str(fp)})
+        sp1 = sdir / "s1.json"
+        sp1.write_text(json.dumps({"visual_sha": vis1["visual_sha"], "shots": shot_rows}), encoding="utf-8")
+        blind.plan(1, sp1, "r1", design2, md2, vis1)
+        r1_dir = proj2 / "work" / "L01" / "blind" / "r1"
+        pl1 = json.loads((r1_dir / "plan.json").read_text(encoding="utf-8"))
+        lay1 = blind.layout(design2, pl1["seed"], schema=pl1["schema"], image_for=lambda g0: r1_dir / "handed/img" / g0["image"])
+        p2_proj = blind.review_projection(design2)
+        g_ans = []
+        for g0 in lay1["groups"]:
+            if g0["key"] is None:
+                g_ans.append({"group": g0["group"], "identified_as": "", "basis": "see",
+                              "items": [{"id": q["id"], "result": q["correct"], "note": "c"} for q in g0["questions"]]})
+            elif g0["key"] in (k_waive, k_fix):
+                g_ans.append({"group": g0["group"], "identified_as": "错认的屋子", "basis": "see",
+                              "items": [{"id": q["id"], "result": "diff", "note": "差"} for q in g0["questions"]]})
+            else:
+                g_ans.append({"group": g0["group"], "identified_as": p2_proj[g0["key"]]["accept"][0], "basis": "see",
+                              "items": [{"id": q["id"], "result": "same", "note": ""} for q in g0["questions"]]})
+        (r1_dir / "handed" / "answers.json").write_text(json.dumps({"round": "r1", "groups": g_ans}, ensure_ascii=False), encoding="utf-8")
+        blind.collect(1, "r1", design2, md2, vis1)
+
+        # Change only k_fix image; keep k_waive image unchanged
+        fp_fix = Path(shot_rows[1]["file"])
+        arr_fix = np.array(Image.open(fp_fix).convert("RGB"))
+        arr_fix[:160, :160, :] = 255 - arr_fix[:160, :160, :]
+        Image.fromarray(arr_fix).save(fp_fix)
+        sp2 = sdir / "s2.json"
+        sp2.write_text(json.dumps({"visual_sha": vis2["visual_sha"], "shots": shot_rows}), encoding="utf-8")
+
+        # 3a) Without valid waiver (only 1 round failed, no REVIEW-LOG), k_waive MUST still be blocked
+        blocked_no_wv = False
+        try:
+            blind.plan(1, sp2, "r2_bad", design2, md2, vis2)
+        except project.KitError as exc:
+            blocked_no_wv = k_waive in str(exc) and "无实质变化" in str(exc)
+        _expect(bad, "KIT-U35 防放水：未满 3 轮无有效豁免的失败房仍被防空转闸拦截", blocked_no_wv)
+
+        # 3b) Grant 3 distinct failed rounds + REVIEW-LOG + waivers.json for k_waive
+        dsha_w = blind._room_design_sha(p2_proj, k_waive)
+        hist_p = blind._history_path(1)
+        hist_d = json.loads(hist_p.read_text(encoding="utf-8"))
+        hist_d[k_waive] = [
+            {"pic_sha": "old1", "room_design_sha": dsha_w, "round": "r0a"},
+            {"pic_sha": "old2", "room_design_sha": dsha_w, "round": "r0b"},
+            *hist_d.get(k_waive, []),
+        ]
+        hist_p.write_text(json.dumps(hist_d, ensure_ascii=False), encoding="utf-8")
+        (proj2 / "design" / "REVIEW-LOG.md").write_text(
+            f"# REVIEW-LOG\n- [拍板] L01/G6 2026-12-24：批准 {k_waive} deferred_to_g9（负责人明确同意带入G9）\n",
+            encoding="utf-8",
+        )
+        blind._waivers_path(1).write_text(
+            json.dumps({k_waive: {"mode": "deferred_to_g9", "reason": "三轮不过留G9", "approval": "负责人明确同意带入G9"}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        blind.plan(1, sp2, "r2", design2, md2, vis2)
+        r2_dir = proj2 / "work" / "L01" / "blind" / "r2"
+        pl2 = json.loads((r2_dir / "plan.json").read_text(encoding="utf-8"))
+        tsk2 = json.loads((r2_dir / "handed" / "task.json").read_text(encoding="utf-8"))
+        _expect(bad, "KIT-U35：合法豁免房进入 waived_rooms（不进 reused_rooms），不阻挡剩余失败房出题",
+                k_waive in (pl2.get("waived_rooms") or {})
+                and k_waive not in (pl2.get("reused_rooms") or {})
+                and len(tsk2["groups"]) == 2, (pl2.get("waived_rooms"), len(tsk2["groups"])))
+
+        # Answer k_fix as PASSED and collect r2
+        lay2 = blind.layout(design2, pl2["seed"], schema=pl2["schema"],
+                            image_for=lambda g0: blind._group_entry_path(r2_dir, pl2, g0))
+        g_ans2 = []
+        for g0 in lay2["groups"]:
+            if g0["key"] is None:
+                g_ans2.append({"group": g0["group"], "identified_as": "", "basis": "see",
+                               "items": [{"id": q["id"], "result": q["correct"], "note": "c"} for q in g0["questions"]]})
+            elif g0["key"] == k_fix:
+                g_ans2.append({"group": g0["group"], "identified_as": p2_proj[k_fix]["accept"][0], "basis": "see",
+                               "items": [{"id": q["id"], "result": "same", "note": ""} for q in g0["questions"]]})
+        (r2_dir / "handed" / "answers.json").write_text(json.dumps({"round": "r2", "groups": g_ans2}, ensure_ascii=False), encoding="utf-8")
+        blind.collect(1, "r2", design2, md2, vis2)
+        ev2 = blind.evaluate(1, "r2", design2, vis2, md2)
+        _expect(bad, "KIT-U35 防放水：收卷重算后豁免房仍保持 room_ok=False（绝不洗白为通过），且无轮次报错",
+                not ev2["problems"] and not ev2["stale"]
+                and not blind.room_ok(ev2["rooms"][k_waive])
+                and blind.room_ok(ev2["rooms"][k_fix]), (ev2["problems"], ev2["rooms"][k_waive]))
+
+        # Verify R4 at G6 (passes with deferred note) vs G9 (marks uncovered)
+        # Patch interior-review.json visual_sha to real vis1 and plan to vis1? Use evaluate via md=None stub matching vis2
+        bsp_fake = proj2 / "work" / "L01" / "fake_u35.bsp"
+        bsp_fake.write_bytes(b"u35")
+        orig_vsha = vmap.visual_sha
+        try:
+            vmap.visual_sha = lambda _m: vis2
+            rep_g6 = verify.Report()
+            ctx_g6 = type("CtxG6", (), {"rep": rep_g6, "level": 1, "bsp_path": bsp_fake, "md": md2, "step": "G6"})()
+            verify.check_interior_review(ctx_g6, design2)
+            rep_g9 = verify.Report()
+            ctx_g9 = type("CtxG9", (), {"rep": rep_g9, "level": 1, "bsp_path": bsp_fake, "md": md2, "step": "G9"})()
+            verify.check_interior_review(ctx_g9, design2)
+            _expect(bad, "KIT-U35：waived_rooms 在 G6 放行并记 deferred_to_g9，在 G9 强制单列 uncovered",
+                    not rep_g6.findings
+                    and any(x["id"] == k_waive for x in ctx_g6.blind_summary["deferred_to_g9"])
+                    and any(u.get("object") == k_waive for u in rep_g9.coverage.get("R4", [])),
+                    (rep_g6.findings, getattr(ctx_g6, "blind_summary", None), rep_g9.coverage.get("R4", [])))
+        finally:
+            vmap.visual_sha = orig_vsha
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        shutil.rmtree(tmp2, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -3042,4 +3317,5 @@ def run() -> int:
             + test_u27_n1_n2_full_list_and_brief_denoise() + test_u28_r3_image_dedup_reuse_and_deferred_g9()
             + test_u29_r4_per_room_incremental_reuse() + test_u30_full_dump_batch_rules_and_brief_latest()
             + test_u31_hardening_dual_feature_snapshot_and_auth() + test_u32_bucket_waivers_and_r4_contract()
-            + test_u33_role_rules_and_round2_advisor() + test_u34_bsp_props_entity_whitelist())
+            + test_u33_role_rules_and_round2_advisor() + test_u34_bsp_props_entity_whitelist()
+            + test_u35_shallow_pose_waived_plan_and_feature_boundary())
