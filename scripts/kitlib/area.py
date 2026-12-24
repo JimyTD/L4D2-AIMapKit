@@ -46,6 +46,25 @@ def structure_shift(level, file):
     return (0, 0)
 
 
+def structure_shift_by_outline(level, outline: str):
+    """Fallback lookup of shift_m in layout.json by structure OSM outline id."""
+    lay = level_dir(level) / "layout.json"
+    if not lay.exists() or not outline:
+        return (0, 0)
+    for b in json.loads(lay.read_text(encoding="utf-8")).get("structures", []):
+        sh = layout_shift(b)
+        if abs(sh[0]) <= 1e-6 and abs(sh[1]) <= 1e-6:
+            continue
+        fp = root() / b.get("file", "")
+        if fp.is_file():
+            try:
+                if load_spec(fp).get("outline") == outline:
+                    return sh
+            except Exception:
+                pass
+    return (0, 0)
+
+
 def _level_omitted_outlines(level) -> set[str]:
     """Outlines explicitly marked grade=='省略' in this level's grades.json (D1 single source)."""
     if level is None:
@@ -591,6 +610,7 @@ def resolve(spec, s):
 
 
 def export(spec, world):
+    from shapely.affinity import translate
     U = lambda v: round(m2u(v), 1)  # noqa: E731
     bmap = world.by_id()
     out = json.loads(json.dumps(spec))
@@ -598,7 +618,13 @@ def export(spec, world):
     out["units"] = {"length": "米（项目坐标：x 向东、y 向北，原点见 campaign.json geo.origin）；带 _u 后缀的字段是 Hammer 单位"}
     for g in out["structures"]:
         b = bmap[g["outline"]]
-        g.update(footprint_fields(b.geom))
+        sh = structure_shift(spec["level"], g["file"]) if g.get("file") else (0, 0)
+        if abs(sh[0]) <= 1e-6 and abs(sh[1]) <= 1e-6:
+            sh = structure_shift_by_outline(spec["level"], g.get("outline"))
+        geom = translate(b.geom, sh[0], sh[1]) if (abs(sh[0]) > 1e-6 or abs(sh[1]) > 1e-6) else b.geom
+        g.update(footprint_fields(geom))
+        if abs(sh[0]) > 1e-6 or abs(sh[1]) > 1e-6:
+            g["shifted_m"] = [round(sh[0], 3), round(sh[1], 3)]
         g["levels"] = b.tags.get("building:levels")
         g["src"] = resolve(spec, g.get("src"))
     for s in out["boundary"]:

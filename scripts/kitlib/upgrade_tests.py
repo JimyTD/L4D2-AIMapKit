@@ -3644,6 +3644,176 @@ def test_u37_area_omitted_and_compressed_outdoor_saferoom() -> int:
     return bad[0]
 
 
+def test_u38_footprint_shift_and_n4_ground_skybox() -> int:
+    """KIT-U38 (P-kit-area-footprint-shift, P-kit-room-point-shift, P-kit-n4-skybox-ground-20261224):
+    1) area.export shifts structure footprint_m by layout.structures[].shift_m and tags shifted_m;
+    2) scenery.registry shifts legacy un-shifted footprint_m without double-shifting tagged ones;
+    3) vdesign.room_point shifts legacy start_room/end_room without double-shifting KIT-U37+ specs;
+    4) scenery.owner(exclude_skybox=True) stops place=='skybox' from stealing main-world faces;
+    5) scenery._tiers excludes z<=0.5m horizontal ground slabs for both structure and scenery while still
+       catching vertical / elevated brush faces (brushtrees anti-cheat)."""
+    import area as area_mod
+    import geo
+    import numpy as np
+    import project
+    import scenery
+    import selftest
+    import vdesign
+    import verify
+    from shapely.geometry import LineString, Polygon
+
+    bad = [0]
+    tmp, proj = selftest.fresh()
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        os.environ["KIT_PROJECT"] = str(proj)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        if hasattr(project.plan, "cache_clear"):
+            project.plan.cache_clear()
+
+        selftest.chain(proj)
+        ld = proj / "design" / "detail" / "L01"
+        lay_p = ld / "layout.json"
+        lay_d = json.loads(lay_p.read_text(encoding="utf-8"))
+        yard_d = json.loads((ld / "areas" / "yard.json").read_text(encoding="utf-8"))
+        world = geo.load()
+        b0_id = lay_d["structures"][0]["id"]
+        b0_file = lay_d["structures"][0]["file"]
+        b0_outline = json.loads((proj / b0_file).read_text(encoding="utf-8"))["outline"]
+        raw_geom = world.by_id()[b0_outline].geom
+        dx, dy = -40.0, 15.0
+        lay_d["structures"][0]["shift_m"] = [dx, dy]
+        lay_p.write_text(json.dumps(lay_d, ensure_ascii=False), encoding="utf-8")
+
+        # 1) area.export applies shift_m & writes shifted_m
+        exp_area = area_mod.export(yard_d, world)
+        st_exp = next(s for s in exp_area["structures"] if s["outline"] == b0_outline)
+        exp_poly = Polygon(st_exp["footprint_m"])
+        _expect(bad, "KIT-U38：area.export 对有 shift_m 的结构体平移 footprint_m 并标 shifted_m",
+                st_exp.get("shifted_m") == [dx, dy]
+                and abs(exp_poly.bounds[0] - (raw_geom.bounds[0] + dx)) < 0.05
+                and abs(exp_poly.bounds[1] - (raw_geom.bounds[1] + dy)) < 0.05,
+                (st_exp.get("shifted_m"), exp_poly.bounds, raw_geom.bounds))
+
+        # 2) scenery.registry: legacy un-shifted spec auto-shifts once; new shifted_m spec does NOT double-shift
+        sp_legacy = json.loads((ld / "spec.json").read_text(encoding="utf-8"))
+        for s in sp_legacy["structures"]:
+            if s["id"] == b0_id:
+                s["shift_m"] = [dx, dy]
+        els = json.loads((ld / "elements.json").read_text(encoding="utf-8"))["elements"]
+        reg_legacy = scenery.registry(vdesign.Design(sp_legacy, els))
+        r_leg = next(r for r in reg_legacy if r["id"] == f"structure:{b0_outline}")
+        ox, oy = sp_legacy["layout"]["origin_m"]
+        want_x0 = raw_geom.bounds[0] + dx - ox
+        want_y0 = raw_geom.bounds[1] + dy - oy
+        _expect(bad, "KIT-U38：scenery.registry 对未带 shifted_m 的旧 spec.json 自动补齐 shift_m 平移",
+                abs(r_leg["poly"].bounds[0] - want_x0) < 0.1 and abs(r_leg["poly"].bounds[1] - want_y0) < 0.1,
+                (r_leg["poly"].bounds, (want_x0, want_y0)))
+
+        sp_new = json.loads(json.dumps(sp_legacy))
+        sp_new["areas"][0]["data"] = exp_area
+        reg_new = scenery.registry(vdesign.Design(sp_new, els))
+        r_new = next(r for r in reg_new if r["id"] == f"structure:{b0_outline}")
+        _expect(bad, "KIT-U38：scenery.registry 对已带 shifted_m 的新导出绝不二次平移",
+                abs(r_new["poly"].bounds[0] - want_x0) < 0.1 and abs(r_new["poly"].bounds[1] - want_y0) < 0.1,
+                (r_new["poly"].bounds, (want_x0, want_y0)))
+
+        # 3) vdesign.room_point: legacy un-shifted start_room auto-shifts; KIT-U37 shifted start_room no double-shift
+        st0 = sp_legacy["structures"][0]
+        oh = st0["origin_hammer"]
+        st0_sh = json.loads(json.dumps(sp_legacy))
+        st0_sh["structures"][0]["origin_hammer"] = [oh[0] + dx / 0.0254, oh[1] + dy / 0.0254, oh[2]]
+        st0_sh["structures"][0]["shift_m"] = [dx, dy]
+        raw_rm = list(st0_sh["start_room"]["room"])
+        ds_leg_rm = vdesign.Design(st0_sh, els)
+        rp_leg = ds_leg_rm.room_point("start_room")
+        st0_u37 = json.loads(json.dumps(st0_sh))
+        st0_u37["start_room"]["room"] = [raw_rm[0] + dx, raw_rm[1] + dy]
+        st0_u37["start_room"]["shift_m"] = [dx, dy]
+        rp_u37 = vdesign.Design(st0_u37, els).room_point("start_room")
+        _expect(bad, "KIT-U38 (P-kit-room-point-shift)：vdesign.room_point 兼容旧 spec 平移且对新 spec 不重复平移",
+                rp_leg is not None and rp_u37 is not None
+                and rp_leg[0] == rp_u37[0]
+                and float(np.linalg.norm(rp_leg[1] - rp_u37[1])) < 1.0, (rp_leg, rp_u37))
+
+        # 4) owner(exclude_skybox=True) vs False & _tiers ground-slab exclusion + brushtrees anti-cheat
+        from shapely.prepared import prep
+        p_sky = Polygon([(100, 100), (140, 100), (140, 140), (100, 140)])
+        p_far = Polygon([(0, 100), (30, 100), (30, 130), (0, 130)])
+        p_veg = Polygon([(50, 100), (70, 100), (70, 120), (50, 120)])
+        reg_t = [
+            {"id": "scenery:wood_sky", "kind": "scenery", "type": "tree_line", "tier": "sky", "place": "skybox",
+             "poly": p_sky, "pb": prep(p_sky.buffer(0.6)), "area": p_sky.area, "z0": -2.0, "z1": 14.0},
+            {"id": "scenery:bldg_far", "kind": "scenery", "type": "building_row", "tier": "far", "place": "main",
+             "poly": p_far, "pb": prep(p_far.buffer(0.6)), "area": p_far.area, "z0": -2.0, "z1": 22.0},
+            {"id": "scenery:brush_trees", "kind": "scenery", "type": "tree_line", "tier": "far", "place": "main",
+             "poly": p_veg, "pb": prep(p_veg.buffer(0.6)), "area": p_veg.area, "z0": -2.0, "z1": 10.0},
+        ]
+        _expect(bad, "KIT-U38：owner(exclude_skybox=True) 阻止 place=='skybox' 抢占主图面，exclude_skybox=False 仍可命中天空盒",
+                scenery.owner(reg_t, 120, 120, 0.15, for_face=True, exclude_skybox=True) is None
+                and (scenery.owner(reg_t, 120, 120, 5.0, for_face=True, exclude_skybox=False) or {}).get("id") == "scenery:wood_sky")
+
+        U_s = scenery.U
+        kinds, fids, mats, ctrs, nzs, los, his = [], [], [], [], [], [], []
+        def _add_face(fid, x_m, y_m, z_m, nz_v, mat):
+            kinds.append("face")
+            fids.append(fid)
+            mats.append(mat)
+            pt = np.array([x_m * U_s, y_m * U_s, z_m * U_s])
+            ctrs.append(pt)
+            nzs.append(nz_v)
+            los.append(pt - np.array([16.0, 16.0, 0.0]))
+            his.append(pt + np.array([16.0, 16.0, 16.0]))
+
+        # 20 horizontal soil faces under skybox wood -> must be ignored (skybox + ground slab)
+        for i in range(20):
+            _add_face(100 + i, 120.0, 120.0, 0.15, 1.0, "custom/site/soil")
+        # 15 horizontal soil faces + 6 vertical wall faces under far building -> only 6 wall faces count (<=12 PASS)
+        for i in range(15):
+            _add_face(200 + i, 15.0, 115.0, 0.15, 1.0, "custom/site/soil")
+        for i in range(6):
+            _add_face(250 + i, 15.0, 115.0, 8.0, 0.0, "custom/lab/wall")
+        # 16 vertical/elevated brush faces inside brush_trees (z=4.0m) -> MUST still trigger N4 (>12)
+        for i in range(16):
+            _add_face(300 + i, 60.0, 110.0, 4.0, 0.0, "custom/foliage/box")
+
+        tris_stub = type("TrisStub", (), {
+            "n": len(kinds), "kind": kinds, "fid": np.array(fids), "mat": mats,
+            "ctr": np.array(ctrs), "nz": np.array(nzs), "lo": np.array(los), "hi": np.array(his),
+        })()
+        rep = verify.Report()
+        dec_stub = {
+            "scene_depth_bands_m": [25, 60, 120],
+            "far_object_brushsides_max": 12,
+            "sky_object_brushsides_max": 12,
+            "object_materials_max": {"far": 6, "sky": 4},
+            "scene_size_tol": 0.25,
+            "scene_footprint_tol": 0.30,
+            "far_group_brushsides_max": [100, 240],
+        }
+        route_t = LineString([(0, -40), (150, -40)])  # dist=140 m (>120 m) -> want="far"
+        scenery._tiers(None, rep, tris_stub, reg_t, route_t, dec_stub)
+        n4_msgs = [f["what"] for f in rep.findings if f["check"] == "N4"]
+        _expect(bad, "KIT-U38：_tiers 排除 skybox 抢面与 z<=0.5m 水平底板，同时严抓 z>0.5m/竖直笔刷树超面（防放水）",
+                not any("wood_sky" in m for m in n4_msgs)
+                and not any("bldg_far" in m for m in n4_msgs)
+                and any("brush_trees" in m and "16" in m for m in n4_msgs), n4_msgs)
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        if hasattr(project.plan, "cache_clear"):
+            project.plan.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -3658,4 +3828,4 @@ def run() -> int:
             + test_u31_hardening_dual_feature_snapshot_and_auth() + test_u32_bucket_waivers_and_r4_contract()
             + test_u33_role_rules_and_round2_advisor() + test_u34_bsp_props_entity_whitelist()
             + test_u35_shallow_pose_waived_plan_and_feature_boundary() + test_u36_accept_morphemes_rubric_and_oob_gates()
-            + test_u37_area_omitted_and_compressed_outdoor_saferoom())
+            + test_u37_area_omitted_and_compressed_outdoor_saferoom() + test_u38_footprint_shift_and_n4_ground_skybox())

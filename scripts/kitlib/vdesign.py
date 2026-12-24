@@ -211,7 +211,14 @@ class Design:
             room_xy = r.get("room")
             # the space that holds the room point, at the floor the route uses there
             if room_xy:
-                fx, fy = (room_xy[0] - self.ox) * U, (room_xy[1] - self.oy) * U
+                # KIT-U38 (P-kit-room-point-shift): apply structure shift_m for legacy spec.json whose
+                # start_room/end_room lacks shift_m (without double-shifting KIT-U37+ specs that already wrote shift_m).
+                rx, ry = float(room_xy[0]), float(room_xy[1])
+                st_sh = st.get("shift_m")
+                if not r.get("shift_m") and isinstance(st_sh, (list, tuple)) and len(st_sh) >= 2:
+                    rx += float(st_sh[0])
+                    ry += float(st_sh[1])
+                fx, fy = (rx - self.ox) * U, (ry - self.oy) * U
                 cands = [s for s in self.spaces() if s[4] == piece and s[1].buffer(24).contains(Point(fx, fy))]
                 lv_pref = [p[0] for p in path if isinstance(p, list) and p[0] != "core"]
                 if which == "start_room" and lv_pref:

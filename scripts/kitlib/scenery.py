@@ -1128,10 +1128,19 @@ def _skybox_leafs(md):
 
 def _registry_design(design):
     """登记对象，设计坐标。只给 registry() 用。"""
+    from shapely.affinity import translate
     out = []
     seen = set()
     ox, oy = _origin(design)
     max_main_u = 16384.0 - 1024.0
+    # KIT-U38: map structure OSM outline -> non-zero layout shift_m so older spec.json files exported
+    # before area.export wrote shifted_m still align with compiled shifted structure geometry (without double-shifting).
+    struct_shifts: dict[str, tuple[float, float]] = {}
+    for _sid, _st in (getattr(design, "structs", None) or {}).items():
+        _sh = _st.get("shift_m")
+        _ol = (_st.get("data") or {}).get("outline")
+        if _ol and isinstance(_sh, (list, tuple)) and len(_sh) >= 2 and (abs(float(_sh[0])) > 1e-6 or abs(float(_sh[1])) > 1e-6):
+            struct_shifts[str(_ol)] = (float(_sh[0]), float(_sh[1]))
 
     def _outside_main(poly_d):
         if poly_d.is_empty:
@@ -1154,6 +1163,10 @@ def _registry_design(design):
             p = valid_poly(_building_footprint(st))
             if p.is_empty:
                 continue
+            ol_id = st.get("outline")
+            if ol_id and str(ol_id) in struct_shifts and not st.get("shifted_m"):
+                dx, dy = struct_shifts[str(ol_id)]
+                p = translate(p, dx, dy)
             key = ("structure", st.get("outline") or st.get("name"))
             if key in seen:
                 continue
@@ -1240,7 +1253,7 @@ def _registry_design(design):
 VEG_TYPES = ("tree", "tree_line", "hedge")
 
 
-def owner(reg, x, y, z_m=None, tol=0.6, for_face=False, exclude_ground=False):
+def owner(reg, x, y, z_m=None, tol=0.6, for_face=False, exclude_ground=False, exclude_skybox=False):
     """(x,y) 米落在哪个登记对象里。
 
     1) 按 tol 外扩缓冲收集命中对象（不用严格 poly.contains，避免建筑外墙面正好落轮廓边界上时被更大的 ground 排挤）。
@@ -1248,11 +1261,13 @@ def owner(reg, x, y, z_m=None, tol=0.6, for_face=False, exclude_ground=False):
        仅命中树带时仍归树带，保证 brushtrees 坏样本照常被 N8 拦下）。
     3) 若 exclude_ground=True（用于高 > 0.6 m 竖直世界面），先排除 ground 候选再按面积取最小，
        既保留空地未登记围挡/横幅返回 None 报 N1，又避免紧贴铺地的已登记楼墙被更小地面抢走后无回退。
-    4) 同优先级多个时取面积最小的那个（共墙归小的）。"""
+    4) 若 exclude_skybox=True（用于主图世界面），排除 place=='skybox' 对象，防止 3D 天空盒对象跨层抢占主图基础地面。
+    5) 同优先级多个时取面积最小的那个（共墙归小的）。"""
     pt = Point(x, y)
     hits = [r for r in reg if (z_m is None or r["z0"] - tol <= z_m <= r["z1"] + tol)
             and r.get("pb") is not None
             and (not exclude_ground or r["kind"] != "ground")
+            and (not exclude_skybox or r.get("place") != "skybox")
             and (r["pb"].contains(pt) if tol == 0.6 else r["poly"].buffer(tol).contains(pt))]
     if not hits:
         return None
@@ -1491,7 +1506,8 @@ def _owner_at(tris, reg, j):
     # 先从候选排除 ground 再回退到其余已登记对象：空地未登记围挡仍返回 None（N1 照报），
     # 紧贴铺地的已登记建筑外墙则回退归属建筑本体，不被更小铺地抢走后误判无主。
     is_tall_vert = bool(tris.vert[j]) and (tris.hi[j, 2] - tris.lo[j, 2]) / U > 0.6
-    o = owner(reg, c[0], c[1], c[2], for_face=(tris.kind[j] == "face"), exclude_ground=is_tall_vert)
+    is_main_face = (tris.kind[j] == "face")
+    o = owner(reg, c[0], c[1], c[2], for_face=is_main_face, exclude_ground=is_tall_vert, exclude_skybox=is_main_face)
     return o
 
 
@@ -1810,20 +1826,20 @@ def _tiers(c, rep, tris, reg, route, dec):
     for j in np.flatnonzero(is_face):
         j = int(j)
         cc = tris.ctr[j] / U
-        o = owner(reg, cc[0], cc[1], cc[2], for_face=True)
+        o = owner(reg, cc[0], cc[1], cc[2], for_face=True, exclude_skybox=True)
         if o is None:
             continue
-        # 公共地基/地面水平面（位于地面标高带且不高于 0.5 m）不计入建筑本体的笔刷外包盒，
-        # 防止下方宽于建筑的地基土面把建筑占地面积拉大造成 N4 误报。
-        is_ground_slab = o["kind"] == "structure" and abs(tris.nz[j]) > 0.7 and cc[2] <= 0.5
+        # 公共地基/地面水平面（位于地面标高带且不高于 0.5 m）不计入建筑/景物本体的笔刷面数、材质与外包盒，
+        # 防止下方基础土面拉爆 far/sky 景物面数或建筑占地面积（竖直面与 z > 0.5 m 高面仍严格计入，不放水 brushtrees）。
+        if o["kind"] in ("structure", "scenery") and abs(tris.nz[j]) > 0.7 and cc[2] <= 0.5:
+            continue
         row = per.setdefault(o["id"], {"fids": set(), "mats": set(), "lo": None, "hi": None, "o": o})
         row["fids"].add(tris.fid[j])
         if not str(tris.mat[j]).startswith("tools/"):
             row["mats"].add(str(tris.mat[j]).lower())
-        if not is_ground_slab:
-            lo, hi = tris.lo[j], tris.hi[j]
-            row["lo"] = lo.copy() if row["lo"] is None else np.minimum(row["lo"], lo)
-            row["hi"] = hi.copy() if row["hi"] is None else np.maximum(row["hi"], hi)
+        lo, hi = tris.lo[j], tris.hi[j]
+        row["lo"] = lo.copy() if row["lo"] is None else np.minimum(row["lo"], lo)
+        row["hi"] = hi.copy() if row["hi"] is None else np.maximum(row["hi"], hi)
     for row in per.values():
         row["sides"] = len(row["fids"])
     far_sides = 0
