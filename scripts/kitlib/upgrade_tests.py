@@ -3464,6 +3464,186 @@ def test_u36_accept_morphemes_rubric_and_oob_gates() -> int:
     return bad[0]
 
 
+def test_u37_area_omitted_and_compressed_outdoor_saferoom() -> int:
+    """KIT-U37:
+    1) area.py:255 allows grade=='省略' for a building <25 m from route ONLY when area.structures marks
+       grade=='省略' with a non-empty note AND grades.json marks the same outline grade=='省略';
+    2) spec.py:165/292/414 applies compress.result.json rigid-block vector to outdoor safe rooms (outline: null)
+       for room_node(), 15 m supply checks, and exported spec.json start_room/end_room (used by vdesign.room_point)."""
+    import area as area_mod
+    import geo
+    import project
+    import selftest
+    import spec as spec_mod
+    import vdesign
+
+    bad = [0]
+    tmp, proj = selftest.fresh()
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        os.environ["KIT_PROJECT"] = str(proj)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+
+        selftest.chain(proj)
+        ld = proj / "design" / "detail" / "L01"
+        yard_p = ld / "areas" / "yard.json"
+        grades_p = ld / "grades.json"
+        yard_orig = json.loads(yard_p.read_text(encoding="utf-8"))
+        grades_orig = json.loads(grades_p.read_text(encoding="utf-8"))
+        world = geo.load()
+
+        near_b = yard_orig["structures"][0]["outline"]
+
+        def _near_25m_pass(yard_d, grades_d) -> tuple[bool, str]:
+            grades_p.write_text(json.dumps(grades_d, ensure_ascii=False), encoding="utf-8")
+            res = area_mod.check(yard_d, world, project.decisions(), project.sources(), project.plan_level(yard_d["level"]))
+            hits = [r for r in res if r["group"] == "分级" and "离路线 25 m 内的楼" in r["check"] and (near_b in r["check"] or yard_d["structures"][0].get("name", "") in r["check"])]
+            if not hits:
+                hits = [r for r in res if r["group"] == "分级" and "离路线 25 m 内的楼" in r["check"]]
+            return bool(hits and all(h["pass"] for h in hits)), " | ".join(f"{h['check']}:{h['pass']}:{h['detail']}" for h in hits)
+
+        # 1a) Positive: both grades.json and area.structures mark 省略 + non-empty note
+        y_pos = json.loads(json.dumps(yard_orig))
+        g_pos = json.loads(json.dumps(grades_orig))
+        for s in y_pos["structures"]:
+            if s["outline"] == near_b:
+                s["grade"] = "省略"
+                s["note"] = "已拆分子区轮廓，不重复建模"
+        for s in g_pos["structures"]:
+            if s["outline"] == near_b:
+                s["grade"] = "省略"
+        ok_pos, det_pos = _near_25m_pass(y_pos, g_pos)
+        _expect(bad, "KIT-U37：近路 25 m 楼在 grades.json 与 area 同步标省略且写 note 时放行", ok_pos, det_pos)
+
+        # 1b) Anti-cheat: only area marks 省略, grades.json does NOT -> MUST FAIL
+        ok_no_gr, det_no_gr = _near_25m_pass(y_pos, grades_orig)
+        _expect(bad, "KIT-U37 防放水：仅单开放区私标省略、grades.json 未标省略时仍硬拦",
+                (not ok_no_gr) and ("未在 grades.json 同步标省略" in det_no_gr), det_no_gr)
+
+        # 1c) Anti-cheat: both mark 省略 but area lacks note -> MUST FAIL
+        y_no_note = json.loads(json.dumps(y_pos))
+        for s in y_no_note["structures"]:
+            if s["outline"] == near_b:
+                s.pop("note", None)
+        ok_no_note, det_no_note = _near_25m_pass(y_no_note, g_pos)
+        _expect(bad, "KIT-U37 防放水：双方标省略但缺 note 说明理由时仍硬拦",
+                (not ok_no_note) and ("缺 note" in det_no_note), det_no_note)
+
+        # 1d) Anti-cheat: near-route building completely missing from area.structures -> MUST FAIL
+        y_miss = json.loads(json.dumps(yard_orig))
+        y_miss["structures"] = [s for s in y_miss["structures"] if s["outline"] != near_b]
+        ok_miss, det_miss = _near_25m_pass(y_miss, g_pos)
+        _expect(bad, "KIT-U37 防放水：近路楼漏登记于 area.structures 时仍硬拦", not ok_miss, det_miss)
+
+        grades_p.write_text(json.dumps(grades_orig, ensure_ascii=False), encoding="utf-8")
+
+        # 2) spec.py compressed outdoor safe room (outline: null) + uncompressed zero-drift check
+        spec_uncomp = json.loads((ld / "spec.json").read_text(encoding="utf-8"))
+        _expect(bad, "KIT-U37：无压缩关卡 spec.json 的 start_room/end_room 不含 shift_m（零漂移）",
+                "shift_m" not in spec_uncomp["start_room"] and "shift_m" not in spec_uncomp["end_room"])
+
+        lvls_p = proj / "design" / "plan" / "data" / "levels.json"
+        lvls_d = json.loads(lvls_p.read_text(encoding="utf-8"))
+        yard_poly = yard_orig["area"]
+        cx = sum(p[0] for p in yard_poly) / len(yard_poly)
+        cy = sum(p[1] for p in yard_poly) / len(yard_poly)
+        vx, vy = 100.0, -50.0
+        raw_pt = [round(cx - vx, 2), round(cy - vy, 2)]
+        shifted_pt = [round(cx, 2), round(cy, 2)]
+        lvls_d["rooms"]["R1"] = {
+            "name": "室外压缩终点安全屋",
+            "outline": None,
+            "room": raw_pt,
+            "entry": raw_pt,
+            "exit": None,
+            "outline_name": "",
+        }
+        lvls_p.write_text(json.dumps(lvls_d, ensure_ascii=False), encoding="utf-8")
+        if hasattr(project.plan, "cache_clear"):
+            project.plan.cache_clear()
+
+        comp_doc = {
+            "title": "U37 测试压缩",
+            "blocks": [{
+                "id": "W",
+                "label": "室外安全屋块",
+                "anchor": {"vector": [vx, vy]},
+                "region": [
+                    [raw_pt[0] - 10, raw_pt[1] - 10],
+                    [raw_pt[0] + 10, raw_pt[1] - 10],
+                    [raw_pt[0] + 10, raw_pt[1] + 10],
+                    [raw_pt[0] - 10, raw_pt[1] + 10],
+                ],
+                "structures": [],
+            }],
+        }
+        (ld / "compress.json").write_text(json.dumps(comp_doc, ensure_ascii=False), encoding="utf-8")
+        (ld / "compress.result.json").write_text(json.dumps({"vectors_m": {"W": [vx, vy]}, "route_after": []}), encoding="utf-8")
+
+        lay_p = ld / "layout.json"
+        layb_p = ld / "layout.build.json"
+        lay_d = json.loads(lay_p.read_text(encoding="utf-8"))
+        layb_d = json.loads(layb_p.read_text(encoding="utf-8"))
+        comp_meta = {"used": True, "file": "design/detail/L01/compress.json", "why": "u37"}
+        lay_d["compression"] = comp_meta
+        layb_d["compression"] = comp_meta
+        lay_p.write_text(json.dumps(lay_d, ensure_ascii=False), encoding="utf-8")
+        layb_p.write_text(json.dumps(layb_d, ensure_ascii=False), encoding="utf-8")
+
+        y_sup = json.loads(json.dumps(yard_orig))
+        y_sup.setdefault("objects", []).append({
+            "id": "o_r1_sup", "kind": "item_spawn", "at": shifted_pt,
+            "items": [
+                {"entity": "weapon_smg_spawn", "count": 2},
+                {"entity": "weapon_first_aid_kit_spawn", "count": 4},
+                {"entity": "weapon_ammo_spawn", "count": 1},
+            ],
+        })
+        yard_p.write_text(json.dumps(y_sup, ensure_ascii=False), encoding="utf-8")
+
+        far_pt, far_vec = spec_mod._compressed_point([9999.0, 9999.0], lay_d, ld)
+        _expect(bad, "KIT-U37 防放水：不在任何刚性块内的坐标不瞎猜、原样返回",
+                far_pt == [9999.0, 9999.0] and far_vec == (0.0, 0.0), (far_pt, far_vec))
+
+        spec_mod.run(ld)
+        sc = json.loads((ld / "spec.check.json").read_text(encoding="utf-8"))
+        sp_out = json.loads((ld / "spec.json").read_text(encoding="utf-8"))
+        r1_conn = [r for r in sc["results"] if r["group"] == "连通" and ("R1" in r["check"] or "和起点连在一起" in r["check"])]
+        r1_sup = [r for r in sc["results"] if r["group"] == "补给" and "终点安全屋 R1" in r["check"]]
+        _expect(bad, "KIT-U37：压缩关卡室外安全屋 R1（outline=null）经刚性块平移后连通全过、15 m 补给检查全过",
+                bool(r1_conn) and all(r["pass"] for r in r1_conn)
+                and all(r["pass"] for r in r1_sup),
+                ([r for r in r1_conn if not r["pass"]], [r for r in r1_sup if not r["pass"]]))
+
+        er = sp_out["end_room"]
+        els_out = json.loads((ld / "elements.json").read_text(encoding="utf-8"))["elements"]
+        ds_out = vdesign.Design(sp_out, els_out)
+        rp_end = ds_out.room_point("end_room")
+        ox, oy = sp_out["layout"]["origin_m"]
+        want_u = [(shifted_pt[0] - ox) / 0.0254, (shifted_pt[1] - oy) / 0.0254]
+        _expect(bad, "KIT-U37：spec.json 写出平移后的 end_room 坐标与 shift_m，vdesign.room_point() 精准命中压缩后位置",
+                er.get("piece") == "yard"
+                and abs(er["room"][0] - shifted_pt[0]) < 0.05 and abs(er["room"][1] - shifted_pt[1]) < 0.05
+                and er.get("shift_m") == [100.0, -50.0]
+                and rp_end is not None
+                and abs(rp_end[1][0] - want_u[0]) < 2.0 and abs(rp_end[1][1] - want_u[1]) < 2.0,
+                (er, rp_end, want_u))
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        if hasattr(project.plan, "cache_clear"):
+            project.plan.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -3477,4 +3657,5 @@ def run() -> int:
             + test_u29_r4_per_room_incremental_reuse() + test_u30_full_dump_batch_rules_and_brief_latest()
             + test_u31_hardening_dual_feature_snapshot_and_auth() + test_u32_bucket_waivers_and_r4_contract()
             + test_u33_role_rules_and_round2_advisor() + test_u34_bsp_props_entity_whitelist()
-            + test_u35_shallow_pose_waived_plan_and_feature_boundary() + test_u36_accept_morphemes_rubric_and_oob_gates())
+            + test_u35_shallow_pose_waived_plan_and_feature_boundary() + test_u36_accept_morphemes_rubric_and_oob_gates()
+            + test_u37_area_omitted_and_compressed_outdoor_saferoom())

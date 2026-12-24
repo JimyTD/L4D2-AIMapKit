@@ -56,6 +56,48 @@ def door_world(spec, door, shift=(0, 0)):
     return level_frame(spec, door.get("frame"), shift).xy(*door["at"])
 
 
+def _load_compression_blocks(lay: dict, level_dir: Path) -> list[tuple[Polygon, tuple[float, float]]]:
+    """Return [(block_region_polygon, (vx, vy))] when layout compression is enabled and result vectors exist."""
+    comp = lay.get("compression") or {}
+    if not (isinstance(comp, dict) and comp.get("used") and comp.get("file")):
+        return []
+    comp_p = root() / comp["file"]
+    if not comp_p.exists():
+        comp_p = level_dir / comp["file"]
+    res_p = comp_p.with_name(comp_p.stem + ".result.json")
+    if not (comp_p.exists() and res_p.exists()):
+        return []
+    try:
+        cd = rd(comp_p)
+        cr = rd(res_p)
+    except (OSError, ValueError):
+        return []
+    vecs = cr.get("vectors_m") or {}
+    out: list[tuple[Polygon, tuple[float, float]]] = []
+    for blk in cd.get("blocks") or []:
+        reg = blk.get("region")
+        bid = blk.get("id")
+        if not reg or len(reg) < 3 or bid not in vecs:
+            continue
+        v = vecs[bid]
+        if isinstance(v, (list, tuple)) and len(v) >= 2:
+            out.append((Polygon(reg), (float(v[0]), float(v[1]))))
+    return out
+
+
+def _compressed_point(pt, lay: dict, level_dir: Path, blocks=None) -> tuple[list[float], tuple[float, float]]:
+    """Shift a raw plan coordinate [x, y] by the containing rigid block's vector when compression is enabled."""
+    px, py = float(pt[0]), float(pt[1])
+    blks = _load_compression_blocks(lay, level_dir) if blocks is None else blocks
+    if not blks:
+        return [px, py], (0.0, 0.0)
+    p = Point(px, py)
+    for poly, (vx, vy) in blks:
+        if poly.buffer(1.0).contains(p):
+            return [round(px + vx, 4), round(py + vy, 4)], (vx, vy)
+    return [px, py], (0.0, 0.0)
+
+
 def run(level_dir: Path):
     import project
     project.USED.clear()
@@ -67,6 +109,7 @@ def run(level_dir: Path):
     lay = rd(level_dir / "layout.json")
     level = lay["level"]
     shifts = {b["id"]: layout_shift(b) for b in lay["structures"]}
+    comp_blocks = _load_compression_blocks(lay, level_dir)
     dec = decisions()
     _, lvl = plan_level(level)
     events = rd(level_dir / "events.json")["events"] if (level_dir / "events.json").exists() else []
@@ -167,7 +210,8 @@ def run(level_dir: Path):
             sid = next((bid for bid, b in blds.items() if b["outline"] == r["outline"]), None)
             return ("structure", sid) if sid else None
         door = r.get("entry") or r.get("exit") or r["room"]
-        aid = next((aid for aid, a in areas.items() if a.buffer(3.0).contains(Point(door))), None)
+        door_sh, _ = _compressed_point(door, lay, level_dir, comp_blocks)
+        aid = next((aid for aid, a in areas.items() if a.buffer(3.0).contains(Point(door_sh))), None)
         return ("area", aid) if aid else None
 
     start_n, end_n = room_node(lvl["start_room"]), room_node(lvl["end_room"])
@@ -320,6 +364,8 @@ def run(level_dir: Path):
                                 sp_key = end_key
                 in_room = [x for x in supply_objs if (x["space"] == sp_key if sp_key else x["pid"] == bid)]
             else:
+                rm_sh, _ = _compressed_point(room["room"], lay, level_dir, comp_blocks)
+                pt = Point(rm_sh)
                 in_room = [x for x in supply_objs if x["pt"].distance(pt) <= near_r]
             check_reqs(f"{label} {rid}", in_room, reqs)
 
@@ -403,6 +449,30 @@ def run(level_dir: Path):
                 if ev is not None:
                     ok("彩蛋", f"彩蛋物件 {pid}/{o.get('id')} 触发的事件 {fid} 同步标了 easter_egg: true",
                        bool(ev.get("easter_egg")), "防止彩蛋事件混入主线事件统计")
+    def _export_room(rid: str, node):
+        base = {"id": rid, **rooms[rid], "piece": node[1] if node else None}
+        if base.get("outline"):
+            bid = node[1] if node and node[0] == "structure" else None
+            sh = shifts.get(bid, (0.0, 0.0)) if bid else (0.0, 0.0)
+            if abs(sh[0]) > 1e-6 or abs(sh[1]) > 1e-6:
+                for fk in ("room", "entry", "exit"):
+                    v = base.get(fk)
+                    if isinstance(v, (list, tuple)) and len(v) >= 2:
+                        base[fk] = [round(float(v[0]) + sh[0], 4), round(float(v[1]) + sh[1], 4)]
+                base["shift_m"] = [round(sh[0], 3), round(sh[1], 3)]
+        elif comp_blocks:
+            applied_v = (0.0, 0.0)
+            for fk in ("room", "entry", "exit"):
+                v = base.get(fk)
+                if isinstance(v, (list, tuple)) and len(v) >= 2:
+                    shifted, vec = _compressed_point(v, lay, level_dir, comp_blocks)
+                    if abs(vec[0]) > 1e-6 or abs(vec[1]) > 1e-6:
+                        base[fk] = shifted
+                        applied_v = vec
+            if abs(applied_v[0]) > 1e-6 or abs(applied_v[1]) > 1e-6:
+                base["shift_m"] = [round(applied_v[0], 3), round(applied_v[1], 3)]
+        return base
+
     spec = {
         "schema": "detail.spec/1.0",
         "level": level, "name": lvl["name"],
@@ -411,8 +481,8 @@ def run(level_dir: Path):
             **{k: layb[k] for k in ("convention", "origin_m", "origin_why", "default_ground_m", "compression")},
             **({"environment": layb["environment"]} if "environment" in layb else ({"environment": lay["environment"]} if "environment" in lay else {})),
         },
-        "start_room": {"id": lvl["start_room"], **rooms[lvl["start_room"]], "piece": start_n[1] if start_n else None},
-        "end_room": {"id": lvl["end_room"], **rooms[lvl["end_room"]], "piece": end_n[1] if end_n else None},
+        "start_room": _export_room(lvl["start_room"], start_n),
+        "end_room": _export_room(lvl["end_room"], end_n),
         "piece_order": path,
         "structures": [{**inst[b["id"]], "data": built[b["id"]]} for b in lay["structures"]],
         "areas": [{"id": s["id"], "file": s["file"], "data": built[s["id"]]} for s in lay["areas"]],

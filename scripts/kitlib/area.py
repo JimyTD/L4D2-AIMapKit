@@ -45,6 +45,26 @@ def structure_shift(level, file):
             return layout_shift(b)
     return (0, 0)
 
+
+def _level_omitted_outlines(level) -> set[str]:
+    """Outlines explicitly marked grade=='省略' in this level's grades.json (D1 single source)."""
+    if level is None:
+        return set()
+    gp = level_dir(level) / "grades.json"
+    if not gp.exists():
+        return set()
+    try:
+        data = json.loads(gp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    rows = data.get("structures") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    return {
+        str(r.get("outline"))
+        for r in (rows or [])
+        if isinstance(r, dict) and r.get("grade") == "省略" and r.get("outline")
+    }
+
+
 BUILDING_GRADES = {"可进入", "外立面", "远景", "省略"}
 SEG_KINDS = {"building", "blocker", "barrier", "exit"}
 SITE_OBJ_KINDS = {"button", "item_spawn", "alarm", "clutter_block", "prop", "event_door", "fire", "infected", "vehicle"}
@@ -246,14 +266,26 @@ def check(spec, world, dec, srcs, plan_level):
                okf or bool(g.get("pending")), f or g.get("pending", "缺"))
         elif g["grade"] == "远景":
             ok("级别交付", f"{g.get('name')} 远景：写了高度和外观", bool(g.get("height_m")) and bool(g.get("look")))
+    level_omitted = _level_omitted_outlines(spec.get("level"))
     for b in world.buildings:
         if b.geom.geom_type != "Polygon" or b.geom.area < 60:
             continue
         if b.geom.intersects(area):
             ok("分级", f"范围内的楼 {b.name or b.id} 已分级", b.id in graded, graded.get(b.id, {}).get("grade", "缺"))
         if b.geom.distance(all_route) < 25:
-            ok("分级", f"离路线 25 m 内的楼 {b.name or b.id} 已分级且至少是外立面",
-               b.id in graded and graded[b.id]["grade"] in ("可进入", "外立面"), graded.get(b.id, {}).get("grade", "缺"))
+            g_ent = graded.get(b.id)
+            g_val = g_ent.get("grade") if isinstance(g_ent, dict) else None
+            if g_val == "省略":
+                has_note = bool(str(g_ent.get("note") or "").strip())
+                in_grades = b.id in level_omitted
+                omit_ok = has_note and in_grades
+                detail = "省略（已与 grades.json 一致）" if omit_ok else (
+                    "省略（缺 note 说明理由）" if not has_note else "省略（未在 grades.json 同步标省略）"
+                )
+                ok("分级", f"离路线 25 m 内的楼 {b.name or b.id} 已分级且至少是外立面", omit_ok, detail)
+            else:
+                ok("分级", f"离路线 25 m 内的楼 {b.name or b.id} 已分级且至少是外立面",
+                   b.id in graded and g_val in ("可进入", "外立面"), g_val or "缺")
 
     # ---- blockers and passages ----
     block_h = dec["block_min_h_u"]
