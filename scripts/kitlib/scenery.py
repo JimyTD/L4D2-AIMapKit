@@ -957,8 +957,36 @@ def cast(tris, idx, p, reach, el=EL_BAND, step=YAW_STEP):
     return out_d, out_i
 
 
+def _unwalkable_water_region(design, dec):
+    """Unwalkable deep/hazardous water polygon to exclude from outdoor eye-height sample points,
+    while preserving any overlapping walkable ground (bridges, boardwalks, islands, shallow water)."""
+    gtypes_raw = _opt(dec, "ground_types", []) or []
+    gtypes = {g.get("id"): g for g in gtypes_raw if isinstance(g, dict) and g.get("id")}
+    water_polys = []
+    walk_polys = []
+    for a in design.areas.values():
+        for g in (a.get("data") or {}).get("ground") or []:
+            p = ground_polys(g)
+            if p is None or p.is_empty:
+                continue
+            surf = str(g.get("surface") or "")
+            gdef = gtypes.get(surf) or {}
+            is_unwalkable = (gdef.get("walkable") is False)
+            is_water_or_haz = (canon_surface(surf) == "water" or "water" in g or bool(gdef.get("hazard")))
+            if is_unwalkable and is_water_or_haz:
+                water_polys.append(p)
+            elif gdef.get("walkable", True) is not False:
+                walk_polys.append(p)
+    if not water_polys:
+        return None
+    w_union = unary_union(water_polys)
+    if walk_polys:
+        w_union = w_union.difference(unary_union(walk_polys))
+    return w_union if not w_union.is_empty else None
+
+
 def samples(md, design, dec):
-    """室外采样点：开放区可玩范围 12.5 m 网格，去掉可进入楼里、上方 6 m 内有顶的（半室外）、站不住的。
+    """室外采样点：开放区可玩范围 12.5 m 网格，去掉可进入楼里、不可站立深水/致死水面、上方 6 m 内有顶的（半室外）、站不住的。
 
     返回 (点列表, 反推室外面积 m²)。纯室内关返回空表，N1/N2 记“不适用”。"""
     import numpy as np
@@ -967,12 +995,17 @@ def samples(md, design, dec):
     if not polys:
         return [], 0.0
     site = unary_union(polys)
+    holes = [_building_footprint(st).buffer(0.2) for a in design.areas.values()
+             for st in a["data"].get("structures") or [] if st.get("grade") == "可进入" and st.get("footprint_m")]
+    open_site = site.difference(unary_union(holes)) if holes else site
+    water_hole = _unwalkable_water_region(design, dec)
+    if water_hole is not None:
+        trimmed = open_site.difference(water_hole)
+        if not trimmed.is_empty and trimmed.area > 1e-3:
+            open_site = trimmed
 
     def by_design():
         """只按设计坐标取点，不读地图几何。"""
-        holes = [_building_footprint(st).buffer(0.2) for a in design.areas.values()
-                 for st in a["data"].get("structures") or [] if st.get("grade") == "可进入" and st.get("footprint_m")]
-        open_site = site.difference(unary_union(holes)) if holes else site
         step = float(val(dec, "scene_ray_step_m"))
         pts, minx, miny, maxx, maxy = [], *open_site.bounds
         y = miny + step / 2
@@ -986,12 +1019,6 @@ def samples(md, design, dec):
         return pts
 
     step_m = float(val(dec, "scene_ray_step_m"))
-    holes = []
-    for a in design.areas.values():
-        for st in a["data"].get("structures") or []:
-            if st.get("grade") == "可进入" and st.get("footprint_m"):
-                holes.append(_building_footprint(st).buffer(0.2))
-    open_site = site.difference(unary_union(holes)) if holes else site
     cand, minx, miny, maxx, maxy = [], *open_site.bounds
     y = miny + step_m / 2
     while y < maxy:
@@ -1256,13 +1283,14 @@ VEG_TYPES = ("tree", "tree_line", "hedge")
 def owner(reg, x, y, z_m=None, tol=0.6, for_face=False, exclude_ground=False, exclude_skybox=False):
     """(x,y) 米落在哪个登记对象里。
 
-    1) 按 tol 外扩缓冲收集命中对象（不用严格 poly.contains，避免建筑外墙面正好落轮廓边界上时被更大的 ground 排挤）。
+    1) 按 tol 外扩缓冲收集命中对象，确保建筑外墙边界与微小误差不会无主；
     2) 对笔刷面（for_face=True），若同时命中建筑/地面与纯模型植被树带，优先归建筑/地面（不让树带抢楼面；
        仅命中树带时仍归树带，保证 brushtrees 坏样本照常被 N8 拦下）。
     3) 若 exclude_ground=True（用于高 > 0.6 m 竖直世界面），先排除 ground 候选再按面积取最小，
        既保留空地未登记围挡/横幅返回 None 报 N1，又避免紧贴铺地的已登记楼墙被更小地面抢走后无回退。
     4) 若 exclude_skybox=True（用于主图世界面），排除 place=='skybox' 对象，防止 3D 天空盒对象跨层抢占主图基础地面。
-    5) 同优先级多个时取面积最小的那个（共墙归小的）。"""
+    5) 严格轮廓内命中优先（poly.distance(pt) <= 1e-3），仅无严格命中时再回退 tol 外扩缓冲，防止紧邻小轮廓靠缓冲抢走相邻大楼内部面。
+    6) 同优先级多个时取面积最小的那个（共墙归小的）。"""
     pt = Point(x, y)
     hits = [r for r in reg if (z_m is None or r["z0"] - tol <= z_m <= r["z1"] + tol)
             and r.get("pb") is not None
@@ -1281,6 +1309,9 @@ def owner(reg, x, y, z_m=None, tol=0.6, for_face=False, exclude_ground=False, ex
             non_fx = [r for r in hits if r["kind"] != "fixture"]
             if non_fx:
                 hits = non_fx
+    strict = [r for r in hits if r["poly"].distance(pt) <= 1e-3]
+    if strict:
+        hits = strict
     return min(hits, key=lambda r: r["area"])
 
 
@@ -1777,23 +1808,35 @@ def _bands(c, rep, reg, pts, vista, route, dec):
     bad = []
     for p in _pick(pts, 200):
         q = Point(p[0] / U, p[1] / U)
+        rings = [q.buffer(far, quad_segs=16) for far in bands]
         for k, far in enumerate(bands):
             near = 0.0 if k == 0 else bands[k - 1]
+            ring = rings[0] if k == 0 else rings[k].difference(rings[k - 1])
             hits = []
             for o in objs:
                 d = o["poly"].distance(q)
-                if k == 0:
-                    if not (0.0 <= d <= far):
-                        continue
-                elif not (near < d <= far):
+                if d > far:
                     continue
-                w = max(o["poly"].bounds[2] - o["poly"].bounds[0], o["poly"].bounds[3] - o["poly"].bounds[1])
-                deg = 180.0 if d <= 1e-6 else angle_deg(w, d)
-                # 按真实 type 认，不按 boundary_kind：一块牌子挂上 boundary_kind: tree_line 不能顶替树带。
+                # 按真实类型先滤再求交，避免无谓多边形运算
                 kind = o.get("type") or ("building" if o["kind"] == "structure" else "")
-                if k <= 1:
-                    if kind not in ("building_row", "building", "tree_line"):
+                if k <= 1 and kind not in ("building_row", "building", "tree_line"):
+                    continue
+                if k == 0:
+                    deg = 180.0 if d <= 1e-6 else angle_deg(
+                        max(o["poly"].bounds[2] - o["poly"].bounds[0], o["poly"].bounds[3] - o["poly"].bounds[1]), d
+                    )
+                else:
+                    if not o["poly"].intersects(ring):
                         continue
+                    part = o["poly"].intersection(ring)
+                    if part.is_empty:
+                        continue
+                    # 仅对落在本环带内的实际部分计角宽（防止只伸进 0.5 m 边角就糊弄过去；横跨环带的整栋楼/树林则如实计入）
+                    pb = part.bounds
+                    w = max(pb[2] - pb[0], pb[3] - pb[1])
+                    d_eff = max(near, part.distance(q))
+                    deg = angle_deg(w, d_eff)
+                if k <= 1:
                     if seg_min <= 0 or deg < near_min:
                         continue
                 elif deg < seg_min:

@@ -4084,6 +4084,116 @@ def test_u40_ident_area_structure_shift() -> int:
     return bad[0]
 
 
+def test_u41_owner_strict_water_samples_and_band_rings() -> int:
+    """KIT-U41 (P-kit-scenery-owner-water-bands-20261224):
+    1) scenery.owner() prefers strict interior hits (dist<=1e-3) before falling back to tol=0.6 buffer,
+       so an adjacent smaller building never steals faces strictly inside a larger neighbor (while unowned stays None);
+    2) scenery.samples() excludes unwalkable deep/hazardous water while preserving walkable bridges/shallow water/land;
+    3) scenery._bands() tests true intersection with [near, far] rings so a large building spanning 22-80 m
+       satisfies both 0-25 m and 25-60 m, while a tiny sliver or genuinely missing band still fails."""
+    import scenery
+    import vdesign
+    import verify
+    from shapely.geometry import LineString, Polygon
+    from shapely.prepared import prep
+
+    bad = [0]
+
+    # 1) Adjacent non-overlapping buildings (inter area = 0): strict interior hit beats smaller neighbor's 0.6 m buffer
+    p_main = Polygon([(0, 0), (60, 0), (60, 40), (0, 40)])       # area 2400
+    p_gate = Polygon([(60, 10), (70, 10), (70, 25), (60, 25)])   # area 150, touches at x=60 (inter area = 0)
+    reg_adj = [
+        {"id": "structure:main_hall", "kind": "structure", "place": "main",
+         "poly": p_main, "pb": prep(p_main.buffer(0.6)), "area": p_main.area, "z0": -8.0, "z1": 25.0},
+        {"id": "structure:gate_small", "kind": "structure", "place": "main",
+         "poly": p_gate, "pb": prep(p_gate.buffer(0.6)), "area": p_gate.area, "z0": -8.0, "z1": 12.0},
+    ]
+    # Point at x=59.7 (0.3 m inside main_hall, 0.3 m outside gate_small within 0.6 m buffer) -> MUST belong to main_hall
+    o_in_main = scenery.owner(reg_adj, 59.7, 17.5, 5.0, for_face=True, exclude_skybox=True)
+    # Point at x=60.3 (strictly inside gate_small) -> MUST belong to gate_small
+    o_in_gate = scenery.owner(reg_adj, 60.3, 17.5, 5.0, for_face=True, exclude_skybox=True)
+    # Point at x=70.4 (outside both, within 0.6 m buffer of gate_small) -> buffer fallback still resolves to gate_small
+    o_buf = scenery.owner(reg_adj, 70.4, 17.5, 5.0, for_face=True, exclude_skybox=True)
+    # Point at x=90.0 (unregistered empty ground) -> MUST stay None (N1 anti-cheat)
+    o_none = scenery.owner(reg_adj, 90.0, 17.5, 5.0, for_face=True, exclude_skybox=True)
+    _expect(bad, "KIT-U41：邻接无重叠双建筑严格命中优先（小门楼不靠 0.6 m 缓冲抢主馆内部面），外墙缓冲回退与无主 None 保持不变",
+            (o_in_main or {}).get("id") == "structure:main_hall"
+            and (o_in_gate or {}).get("id") == "structure:gate_small"
+            and (o_buf or {}).get("id") == "structure:gate_small"
+            and o_none is None,
+            (o_in_main, o_in_gate, o_buf, o_none))
+
+    # 2) samples() excludes unwalkable deep_water while preserving walkable bridge, paving, and shallow_water
+    spec_water = {
+        "layout": {"origin_m": [0.0, 0.0]},
+        "structures": [],
+        "areas": [{
+            "id": "lake_area",
+            "data": {
+                "area": [[0, 0], [100, 0], [100, 40], [0, 40]],
+                "elev_m": 0.0,
+                "ground": [
+                    {"id": "g_deep", "surface": "deep_water", "polys": [[[0, 0], [50, 0], [50, 40], [0, 40]]]},
+                    {"id": "g_bridge", "surface": "paving", "polys": [[[20, 14], [36, 14], [36, 26], [20, 26]]]},
+                    {"id": "g_shallow", "surface": "shallow_water", "polys": [[[50, 0], [75, 0], [75, 40], [50, 40]]]},
+                    {"id": "g_land", "surface": "paving", "polys": [[[75, 0], [100, 0], [100, 40], [75, 40]]]},
+                ],
+            },
+        }],
+    }
+    ds_w = vdesign.Design(spec_water, [])
+    md_empty = type("MdEmpty", (), {"solids": lambda self: []})()
+    dec_w = {
+        "scene_ray_step_m": 10.0,
+        "scene_shelter_m": 6.0,
+        "ground_types": [
+            {"id": "deep_water", "walkable": False, "hazard": {"trigger": "trigger_hurt", "damage": 200, "damagetype": 16384}},
+            {"id": "shallow_water", "walkable": True},
+            {"id": "paving", "walkable": True},
+        ],
+    }
+    pts_w, _ = scenery.samples(md_empty, ds_w, dec_w)
+    pts_m = [(p[0] / scenery.U, p[1] / scenery.U) for p in pts_w]
+    has_deep_only = any(x < 50.0 and not (20.0 <= x <= 36.0 and 14.0 <= y <= 26.0) for x, y in pts_m)
+    has_bridge = any(20.0 <= x <= 36.0 and 14.0 <= y <= 26.0 for x, y in pts_m)
+    has_shallow = any(50.0 <= x <= 75.0 for x, y in pts_m)
+    has_land = any(x > 75.0 for x, y in pts_m)
+    _expect(bad, "KIT-U41：室外采样跳过不可站立深水（walkable=False），严格保留桥面、浅水与铺装采样点",
+            (not has_deep_only) and has_bridge and has_shallow and has_land, pts_m)
+
+    # 3) _bands() ring intersection: building spanning 20-80 m satisfies BOTH 0-25 m and 25-60 m;
+    #    tiny 0.4 m poke past 25 m does NOT satisfy 25-60 m; genuinely missing 60-120 m still fails.
+    p_span = Polygon([(20, -25), (80, -25), (80, 25), (20, 25)])     # spans 20..80 m from origin (0, 0)
+    p_far = Polygon([(130, -30), (160, -30), (160, 30), (130, 30)])  # in 120..150 m
+    reg_span = [
+        {"id": "structure:big_span", "kind": "structure", "type": "building", "poly": p_span, "z0": 0.0, "z1": 16.0},
+        {"id": "structure:far_bldg", "kind": "structure", "type": "building", "poly": p_far, "z0": 0.0, "z1": 20.0},
+    ]
+    dec_b = {
+        "scene_depth_bands_m": [25, 60, 120, 150],
+        "scene_segment_min_deg": 3,
+        "scene_near_band_min_deg": 10,
+        "scene_near_band_min_h_m": 3.0,
+    }
+    rep_b = verify.Report()
+    scenery._bands(None, rep_b, reg_span, [[0.0, 0.0, 64.0]], [], LineString([(0, 0), (10, 0)]), dec_b)
+    miss_bands = [f.get("band") or f["what"] for f in rep_b.findings if f["check"] == "N2"]
+    _expect(bad, "KIT-U41：_bands 按环带交集判段——横跨 20–80 m 大楼覆盖 0–25/25–60/60–120 m，全 4 段通过",
+            miss_bands == [], miss_bands)
+
+    # Anti-cheat: building from 10..25.4 m (tiny 0.4 m sliver in 25-60 m, width 2 m -> deg < 10°) MUST fail 25-60 m
+    p_sliver = Polygon([(10, -1), (25.4, -1), (25.4, 1), (10, 1)])
+    reg_sliver = [
+        {"id": "structure:sliver_bldg", "kind": "structure", "type": "building", "poly": p_sliver, "z0": 0.0, "z1": 12.0},
+    ]
+    rep_sl = verify.Report()
+    scenery._bands(None, rep_sl, reg_sliver, [[0.0, 0.0, 64.0]], [], LineString([(0, 0), (10, 0)]), dec_b)
+    sl_msgs = [f["what"] for f in rep_sl.findings if f["check"] == "N2"]
+    _expect(bad, "KIT-U41 防放水：仅伸进 25–60 m 环带 0.4 m 边角（角宽不足）与真缺环带仍照报 N2",
+            any("25–60 m" in m for m in sl_msgs) and any("60–120 m" in m for m in sl_msgs), sl_msgs)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -4099,4 +4209,5 @@ def run() -> int:
             + test_u33_role_rules_and_round2_advisor() + test_u34_bsp_props_entity_whitelist()
             + test_u35_shallow_pose_waived_plan_and_feature_boundary() + test_u36_accept_morphemes_rubric_and_oob_gates()
             + test_u37_area_omitted_and_compressed_outdoor_saferoom() + test_u38_footprint_shift_and_n4_ground_skybox()
-            + test_u39_blind_feature_text_boundaries() + test_u40_ident_area_structure_shift())
+            + test_u39_blind_feature_text_boundaries() + test_u40_ident_area_structure_shift()
+            + test_u41_owner_strict_water_samples_and_band_rings())
