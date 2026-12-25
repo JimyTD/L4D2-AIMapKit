@@ -1182,6 +1182,21 @@ def _skybox_leafs(md):
     return island
 
 
+def _ground_z_range(g: dict) -> tuple[float, float]:
+    """KIT-U52: read (z_lo, z_hi) in metres from steps.z_m / profile.z_m / points.at[*][2], falling back to elev_m."""
+    zs: list[float] = []
+    if isinstance(g.get("steps"), dict) and isinstance(g["steps"].get("z_m"), list):
+        zs += [float(v) for v in g["steps"]["z_m"] if isinstance(v, (int, float))]
+    if isinstance(g.get("profile"), dict) and isinstance(g["profile"].get("z_m"), list):
+        zs += [float(v) for v in g["profile"]["z_m"] if isinstance(v, (int, float))]
+    if isinstance(g.get("points"), dict) and isinstance(g["points"].get("at"), list):
+        zs += [float(row[2]) for row in g["points"]["at"] if isinstance(row, (list, tuple)) and len(row) >= 3 and isinstance(row[2], (int, float))]
+    if zs:
+        return min(zs), max(zs)
+    z = float(g.get("elev_m") or 0.0)
+    return z, z
+
+
 def _registry_design(design):
     """登记对象，设计坐标。只给 registry() 用。"""
     from shapely.affinity import translate
@@ -1313,17 +1328,18 @@ def _registry_design(design):
             p = ground_polys(g)
             if p is None or p.is_empty:
                 continue
-            area_grounds.append((g, p, float(g.get("elev_m") or 0.0), canon_surface(g.get("surface"))))
-        non_water_z = [z for _, _, z, sf in area_grounds if sf != "water"]
-        area_min_elev = min(non_water_z) if non_water_z else (min(z for _, _, z, _ in area_grounds) if area_grounds else 0.0)
-        for g, p, z, sf in area_grounds:
+            z_lo, z_hi = _ground_z_range(g)
+            area_grounds.append((g, p, z_lo, z_hi, canon_surface(g.get("surface"))))
+        non_water_z = [z_lo for _, _, z_lo, _, sf in area_grounds if sf != "water"]
+        area_min_elev = min(non_water_z) if non_water_z else (min(z_lo for _, _, z_lo, _, _ in area_grounds) if area_grounds else 0.0)
+        for g, p, z_lo, z_hi, sf in area_grounds:
             # 地面的高度带要有界：不然广场中间一个灰盒子会被算成“地面”，N6 的材质对账也永远对不上。
-            # KIT-U42：仅对明显高于本开放区基准地面（> area_min_elev + 0.6 m）的高台/立体台阶记录支撑底标高，
-            # 供 _owner_at 回退认领台面以下实心支撑侧壁（平地地面与高出台面的违建挡墙绝不放行）。
-            is_elevated = (sf != "water" and z > area_min_elev + 0.6)
-            support_z0 = min(z - 0.5, area_min_elev - 0.5) if is_elevated else (z - 0.5)
-            out.append({"id": f"ground:{g.get('id')}", "kind": "ground", "poly": p, "z0": z - 0.5, "z1": z + 3.0,
-                        "elev_m": z, "elev_rel": round(z - area_min_elev, 3),
+            # KIT-U42/U52：仅对明显高于本开放区基准地面（> area_min_elev + 0.6 m）的高台/立体台阶/坡面记录支撑底标高，
+            # 供 _owner_at 回退认领台面以下实心支撑侧壁（平地地面与高出最高台面的违建挡墙绝不放行）。
+            is_elevated = (sf != "water" and z_hi > area_min_elev + 0.6)
+            support_z0 = min(z_lo - 0.5, area_min_elev - 0.5) if is_elevated else (z_lo - 0.5)
+            out.append({"id": f"ground:{g.get('id')}", "kind": "ground", "poly": p, "z0": z_lo - 0.5, "z1": z_hi + 3.0,
+                        "elev_m": z_hi, "elev_rel": round(z_hi - area_min_elev, 3),
                         "is_elevated": is_elevated, "support_z0": support_z0,
                         "area_id": aid,
                         "surface": sf, "material": g.get("material"), "detail": g.get("detail"),

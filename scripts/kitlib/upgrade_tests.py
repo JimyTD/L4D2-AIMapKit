@@ -5402,6 +5402,76 @@ def test_u51_scenery_struct_true_height() -> int:
     return bad[0]
 
 
+def test_u52_ground_steps_profile_points_z_range() -> int:
+    """KIT-U52: ground registry reads steps.z_m / profile.z_m / points.at[*][2] while keeping flat & over-height strict."""
+    import numpy as np
+    import scenery
+
+    bad = [0]
+    U = scenery.U
+    design = type("DesU52", (), {
+        "spec": {"layout": {"origin_m": [0.0, 0.0]}},
+        "structs": {},
+        "areas": {
+            "a1": {
+                "id": "a1",
+                "data": {
+                    "structures": [], "scenery": [], "fixtures": [],
+                    "ground": [
+                        {"id": "g_flat", "surface": "paving", "elev_m": 0.15, "material": "m/pave",
+                         "polys": [[[0, 0], [40, 0], [40, 20], [0, 20]]]},
+                        {"id": "g_steps", "surface": "paving", "material": "m/pave",
+                         "steps": {"line": [[10, 20], [10, 35]], "z_m": [0.15, 5.0], "riser_m": 0.15},
+                         "polys": [[[0, 20], [20, 20], [20, 35], [0, 35]]]},
+                        {"id": "g_ramp", "surface": "road", "material": "m/road",
+                         "profile": {"line": [[20, 20], [40, 20]], "z_m": [0.15, 2.5]},
+                         "polys": [[[20, 20], [40, 20], [40, 35], [20, 35]]]},
+                        {"id": "g_pts", "surface": "grass", "material": "m/grass",
+                         "points": {"at": [[40, 0, 0.15], [60, 0, 1.8], [50, 20, 3.2]]},
+                         "polys": [[[40, 0], [60, 0], [60, 20], [40, 20]]]},
+                    ],
+                },
+            }
+        },
+    })()
+    reg = scenery.registry(design)
+    by_id = {r["id"]: r for r in reg}
+    r_flat = by_id["ground:g_flat"]
+    r_steps = by_id["ground:g_steps"]
+    r_ramp = by_id["ground:g_ramp"]
+    r_pts = by_id["ground:g_pts"]
+
+    _expect(bad, "KIT-U52 正例（steps.z_m）：读取 [0.15, 5.0] 正确设置 elev_m=5.0、z1=8.0、is_elevated=True、elev_rel=4.85",
+            abs(r_steps["elev_m"] - 5.0) < 1e-3 and abs(r_steps["z1"] - 8.0) < 1e-3
+            and r_steps["is_elevated"] is True and abs(r_steps["elev_rel"] - 4.85) < 1e-3,
+            str({k: r_steps[k] for k in ("z0", "z1", "elev_m", "elev_rel", "is_elevated", "support_z0")}))
+    _expect(bad, "KIT-U52 正例（profile.z_m & points.at）：坡面与测点地面准确读取最大顶标高并标 is_elevated",
+            abs(r_ramp["elev_m"] - 2.5) < 1e-3 and r_ramp["is_elevated"] is True
+            and abs(r_pts["elev_m"] - 3.2) < 1e-3 and r_pts["is_elevated"] is True,
+            f"ramp={r_ramp['elev_m']} pts={r_pts['elev_m']}")
+    _expect(bad, "KIT-U52 反例（平地不变）：普通平地 g_flat 保持 is_elevated=False、elev_rel=0.0",
+            r_flat["is_elevated"] is False and abs(r_flat["elev_rel"]) < 1e-3, str(r_flat["is_elevated"]))
+
+    # Verify _owner_at for vertical faces:
+    # tri 0: tall step riser/side wall (z=1.0..4.8 m) inside g_steps -> MUST belong to g_steps
+    # tri 1: illegal wall above g_steps top (z=5.0..7.5 m, hi=7.5 > 5.0+0.6) -> MUST return None (N1)
+    # tri 2: illegal wall on flat g_flat (z=0.15..2.5 m) -> MUST return None (N1)
+    ctr = np.array([[10.0 * U, 28.0 * U, 3.8 * U], [10.0 * U, 28.0 * U, 6.2 * U], [10.0 * U, 10.0 * U, 1.3 * U]], float)
+    lo = np.array([[10.0 * U, 28.0 * U, 1.0 * U], [10.0 * U, 28.0 * U, 5.0 * U], [10.0 * U, 10.0 * U, 0.15 * U]], float)
+    hi = np.array([[10.0 * U, 28.0 * U, 4.8 * U], [10.0 * U, 28.0 * U, 7.5 * U], [10.0 * U, 10.0 * U, 2.5 * U]], float)
+    tris = type("TrisU52", (), {
+        "obj": [None, None, None], "ctr": ctr, "lo": lo, "hi": hi,
+        "vert": np.array([True, True, True], bool), "kind": ["face", "face", "face"],
+    })()
+    own_step = scenery._owner_at(tris, reg, 0)
+    own_over = scenery._owner_at(tris, reg, 1)
+    own_flat = scenery._owner_at(tris, reg, 2)
+    _expect(bad, "KIT-U52 竖面归属：大台阶 4.8 m 支撑侧壁归属 g_steps；超顶 7.5 m 违建墙与平地围挡均返回 None（零放水）",
+            own_step is r_steps and own_over is None and own_flat is None,
+            f"step={own_step and own_step['id']} over={own_over and own_over['id']} flat={own_flat and own_flat['id']}")
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -5426,4 +5496,5 @@ def run() -> int:
             + test_u47_asset_routing_mesh_generator_and_docs()
             + test_u48_optional_mesh_gen_p0_and_doctor()
             + test_u50_nested_facade_prop_owner()
-            + test_u51_scenery_struct_true_height())
+            + test_u51_scenery_struct_true_height()
+            + test_u52_ground_steps_profile_points_z_range())
