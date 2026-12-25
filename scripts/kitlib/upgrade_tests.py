@@ -5324,6 +5324,84 @@ def test_u50_nested_facade_prop_owner() -> int:
     return bad[0]
 
 
+def test_u51_scenery_struct_true_height() -> int:
+    """KIT-U51: registry reads exact top z from design.structs storeys + parapet/roof_boxes (incl. tiers)."""
+    import scenery
+
+    bad = [0]
+    U = scenery.U
+    fp_main = [[0, 0], [30, 0], [30, 20], [0, 20]]
+    fp_tier = [[5, 5], [25, 5], [25, 15], [5, 15]]
+    fp_far = [[60, 0], [80, 0], [80, 15], [60, 15]]
+    design = type("DesU51", (), {
+        "spec": {"layout": {"origin_m": [0.0, 0.0]}},
+        "structs": {
+            "b_main": {
+                "origin_hammer": [0.0, 0.0, round(0.15 * U, 2)],
+                "data": {
+                    "outline": "way/1001",
+                    "storeys": [
+                        {"level": 1, "elevation_m": 0.0, "height_m": 5.0},
+                        {"level": 2, "elevation_m": 5.0, "height_m": 4.5},
+                        {"level": 3, "elevation_m": 9.5, "height_m": 4.5},
+                        {"level": 4, "elevation_m": 14.0, "height_m": 4.5},
+                        {"level": 5, "elevation_m": 18.5, "height_m": 4.5},
+                        {"level": 6, "elevation_m": 23.0, "height_m": 4.5},
+                        {"level": 7, "elevation_m": 27.5, "height_m": 4.5},
+                        {"level": 8, "elevation_m": 32.0, "height_m": 4.6},
+                    ],
+                    "shell": {
+                        "parapet_m": 1.4,
+                        "roof_boxes": [{"id": "rb_sky", "h_m": 1.8}],
+                        "tiers": [
+                            {"outline": "way/1002", "levels": [1, 2, 3], "parapet_m": 1.0},
+                        ],
+                    },
+                },
+            }
+        },
+        "areas": {
+            "a1": {
+                "id": "a1",
+                "data": {
+                    "structures": [
+                        {"outline": "way/1001", "name": "高楼主体", "grade": "可进入", "levels": "8", "footprint_m": fp_main},
+                        {"outline": "way/1002", "name": "三层退台", "grade": "外立面", "levels": "3", "footprint_m": fp_tier},
+                        {"outline": "way/2001", "name": "普通远景楼", "grade": "远景", "levels": "6", "footprint_m": fp_far},
+                    ],
+                    "scenery": [], "ground": [], "fixtures": [],
+                },
+            }
+        },
+    })()
+
+    reg = scenery.registry(design)
+    by_id = {r["id"]: r for r in reg}
+    r_main = by_id["structure:way/1001"]
+    r_tier = by_id["structure:way/1002"]
+    r_far = by_id["structure:way/2001"]
+
+    # 1. Positive: detailed 8F building gets exact 0.15 + 36.6 + 1.8 = 38.55 m (NOT 8*3.3=26.4 m)
+    _expect(bad, "KIT-U51 正例（详设高楼）：按 origin_z + storeys + max(parapet, roof_box) 精确计算 z1=38.55 m",
+            abs(r_main["z1"] - 38.55) < 0.02 and r_main["declared_h"] is None,
+            f"z1={r_main['z1']}, declared_h={r_main['declared_h']}")
+    # 2. Positive: stepped tier gets exact 0.15 + 14.0 + 1.0 = 15.15 m (NOT 3*3.3=9.9 m)
+    _expect(bad, "KIT-U51 正例（退台 tiers）：按子层段 levels=[1,2,3] + parapet 精确计算 z1=15.15 m",
+            abs(r_tier["z1"] - 15.15) < 0.02, f"z1={r_tier['z1']}")
+    # 3. Positive: real top facade & skylight at z=37.5 m now owned by way/1001
+    own_ok = scenery.owner(reg, 15.0, 10.0, 37.5, exclude_ground=True)
+    _expect(bad, "KIT-U51 正例（高楼面归属）：37.5 m 真实女儿墙/采光顶面归属 way/1001",
+            own_ok is r_main, f"own_ok={own_ok and own_ok['id']}")
+    # 4. Negative (anti-loophole): illegal over-height brush at z=41.0 m (>38.55+0.6) MUST still return None (report N1)
+    own_over = scenery.owner(reg, 15.0, 10.0, 41.0, exclude_ground=True)
+    _expect(bad, "KIT-U51 反例（违建超高不放水）：超出设计顶高 41.0 m 违建面仍返回 None 报 N1",
+            own_over is None, f"own_over={own_over and own_over['id']}")
+    # 5. Negative (compatibility): far building without detailed structure keeps levels * 3.3 = 19.8 m
+    _expect(bad, "KIT-U51 反例（无详设远景兼容）：无详设 6 层远景楼沿用 6*3.3=19.8 m",
+            abs(r_far["z1"] - 19.8) < 0.02, f"z1={r_far['z1']}")
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -5347,4 +5425,5 @@ def run() -> int:
             + test_u46_model_mesh_quality_and_facade_owner()
             + test_u47_asset_routing_mesh_generator_and_docs()
             + test_u48_optional_mesh_gen_p0_and_doctor()
-            + test_u50_nested_facade_prop_owner())
+            + test_u50_nested_facade_prop_owner()
+            + test_u51_scenery_struct_true_height())

@@ -1192,11 +1192,42 @@ def _registry_design(design):
     # KIT-U38: map structure OSM outline -> non-zero layout shift_m so older spec.json files exported
     # before area.export wrote shifted_m still align with compiled shifted structure geometry (without double-shifting).
     struct_shifts: dict[str, tuple[float, float]] = {}
+    struct_top_z: dict[str, float] = {}
     for _sid, _st in (getattr(design, "structs", None) or {}).items():
+        _d = _st.get("data") or {}
         _sh = _st.get("shift_m")
-        _ol = (_st.get("data") or {}).get("outline")
+        _ol = _d.get("outline")
         if _ol and isinstance(_sh, (list, tuple)) and len(_sh) >= 2 and (abs(float(_sh[0])) > 1e-6 or abs(float(_sh[1])) > 1e-6):
             struct_shifts[str(_ol)] = (float(_sh[0]), float(_sh[1]))
+        # KIT-U51: compute exact world top elevation from detailed structure storeys + parapet/roof_boxes (incl. tiers)
+        _storeys = [s for s in (_d.get("storeys") or []) if isinstance(s, dict)]
+        if _storeys:
+            _oh = _st.get("origin_hammer") or [0.0, 0.0, 0.0]
+            _base_z = float(_oh[2]) * 0.0254 if len(_oh) >= 3 else 0.0
+            _shell = _d.get("shell") or {}
+
+            def _part_top(part, level_filter=None):
+                sts = [s for s in _storeys if level_filter is None or s.get("level") in level_filter] or _storeys
+                top_s = max(float(s.get("elevation_m", 0.0)) + float(s.get("height_m", 0.0)) for s in sts)
+                raw_p = part.get("parapet_m") if isinstance(part, dict) else None
+                parapet = float(raw_p if raw_p is not None else (_shell.get("parapet_m") or 0.0))
+                rboxes = (part.get("roof_boxes") if isinstance(part, dict) else None) or []
+                rb_h = max((float(rb.get("h_m") or rb.get("height_m") or 0.0) for rb in rboxes if isinstance(rb, dict)), default=0.0)
+                return _base_z + top_s + max(parapet, rb_h)
+
+            if _ol:
+                _tz = _part_top(_shell)
+                if _tz > 0:
+                    struct_top_z[str(_ol)] = max(struct_top_z.get(str(_ol), 0.0), _tz)
+            for _tier in _shell.get("tiers") or []:
+                if not isinstance(_tier, dict):
+                    continue
+                _tol = _tier.get("outline")
+                if _tol:
+                    _lvls = set(_tier.get("levels") or []) or None
+                    _tz = _part_top(_tier, _lvls)
+                    if _tz > 0:
+                        struct_top_z[str(_tol)] = max(struct_top_z.get(str(_tol), 0.0), _tz)
 
     def _outside_main(poly_d):
         if poly_d.is_empty:
@@ -1233,6 +1264,8 @@ def _registry_design(design):
                 continue
             seen.add(key)
             h = float(st.get("height_m") or 0)
+            if ol_id and str(ol_id) in struct_top_z:
+                h = max(h, struct_top_z[str(ol_id)])
             if not h and st.get("levels"):
                 try:
                     h = float(st["levels"]) * 3.3
