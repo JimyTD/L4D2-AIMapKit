@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -285,6 +286,26 @@ def _last_log_section(log_path: Path, max_lines: int = 35) -> list[str]:
     return sec[:max_lines]
 
 
+def trivial_fixes_for(project: Path, level_tag: str | None = None) -> list[dict]:
+    """Collect `[规则自动纠错]` records from design/REVIEW-LOG.md (optionally filtered to one level `L<nn>`)."""
+    rlog = project / "design" / "REVIEW-LOG.md"
+    out: list[dict] = []
+    if rlog.is_file():
+        pat = re.compile(r"^-\s*\[规则自动纠错\]\s+(\S+)\s+(\S+)\s+trivial_fix:(\S+)\s+sha:(\S+)(?:（改动：([^）]*)）)?[：:]?(.*)$")
+        for ln in rlog.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = pat.match(ln.strip())
+            if not m:
+                continue
+            unit, dt, iid, sha, diff_s, note = m.groups()
+            if level_tag and not unit.startswith(f"{level_tag}/"):
+                continue
+            out.append({
+                "unit": unit, "date": dt, "issue_id": iid, "sha": sha,
+                "diff": (diff_s or "").strip(), "note": (note or "").strip(),
+            })
+    return out
+
+
 ROLE_IRON_RULES: dict[str, list[str]] = {
     "controller": [
         "纯监工不干执行活：不写业务代码、不碰 Kit、不跑生成/编译、不替执行线排查、不读长对话。",
@@ -398,6 +419,12 @@ def brief(role: str, level: int | None = None, project: Path | None = None) -> i
     import kb
     print("- KB 提醒：")
     kb.adoption_notice()
+    if role in ("controller", "build"):
+        tfixes = trivial_fixes_for(r, L)
+        if tfixes:
+            print(f"- 规则自动纠错汇总（待 G9 交付「只是告诉你的」明示给老板）：{len(tfixes)} 条")
+            for tf in tfixes[-6:]:
+                print(f"  - {tf['unit']} ({tf['issue_id']}): {tf['diff'] or tf['note']}")
     if L:
         log_name = f"{L}-design.md" if role in ("design", "revision") else f"{L}-build.md"
         sec = _last_log_section(r / "logs" / log_name)
@@ -451,6 +478,7 @@ def dashboard(level: int | None = None, as_json: bool = False, project: Path | N
         first_blocking = next((s for s in STEP_ORDER if by_step[s]["fail"] > 0), None)
         r3_stopped = len(((vdata.get("ident") or {}).get("stopped") or [])) if isinstance(vdata, dict) else 0
         r4_stopped = len(((vdata.get("blind_summary") or {}).get("stopped") or [])) if isinstance(vdata, dict) else 0
+        tfixes = trivial_fixes_for(r, L)
         out_levels.append({
             "level": L,
             "current_step": st.get("current_step", "G3"),
@@ -458,6 +486,7 @@ def dashboard(level: int | None = None, as_json: bool = False, project: Path | N
             "first_blocking_step": first_blocking,
             "r3_stopped": r3_stopped,
             "r4_stopped": r4_stopped,
+            "trivial_fixes": tfixes,
             "steps": by_step,
         })
     if as_json:
@@ -473,9 +502,13 @@ def dashboard(level: int | None = None, as_json: bool = False, project: Path | N
         stop_tag = ""
         if lv.get("r3_stopped") or lv.get("r4_stopped"):
             stop_tag = f"；熔断 R3={lv.get('r3_stopped', 0)}/R4={lv.get('r4_stopped', 0)}"
-        print(f"\n## {lv['level']}（当前步：{lv['current_step']}；最早阻塞步：{blk}{dt}{stop_tag}）")
+        tf_list = lv.get("trivial_fixes") or []
+        tf_tag = f"；规则自动纠错 {len(tf_list)} 条（G9 须汇总）" if tf_list else ""
+        print(f"\n## {lv['level']}（当前步：{lv['current_step']}；最早阻塞步：{blk}{dt}{stop_tag}{tf_tag}）")
         for s in STEP_ORDER:
             b = lv["steps"][s]
             ids = (" [" + ", ".join(b["fail_ids"][:8]) + "]") if b["fail_ids"] else ""
             print(f"  {s}: pass={b['pass']} fail={b['fail']} unsupported={b['unsupported']} pending_full={b['pending_full']}{ids}")
+        if tf_list:
+            print("  规则自动纠错记录（G9 交付明示）：" + "；".join(f"{x['unit']}[{x['issue_id']}:{x['diff']}]" for x in tf_list[-5:]))
     return 0

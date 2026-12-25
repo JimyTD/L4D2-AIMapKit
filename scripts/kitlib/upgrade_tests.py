@@ -4434,6 +4434,283 @@ def test_u44_scenery_elev_cover_omitted_facade_and_sibling_ref() -> int:
     return bad[0]
 
 
+def test_u43_trivial_fix_whitelist() -> int:
+    """KIT-U43: --trivial-fix mechanical field-level whitelist, anti-cheat guards, REVIEW-LOG & dashboard/brief audit."""
+    import contextlib
+    import io
+    import subprocess
+    import time
+    import manage
+    import ops
+    import project
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u43_"))
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        os.environ["KIT_PROJECT"] = str(tmp)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        _wr = project.wr
+
+        subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp, check=True)
+
+        ld = tmp / "design" / "detail" / "L01"
+        (ld / "structures").mkdir(parents=True, exist_ok=True)
+        (ld / "areas").mkdir(parents=True, exist_ok=True)
+        (tmp / "design" / "plan" / "levels").mkdir(parents=True, exist_ok=True)
+        (tmp / "work" / "L01").mkdir(parents=True, exist_ok=True)
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+
+        _wr(tmp / "design" / "plan" / "levels" / "L01.json", {"level": 1, "name": "TestL01"})
+        _wr(tmp / "design" / "plan" / "campaign.json", {"levels": [{"id": "L01", "name": "TestL01"}]})
+        (tmp / "design" / "REVIEW-LOG.md").write_text("# 评审与拍板记录\n", encoding="utf-8")
+        _wr(tmp / "issues.json", [
+            {"id": "G-triv-01", "status": "待开修订", "what": "五类极小机械白名单纠错测试"},
+            {"id": "G-closed-01", "status": "已修复", "what": "已关闭条目测试"},
+            {"id": "G-auth-01", "status": "待开修订", "quote": "同意修改"},
+        ])
+
+        base_struct = {
+            "id": "b_hall",
+            "grade": "完整",
+            "interiors": [
+                {
+                    "id": "in_guard",
+                    "space": "s_guard",
+                    "is": "值班室",
+                    "accept": ["值班室", "保安室"],
+                    "must": ["监控台"],
+                    "items": [
+                        {
+                            "id": "chk_desk",
+                            "type": "feature",
+                            "ask": "画面里能看到值班监控台吗？",
+                            "expect": "yes",
+                        }
+                    ],
+                }
+            ],
+            "objects": [
+                {
+                    "id": "obj_tank",
+                    "kind": "item_spawn",
+                    "what": "空钢瓶摆件",
+                    "items": [],
+                    "at_m": [2.0, 3.0, 0.0],
+                },
+                {
+                    "id": "obj_med",
+                    "kind": "item_spawn",
+                    "what": "医疗包补给点",
+                    "items": ["first_aid_kit"],
+                    "at_m": [4.0, 3.0, 0.0],
+                },
+            ],
+            "note": "初始备注",
+        }
+        base_area = {
+            "id": "a_yard",
+            "structures": [
+                {"outline": "o_far_a", "grade": "远景"},
+                {"outline": "o_far_b", "grade": "远景", "height_m": 12.0},
+            ],
+            "scenery": [
+                {"id": "sc_hedge", "kind": "hedge", "h_m": 0},
+            ],
+            "vista_sectors": [{"id": "vs_1", "bearing": [0, 90], "sees": ["scenery:sc_hedge"]}],
+            "note": "开放区初稿",
+        }
+        sp = ld / "structures" / "b_hall.json"
+        ap = ld / "areas" / "a_yard.json"
+        spec_p = ld / "spec.json"
+        _wr(sp, base_struct)
+        _wr(ap, base_area)
+        _wr(spec_p, {
+            "level": 1,
+            "structures": [{"id": "b_hall", "data": base_struct}],
+            "areas": [{"id": "a_yard", "data": base_area}],
+        })
+        time.sleep(0.05)
+        _wr(ld / "structures" / "b_hall.check.json", {"failed": 0, "passed": 5})
+        _wr(ld / "areas" / "a_yard.check.json", {"failed": 0, "passed": 5})
+        _wr(ld / "spec.check.json", {"failed": 0, "passed": 5})
+        _wr(ld / "BLIND-REVIEW.json", {"ok": True, "summary": "pass"})
+        _wr(ld / "PREVIEW-REVIEW.json", {"skipped": "fixture preview skipped"})
+
+        subprocess.run(["git", "add", "."], cwd=tmp, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=tmp, check=True)
+
+        # Negative 1: unapproved unit must reject --trivial-fix
+        rejected_unapproved = False
+        try:
+            manage.approve(["L01/structures/b_hall"], "未拍板测试", trivial_fix="G-triv-01")
+        except project.KitError as err:
+            rejected_unapproved = "尚未首次拍板" in str(err)
+        _expect(bad, "KIT-U43：尚未首次拍板的单元禁用 --trivial-fix", rejected_unapproved)
+
+        # Initial regular approvals
+        manage.approve(["L01/structures/b_hall", "L01/areas/a_yard", "L01/D6"], "首次拍板")
+        subprocess.run(["git", "add", "."], cwd=tmp, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "approved"], cwd=tmp, check=True)
+
+        # Negative 2: mutual exclusion with --fix-of & closed issue rejected
+        rejected_mutex = False
+        try:
+            manage.approve(["L01/structures/b_hall"], "互斥", fix_of="G-auth-01", trivial_fix="G-triv-01")
+        except project.KitError as err:
+            rejected_mutex = "互斥" in str(err)
+        _expect(bad, "KIT-U43：--fix-of 与 --trivial-fix 互斥拦截", rejected_mutex)
+
+        rejected_closed = False
+        try:
+            manage.approve(["L01/structures/b_hall"], "已关条目", trivial_fix="G-closed-01")
+        except project.KitError as err:
+            rejected_closed = "未关闭" in str(err)
+        _expect(bad, "KIT-U43：已关闭条目禁止用于 --trivial-fix", rejected_closed)
+
+        # Helper to touch clean checks
+        def _refresh_checks(failed_struct: int = 0) -> None:
+            time.sleep(0.05)
+            _wr(ld / "structures" / "b_hall.check.json", {"failed": failed_struct, "passed": 5})
+            _wr(ld / "areas" / "a_yard.check.json", {"failed": 0, "passed": 5})
+            _wr(ld / "spec.check.json", {"failed": 0, "passed": 5})
+
+        # Positive: all 5 allowed categories together across structure + area + D6
+        mod_struct = json.loads(json.dumps(base_struct))
+        # Cat 2: ask rewrite + valid feature_target
+        mod_struct["interiors"][0]["items"][0]["ask"] = "画面中是否可见带监控屏的控制台？"
+        mod_struct["interiors"][0]["items"][0]["feature_target"] = {"box_m": [[1.0, 1.0, 0.5], [2.5, 2.0, 1.8]]}
+        # Cat 3: controlled accept additions (1 compound stem + 1 valid + morpheme)
+        mod_struct["interiors"][0]["accept"] = ["值班室", "保安室", "值班登记室", "保安+门卫"]
+        # Cat 4: static objects[].kind item_spawn -> prop when items empty
+        mod_struct["objects"][0]["kind"] = "prop"
+        mod_struct["objects"][0].pop("items", None)
+        mod_struct["objects"][0]["what"] = "静态空钢瓶摆件"
+        # Cat 5: note / src metadata
+        mod_struct["note"] = "补充审图来源"
+        mod_struct["src"] = "ref:site_photo_01"
+
+        mod_area = json.loads(json.dumps(base_area))
+        # Cat 1: empty/0 height_m and h_m filled with positive value
+        mod_area["structures"][0]["height_m"] = 18.0
+        mod_area["scenery"][0]["h_m"] = 2.4
+        mod_area["note"] = "补齐漏填远景建筑与灌木高度"
+
+        _wr(sp, mod_struct)
+        _wr(ap, mod_area)
+        _wr(spec_p, {
+            "level": 1,
+            "structures": [{"id": "b_hall", "data": mod_struct}],
+            "areas": [{"id": "a_yard", "data": mod_area}],
+        })
+
+        # Negative 3: stale or failing .check.json must block --trivial-fix
+        _refresh_checks(failed_struct=1)
+        rejected_fail_chk = False
+        try:
+            manage.approve(["L01/structures/b_hall"], "失败核验拦截", trivial_fix="G-triv-01")
+        except project.KitError as err:
+            rejected_fail_chk = "核验未通过" in str(err)
+        _expect(bad, "KIT-U43：核验报告 failed > 0 时禁止 --trivial-fix", rejected_fail_chk)
+
+        # Now refresh clean checks and approve all 3 units (including L01/D6 without redoing BLIND-REVIEW)
+        _refresh_checks(failed_struct=0)
+        manage.approve(["L01/structures/b_hall", "L01/areas/a_yard", "L01/D6"], "5类白名单联测", trivial_fix="G-triv-01")
+        apprs = manage.approvals()
+        _expect(bad, "KIT-U43：5 类合法极小纠错全部放行落章且 mode=trivial_fix",
+                all(apprs.get(u, {}).get("mode") == "trivial_fix" for u in ("L01/structures/b_hall", "L01/areas/a_yard", "L01/D6")))
+        rlog_txt = (tmp / "design" / "REVIEW-LOG.md").read_text(encoding="utf-8")
+        _expect(bad, "KIT-U43：REVIEW-LOG.md 自动写入 [规则自动纠错] 与改动摘要",
+                "[规则自动纠错] L01/structures/b_hall" in rlog_txt
+                and "[规则自动纠错] L01/areas/a_yard" in rlog_txt
+                and "trivial_fix:G-triv-01" in rlog_txt)
+
+        # Verify ops.trivial_fixes_for + dashboard + brief audit surfacing
+        tf_items = ops.trivial_fixes_for(tmp, "L01")
+        _expect(bad, "KIT-U43：ops.trivial_fixes_for 收集到本关 3 条规则自动纠错记录", len(tf_items) == 3)
+        buf_dash = io.StringIO()
+        with contextlib.redirect_stdout(buf_dash):
+            ops.dashboard(as_json=True)
+        dash_data = json.loads(buf_dash.getvalue())
+        _expect(bad, "KIT-U43：dashboard JSON 暴露本关 trivial_fixes 审计清单",
+                len((dash_data.get("levels") or [{}])[0].get("trivial_fixes") or []) == 3)
+        buf_brief = io.StringIO()
+        with contextlib.redirect_stdout(buf_brief):
+            ops.brief("controller", 1)
+        _expect(bad, "KIT-U43：brief(controller, L01) 提醒 G9 交付汇总规则自动纠错",
+                "规则自动纠错汇总" in buf_brief.getvalue() and "G-triv-01" in buf_brief.getvalue())
+
+        # Commit the clean state so subsequent negative tests diff against it
+        subprocess.run(["git", "add", "."], cwd=tmp, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "after_trivial_ok"], cwd=tmp, check=True)
+
+        def _expect_rejected(desc: str, unit: str, path_to_write: Path, mutated: dict, orig: dict) -> None:
+            _wr(path_to_write, mutated)
+            _refresh_checks(failed_struct=0)
+            blocked = False
+            try:
+                manage.approve([unit], desc, trivial_fix="G-triv-01")
+            except project.KitError:
+                blocked = True
+            _wr(path_to_write, orig)
+            _refresh_checks(failed_struct=0)
+            _expect(bad, f"KIT-U43 反例拦截：{desc}", blocked)
+
+        # Negative 4: changing an already-filled non-empty height_m (12 -> 30)
+        bad_h = json.loads(json.dumps(mod_area))
+        bad_h["structures"][1]["height_m"] = 30.0
+        _expect_rejected("禁止修改已有非空 height_m（12->30）", "L01/areas/a_yard", ap, bad_h, mod_area)
+
+        # Negative 5: accept adding unrelated generic word ("办公室" for "值班室")
+        bad_acc_gen = json.loads(json.dumps(mod_struct))
+        bad_acc_gen["interiors"][0]["accept"].append("办公室")
+        _expect_rejected("禁止向 accept 塞入异根泛词", "L01/structures/b_hall", sp, bad_acc_gen, mod_struct)
+
+        # Negative 6: accept deleting original word or adding >2 words
+        bad_acc_del = json.loads(json.dumps(mod_struct))
+        bad_acc_del["interiors"][0]["accept"].remove("保安室")
+        _expect_rejected("禁止删除原 accept 词", "L01/structures/b_hall", sp, bad_acc_del, mod_struct)
+
+        bad_acc_many = json.loads(json.dumps(mod_struct))
+        bad_acc_many["interiors"][0]["accept"].extend(["值班小室", "保安值班室", "值班岗亭"])
+        _expect_rejected("禁止单次向 accept 追加超过 2 条", "L01/structures/b_hall", sp, bad_acc_many, mod_struct)
+
+        # Negative 7: touching vista_sectors / items.expect / objects[].at_m / non-empty item_spawn / adding element
+        bad_vista = json.loads(json.dumps(mod_area))
+        bad_vista["vista_sectors"][0]["sees"].append("structure:b_hall")
+        _expect_rejected("禁止修改 vista_sectors", "L01/areas/a_yard", ap, bad_vista, mod_area)
+
+        bad_exp = json.loads(json.dumps(mod_struct))
+        bad_exp["interiors"][0]["items"][0]["expect"] = "no"
+        _expect_rejected("禁止修改 interiors.items.expect", "L01/structures/b_hall", sp, bad_exp, mod_struct)
+
+        bad_med = json.loads(json.dumps(mod_struct))
+        bad_med["objects"][1]["kind"] = "prop"
+        _expect_rejected("禁止改带实质 items 补给点的 kind", "L01/structures/b_hall", sp, bad_med, mod_struct)
+
+        bad_pos = json.loads(json.dumps(mod_struct))
+        bad_pos["objects"][0]["at_m"] = [9.0, 3.0, 0.0]
+        _expect_rejected("禁止修改 objects[].at_m 坐标", "L01/structures/b_hall", sp, bad_pos, mod_struct)
+
+        bad_add = json.loads(json.dumps(mod_struct))
+        bad_add["objects"].append({"id": "obj_new", "kind": "prop", "at_m": [1, 1, 0]})
+        _expect_rejected("禁止新增 objects 集合元素", "L01/structures/b_hall", sp, bad_add, mod_struct)
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -4451,4 +4728,5 @@ def run() -> int:
             + test_u37_area_omitted_and_compressed_outdoor_saferoom() + test_u38_footprint_shift_and_n4_ground_skybox()
             + test_u39_blind_feature_text_boundaries() + test_u40_ident_area_structure_shift()
             + test_u41_owner_strict_water_samples_and_band_rings() + test_u42_elevated_ground_and_broad_plaza_band()
+            + test_u43_trivial_fix_whitelist()
             + test_u44_scenery_elev_cover_omitted_facade_and_sibling_ref())

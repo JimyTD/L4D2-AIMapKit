@@ -392,7 +392,7 @@ def _detail_inputs(ld: Path) -> list:
     return out
 
 
-def d6_blockers(ld: Path) -> list:
+def d6_blockers(ld: Path, allow_trivial_blind: bool = False) -> list:
     """D6 能不能登记。返回没过的理由；空表示可以。12-09：盲审没重做、生成图对比只写 skipped，approve 照样登记。"""
     if not (ld / "spec.json").exists():
         return ["还没有 spec.json：先跑 kit spec"]
@@ -410,7 +410,7 @@ def d6_blockers(ld: Path) -> list:
     if not blind.exists():
         out.append("缺 BLIND-REVIEW.json：D6 盲审没做")
     elif not _newer(blind, ins):
-        if approval_state(f"{ld.name}/D6", [ld / "spec.json"]) != "已拍板" and not _d6_blind_scope_unchanged(ld):
+        if (not allow_trivial_blind) and approval_state(f"{ld.name}/D6", [ld / "spec.json"]) != "已拍板" and not _d6_blind_scope_unchanged(ld):
             out.append("盲审过期：设计改过，重做盲审")
     else:
         try:
@@ -589,6 +589,432 @@ def _find_authorized_issue(issue_id: str) -> dict:
     if not (has_quote or in_rlog):
         raise KitError(f"--fix-of 条目 {issue_id} 缺少用户授权依据（条目未写 quote 原话且 design/REVIEW-LOG.md 无对应批复记录）")
     return found
+
+
+def _find_open_issue(issue_id: str) -> dict:
+    """Verify that `--trivial-fix <issue_id>` references an existing, still-open ledger entry."""
+    import coverage
+    r = root()
+    ledgers = [r / "issues.json"] + sorted((r / "work").glob("L*/gaps.json"))
+    found = None
+    for lp in ledgers:
+        if not lp.exists():
+            continue
+        try:
+            raw = rd(lp)
+        except (OSError, ValueError):
+            continue
+        items = raw.get("items", []) if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            continue
+        for it in items:
+            if isinstance(it, dict) and str(it.get("id", "")).strip() == issue_id:
+                found = it
+                break
+        if found is not None:
+            break
+    if found is None:
+        raise KitError(f"--trivial-fix 指定的条目 {issue_id} 不存在于 issues.json 或 work/L*/gaps.json")
+    stt = str(found.get("status") or "").strip()
+    if stt in (set(coverage.CLOSED) | {"已修复", "已解决"}):
+        raise KitError(f"--trivial-fix 条目 {issue_id} 状态已是「{stt}」（须为未关闭条目）")
+    return found
+
+
+TRIVIAL_META_KEYS = frozenset({"note", "why", "how", "src"})
+TRIVIAL_GENERIC_STOP = frozenset({
+    "房间", "空间", "室内", "场所", "建筑", "地方", "屋子", "区域", "地点", "房子", "大楼",
+    "大厅", "室内大厅", "通道", "过道", "室内通道", "室内过道",
+    "中心", "入口", "出口", "前厅", "门厅", "走廊",
+    "一楼", "二楼", "三楼", "四楼", "一层", "二层", "三层", "四层",
+})
+
+
+def _is_empty_height(val) -> bool:
+    if val is None or val == "":
+        return True
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val) == 0.0
+    return False
+
+
+def _is_valid_filled_height(val) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and 0.0 < float(val) <= 200.0
+
+
+def _norm_cn(s: str) -> str:
+    return re.sub(r"[\s，。、！？,.!?“”\"']+", "", str(s or "")).lower()
+
+
+def _shares_specific_stem(new_word: str, anchors: list[str], super_norm: set[str]) -> bool:
+    nw = _norm_cn(new_word)
+    if len(nw) < 2:
+        return False
+    stop = super_norm | {_norm_cn(x) for x in TRIVIAL_GENERIC_STOP}
+    anchor_norms = [_norm_cn(a) for a in anchors if _norm_cn(a)]
+    for i in range(len(nw) - 1):
+        sub = nw[i:i + 2]
+        if sub in stop:
+            continue
+        if any(sub in an for an in anchor_norms):
+            return True
+    return False
+
+
+def _check_trivial_accept(old_acc, new_acc, is_text: str, path: str, viols: list[str], diffs: list[str]) -> None:
+    import ident
+    if not (isinstance(old_acc, list) and isinstance(new_acc, list)):
+        viols.append(f"{path}.accept 类型非法")
+        return
+    if not all(isinstance(x, str) and x.strip() for x in new_acc):
+        viols.append(f"{path}.accept 含空词或非字符串")
+        return
+    old_s = [x.strip() for x in old_acc if isinstance(x, str) and x.strip()]
+    new_s = [x.strip() for x in new_acc]
+    if any(w not in new_s for w in old_s):
+        viols.append(f"{path}.accept 禁止用 --trivial-fix 删除原有 accept 词")
+        return
+    added = [w for w in new_s if w not in old_s]
+    if not added:
+        return
+    if len(new_s) > 8:
+        viols.append(f"{path}.accept 总数 {len(new_s)} 超过 8 条上限")
+        return
+    if len(added) > 2:
+        viols.append(f"{path}.accept 单次新增 {len(added)} 条超过 --trivial-fix 上限（每间最多追加 2 条）")
+        return
+    super_norm = {_norm_cn(x) for x in ident.SUPER}
+    anchors = list(old_s) + ([is_text] if isinstance(is_text, str) and is_text.strip() else [])
+    for w in added:
+        wn = _norm_cn(w)
+        if wn in super_norm:
+            viols.append(f"{path}.accept 新增空泛超类词「{w}」")
+            continue
+        if "+" in w:
+            parts = [p.strip() for p in w.split("+") if p.strip()]
+            if len(parts) < 2 or not any(len(p) >= 2 and _norm_cn(p) not in super_norm for p in parts):
+                viols.append(f"{path}.accept 新增非法 + 共现词素「{w}」")
+                continue
+        elif not _shares_specific_stem(w, anchors, super_norm):
+            viols.append(f"{path}.accept 新增「{w}」与原 accept/is 无 >=2 字非超类共享词干（疑似跨用途放宽，须交用户批准）")
+            continue
+    diffs.append(f"{path}.accept(+{','.join(added)})")
+
+
+def _check_trivial_feature_target(val, path: str, viols: list[str]) -> None:
+    if not isinstance(val, dict):
+        viols.append(f"{path}.feature_target 须为对象")
+        return
+    keys = set(val.keys())
+    if keys == {"door"} and isinstance(val.get("door"), str) and val["door"].strip():
+        return
+    if keys == {"box_m"} and isinstance(val.get("box_m"), list) and len(val["box_m"]) == 2:
+        lo, hi = val["box_m"]
+        if (isinstance(lo, list) and isinstance(hi, list) and len(lo) == 3 and len(hi) == 3
+                and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in lo + hi)
+                and all(hi[i] > lo[i] for i in range(3))):
+            return
+    viols.append(f"{path}.feature_target 格式非法（仅允许 door 或合法 3D box_m）")
+
+
+def _check_trivial_interior_items(old_items, new_items, path: str, viols: list[str], diffs: list[str]) -> None:
+    if not (isinstance(old_items, list) and isinstance(new_items, list)):
+        viols.append(f"{path}.items 类型变更")
+        return
+    if len(old_items) != len(new_items):
+        viols.append(f"{path}.items 禁止增删比对项（{len(old_items)} -> {len(new_items)}）")
+        return
+    for idx, (oi, ni) in enumerate(zip(old_items, new_items)):
+        if oi == ni:
+            continue
+        if not (isinstance(oi, dict) and isinstance(ni, dict)):
+            viols.append(f"{path}.items[{idx}] 结构异常")
+            continue
+        if oi.get("id") != ni.get("id"):
+            viols.append(f"{path}.items[{idx}].id 禁止更改")
+            continue
+        iid = oi.get("id") or str(idx)
+        for k in sorted(set(oi.keys()) | set(ni.keys())):
+            if oi.get(k) == ni.get(k):
+                continue
+            if k == "ask":
+                if not (isinstance(oi.get(k), str) and isinstance(ni.get(k), str) and ni[k].strip()):
+                    viols.append(f"{path}.items[{iid}].ask 须为非空字符串")
+                else:
+                    diffs.append(f"{path}/{iid}.ask")
+            elif k == "feature_target":
+                if k not in ni or ni[k] is None:
+                    viols.append(f"{path}.items[{iid}].feature_target 禁止删除")
+                else:
+                    _check_trivial_feature_target(ni[k], f"{path}.items[{iid}]", viols)
+                    diffs.append(f"{path}/{iid}.feature_target")
+            elif k in TRIVIAL_META_KEYS:
+                diffs.append(f"{path}/{iid}.{k}")
+            else:
+                viols.append(f"不允许用 --trivial-fix 修改 {path}.items[{iid}].{k}")
+
+
+def _check_trivial_interiors(old_list, new_list, path: str, viols: list[str], diffs: list[str]) -> None:
+    if not (isinstance(old_list, list) and isinstance(new_list, list)):
+        viols.append(f"{path} 类型变更")
+        return
+    if len(old_list) != len(new_list):
+        viols.append(f"{path} 禁止增删室内意图（{len(old_list)} -> {len(new_list)}）")
+        return
+    for idx, (oe, ne) in enumerate(zip(old_list, new_list)):
+        if oe == ne:
+            continue
+        if not (isinstance(oe, dict) and isinstance(ne, dict)):
+            viols.append(f"{path}[{idx}] 结构异常")
+            continue
+        if oe.get("id") != ne.get("id") or oe.get("space") != ne.get("space"):
+            viols.append(f"{path}[{idx}] id/space 禁止变更")
+            continue
+        eid = oe.get("id") or str(idx)
+        for k in sorted(set(oe.keys()) | set(ne.keys())):
+            if oe.get(k) == ne.get(k):
+                continue
+            if k == "accept":
+                _check_trivial_accept(oe.get("accept"), ne.get("accept"), str(oe.get("is") or ""), f"{path}[{eid}]", viols, diffs)
+            elif k == "items":
+                _check_trivial_interior_items(oe.get("items"), ne.get("items"), f"{path}[{eid}]", viols, diffs)
+            elif k in TRIVIAL_META_KEYS:
+                diffs.append(f"{path}[{eid}].{k}")
+            else:
+                viols.append(f"不允许用 --trivial-fix 修改 {path}[{eid}].{k}")
+
+
+def _check_trivial_objects(old_list, new_list, path: str, viols: list[str], diffs: list[str]) -> None:
+    if not (isinstance(old_list, list) and isinstance(new_list, list)):
+        viols.append(f"{path} 类型变更")
+        return
+    if len(old_list) != len(new_list):
+        viols.append(f"{path} 禁止增删物件（{len(old_list)} -> {len(new_list)}）")
+        return
+    for idx, (oo, no) in enumerate(zip(old_list, new_list)):
+        if oo == no:
+            continue
+        if not (isinstance(oo, dict) and isinstance(no, dict)):
+            viols.append(f"{path}[{idx}] 结构异常")
+            continue
+        if oo.get("id") != no.get("id"):
+            viols.append(f"{path}[{idx}].id 禁止变更")
+            continue
+        oid = oo.get("id") or str(idx)
+        kind_changed = oo.get("kind") != no.get("kind")
+        for k in sorted(set(oo.keys()) | set(no.keys())):
+            if oo.get(k) == no.get(k):
+                continue
+            if k == "kind":
+                ok_pair = {oo.get("kind"), no.get("kind")} == {"item_spawn", "prop"}
+                has_real_items = bool(oo.get("items")) or bool(no.get("items"))
+                if ok_pair and not has_real_items:
+                    diffs.append(f"{path}[{oid}].kind({oo.get('kind')}->{no.get('kind')})")
+                else:
+                    viols.append(f"{path}[{oid}].kind 变更（{oo.get('kind')}->{no.get('kind')}）涉及玩法或非空 items，禁止用 --trivial-fix")
+            elif k == "items":
+                # Only allow dropping/adding empty items=[] when fixing item_spawn <-> prop typo
+                if kind_changed and (not oo.get("items")) and (not no.get("items")):
+                    diffs.append(f"{path}[{oid}].items(empty)")
+                else:
+                    viols.append(f"不允许用 --trivial-fix 修改 {path}[{oid}].items（补给清单变更须交用户批准）")
+            elif k == "what" and kind_changed and {oo.get("kind"), no.get("kind")} == {"item_spawn", "prop"}:
+                diffs.append(f"{path}[{oid}].what")
+            elif k in TRIVIAL_META_KEYS:
+                diffs.append(f"{path}[{oid}].{k}")
+            else:
+                viols.append(f"不允许用 --trivial-fix 修改 {path}[{oid}].{k}")
+
+
+def _check_trivial_list_items(old_list, new_list, path: str, viols: list[str], diffs: list[str],
+                              allow_height_fill: tuple[str, ...] = (), id_key: str = "id") -> None:
+    if not (isinstance(old_list, list) and isinstance(new_list, list)):
+        viols.append(f"{path} 类型变更")
+        return
+    if len(old_list) != len(new_list):
+        viols.append(f"{path} 禁止增删条目（{len(old_list)} -> {len(new_list)}）")
+        return
+    for idx, (oi, ni) in enumerate(zip(old_list, new_list)):
+        if oi == ni:
+            continue
+        if not (isinstance(oi, dict) and isinstance(ni, dict)):
+            viols.append(f"{path}[{idx}] 结构异常")
+            continue
+        if oi.get(id_key) != ni.get(id_key):
+            viols.append(f"{path}[{idx}].{id_key} 禁止变更")
+            continue
+        eid = oi.get(id_key) or oi.get("outline") or str(idx)
+        for k in sorted(set(oi.keys()) | set(ni.keys())):
+            if oi.get(k) == ni.get(k):
+                continue
+            if k in allow_height_fill:
+                if _is_empty_height(oi.get(k)) and _is_valid_filled_height(ni.get(k)):
+                    diffs.append(f"{path}[{eid}].{k}(+{ni[k]})")
+                else:
+                    viols.append(f"{path}[{eid}].{k} 已有非空值（{oi.get(k)} -> {ni.get(k)}），禁止用 --trivial-fix 篡改已有高度")
+            elif k in TRIVIAL_META_KEYS:
+                diffs.append(f"{path}[{eid}].{k}")
+            else:
+                viols.append(f"不允许用 --trivial-fix 修改 {path}[{eid}].{k}")
+
+
+def _check_trivial_structure_doc(old_s: dict, new_s: dict, prefix: str, viols: list[str], diffs: list[str]) -> None:
+    for k in sorted(set(old_s.keys()) | set(new_s.keys())):
+        if old_s.get(k) == new_s.get(k):
+            continue
+        if k == "interiors":
+            _check_trivial_interiors(old_s.get(k), new_s.get(k), f"{prefix}.interiors", viols, diffs)
+        elif k == "objects":
+            _check_trivial_objects(old_s.get(k), new_s.get(k), f"{prefix}.objects", viols, diffs)
+        elif k in ("fixtures", "ident", "atmosphere", "spawns"):
+            _check_trivial_list_items(old_s.get(k), new_s.get(k), f"{prefix}.{k}", viols, diffs)
+        elif k == "height_m" and old_s.get("grade") in ("外立面", "远景"):
+            if _is_empty_height(old_s.get(k)) and _is_valid_filled_height(new_s.get(k)):
+                diffs.append(f"{prefix}.height_m(+{new_s[k]})")
+            else:
+                viols.append(f"{prefix}.height_m 已有非空值，禁止用 --trivial-fix 修改")
+        elif k in TRIVIAL_META_KEYS or k == "src_defs":
+            diffs.append(f"{prefix}.{k}")
+        else:
+            viols.append(f"不允许用 --trivial-fix 修改 {prefix}.{k}")
+
+
+def _check_trivial_area_doc(old_a: dict, new_a: dict, prefix: str, viols: list[str], diffs: list[str]) -> None:
+    for k in sorted(set(old_a.keys()) | set(new_a.keys())):
+        if old_a.get(k) == new_a.get(k):
+            continue
+        if k == "structures":
+            _check_trivial_list_items(old_a.get(k), new_a.get(k), f"{prefix}.structures", viols, diffs,
+                                      allow_height_fill=("height_m",), id_key="outline")
+        elif k == "scenery":
+            _check_trivial_list_items(old_a.get(k), new_a.get(k), f"{prefix}.scenery", viols, diffs,
+                                      allow_height_fill=("h_m", "height_m"), id_key="id")
+        elif k == "objects":
+            _check_trivial_objects(old_a.get(k), new_a.get(k), f"{prefix}.objects", viols, diffs)
+        elif k in ("ground", "fixtures", "ident", "atmosphere", "blockers", "passages", "spawns"):
+            _check_trivial_list_items(old_a.get(k), new_a.get(k), f"{prefix}.{k}", viols, diffs)
+        elif k in TRIVIAL_META_KEYS or k == "src_defs":
+            diffs.append(f"{prefix}.{k}")
+        else:
+            viols.append(f"不允许用 --trivial-fix 修改 {prefix}.{k}")
+
+
+def _check_trivial_fix_whitelist(unit: str, files, old_blobs: dict[str, bytes]) -> tuple[list[str], str]:
+    """Strict mechanical field-level whitelist validator for `--trivial-fix`.
+    Any key outside the 5 safe leaf categories or any collection length/id change is rejected by default."""
+    r = root()
+    viols: list[str] = []
+    diffs: list[str] = []
+    for f in sorted(files):
+        p = Path(f)
+        if not p.exists():
+            viols.append(f"{p.name} 文件不存在")
+            continue
+        rp = p.relative_to(r).as_posix()
+        old_raw = old_blobs.get(rp)
+        cur_raw = p.read_bytes()
+        if old_raw is not None and old_raw.replace(b"\r\n", b"\n") == cur_raw.replace(b"\r\n", b"\n"):
+            continue
+        if p.suffix.lower() != ".json" or old_raw is None:
+            viols.append(f"{rp} 不是可比对的已拍板 JSON 文件，禁止用 --trivial-fix")
+            continue
+        try:
+            old_d = json.loads(old_raw.decode("utf-8"))
+            new_d = json.loads(cur_raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            viols.append(f"{rp} JSON 解析失败")
+            continue
+        if not (isinstance(old_d, dict) and isinstance(new_d, dict)):
+            viols.append(f"{rp} 顶层不是对象")
+            continue
+        if p.name == "spec.json":
+            old_cmp = {k: v for k, v in old_d.items() if k != "standards"}
+            new_cmp = {k: v for k, v in new_d.items() if k != "standards"}
+            for k in sorted(set(old_cmp.keys()) | set(new_cmp.keys())):
+                if old_cmp.get(k) == new_cmp.get(k):
+                    continue
+                if k == "structures":
+                    os_list, ns_list = old_cmp.get("structures") or [], new_cmp.get("structures") or []
+                    if len(os_list) != len(ns_list):
+                        viols.append("spec.structures 禁止增删结构体")
+                        continue
+                    for os_it, ns_it in zip(os_list, ns_list):
+                        if os_it == ns_it:
+                            continue
+                        if not (isinstance(os_it, dict) and isinstance(ns_it, dict) and os_it.get("id") == ns_it.get("id")):
+                            viols.append("spec.structures 结构体清单变更")
+                            continue
+                        sid = os_it.get("id")
+                        for sk in sorted(set(os_it.keys()) | set(ns_it.keys())):
+                            if os_it.get(sk) == ns_it.get(sk):
+                                continue
+                            if sk == "data" and isinstance(os_it.get("data"), dict) and isinstance(ns_it.get("data"), dict):
+                                _check_trivial_structure_doc(os_it["data"], ns_it["data"], f"spec.structures[{sid}]", viols, diffs)
+                            else:
+                                viols.append(f"不允许用 --trivial-fix 修改 spec.structures[{sid}].{sk}")
+                elif k == "areas":
+                    oa_list, na_list = old_cmp.get("areas") or [], new_cmp.get("areas") or []
+                    if len(oa_list) != len(na_list):
+                        viols.append("spec.areas 禁止增删开放区")
+                        continue
+                    for oa_it, na_it in zip(oa_list, na_list):
+                        if oa_it == na_it:
+                            continue
+                        if not (isinstance(oa_it, dict) and isinstance(na_it, dict) and oa_it.get("id") == na_it.get("id")):
+                            viols.append("spec.areas 开放区清单变更")
+                            continue
+                        aid = oa_it.get("id")
+                        for ak in sorted(set(oa_it.keys()) | set(na_it.keys())):
+                            if oa_it.get(ak) == na_it.get(ak):
+                                continue
+                            if ak == "data" and isinstance(oa_it.get("data"), dict) and isinstance(na_it.get("data"), dict):
+                                _check_trivial_area_doc(oa_it["data"], na_it["data"], f"spec.areas[{aid}]", viols, diffs)
+                            else:
+                                viols.append(f"不允许用 --trivial-fix 修改 spec.areas[{aid}].{ak}")
+                else:
+                    viols.append(f"不允许用 --trivial-fix 修改 spec.json.{k}")
+        elif p.name == "grades.json":
+            for k in sorted(set(old_d.keys()) | set(new_d.keys())):
+                if old_d.get(k) == new_d.get(k):
+                    continue
+                if k == "structures":
+                    _check_trivial_list_items(old_d.get(k), new_d.get(k), "grades.structures", viols, diffs,
+                                              allow_height_fill=("height_m",), id_key="id")
+                elif k in TRIVIAL_META_KEYS:
+                    diffs.append(f"grades.{k}")
+                else:
+                    viols.append(f"不允许用 --trivial-fix 修改 grades.json.{k}")
+        elif "/structures/" in rp:
+            _check_trivial_structure_doc(old_d, new_d, p.stem, viols, diffs)
+        elif "/areas/" in rp:
+            _check_trivial_area_doc(old_d, new_d, p.stem, viols, diffs)
+        else:
+            viols.append(f"{rp} 不属于详设结构体/开放区/spec/grades，禁止用 --trivial-fix")
+    summary = "; ".join(diffs[:8]) + ("…" if len(diffs) > 8 else "")
+    return viols, (summary or "无字段差异")
+
+
+def _check_unit_verify_clean(unit: str, files) -> list[str]:
+    """Require current design check reports (.check.json) to exist, be up-to-date, and have 0 failures."""
+    errs: list[str] = []
+    r = root()
+    all_files = [Path(x) for x in files]
+    is_single_unit = bool(re.fullmatch(r"L\d+/(structures|areas)/[^/]+", unit))
+    for f in sorted(files):
+        p = Path(f)
+        rp = p.relative_to(r).as_posix()
+        if "/structures/" in rp or "/areas/" in rp:
+            if "." in p.stem:
+                continue
+            chk = p.with_suffix(".check.json")
+            ok = _check_ok(chk)
+            if ok is None:
+                errs.append(f"{rp} 缺核验报告 {chk.name}，请先重跑核验")
+            elif not ok:
+                errs.append(f"{rp} 核验未通过（{chk.name} failed > 0）")
+            elif not _newer(chk, all_files if is_single_unit else [p]):
+                errs.append(f"{rp} 核验报告 {chk.name} 过期，请先重跑核验")
+    return errs
 
 
 def _blobs_sha(rels_blobs: list[tuple[str, bytes]], mode: str) -> str:
@@ -786,7 +1212,7 @@ def _check_fix_blacklist_and_diff(unit: str, files, old_blobs: dict[str, bytes])
     return violations, (summary or "无字段差异")
 
 
-def approve(names, note: str, fix_of: str = "") -> int:
+def approve(names, note: str, fix_of: str = "", trivial_fix: str = "") -> int:
     u = units()
     names = [names] if isinstance(names, str) else list(names)
     # L<nn>/detail: the whole-level detail review (every structure and area of that level at once)
@@ -805,6 +1231,9 @@ def approve(names, note: str, fix_of: str = "") -> int:
     if bad:
         raise KitError(f"没有单元 {', '.join(bad)}；kit status 列出全部单元")
     fix_of = (fix_of or "").strip()
+    trivial_fix = (trivial_fix or "").strip()
+    if fix_of and trivial_fix:
+        raise KitError("--fix-of 与 --trivial-fix 互斥，请只传其一")
     fix_diffs: dict[str, str] = {}
     if fix_of:
         _find_authorized_issue(fix_of)
@@ -819,6 +1248,25 @@ def approve(names, note: str, fix_of: str = "") -> int:
             fix_diffs[unit] = summary
         if all_violations:
             raise KitError("以下改动触及实质设计红线，禁止用 --fix-of 自动落章，请交用户二次拍板：\n- " + "\n- ".join(all_violations))
+    elif trivial_fix:
+        _find_open_issue(trivial_fix)
+        prev_a = approvals()
+        all_violations = []
+        for unit in names:
+            if not re.fullmatch(r"L\d+/(structures/[^/]+|areas/[^/]+|D6|site)", unit):
+                raise KitError(f"{unit} 不支持 --trivial-fix（仅限详设 structures/areas/D6/site 单元）")
+            if unit not in prev_a:
+                raise KitError(f"{unit} 尚未首次拍板，禁止使用 --trivial-fix 绕过首次拍板")
+            v_errs = _check_unit_verify_clean(unit, u[unit])
+            if v_errs:
+                all_violations.extend(f"[{unit}] {e}" for e in v_errs)
+                continue
+            old_blobs = _load_approved_blobs(unit, u[unit], prev_a[unit])
+            viols, summary = _check_trivial_fix_whitelist(unit, u[unit], old_blobs)
+            all_violations.extend(f"[{unit}] {v}" for v in viols)
+            fix_diffs[unit] = summary
+        if all_violations:
+            raise KitError("以下改动超出 --trivial-fix 机械白名单，必须先经负责人批准再改：\n- " + "\n- ".join(all_violations))
     blocked = []
     for unit in names:
         if re.fullmatch(r"L\d+/site", unit):
@@ -827,7 +1275,7 @@ def approve(names, note: str, fix_of: str = "") -> int:
                 blocked.append((unit, why))
         elif re.fullmatch(r"L\d+/D6", unit):
             ld = root() / "design" / "detail" / unit.split("/")[0]
-            why = d6_blockers(ld)
+            why = d6_blockers(ld, allow_trivial_blind=bool(trivial_fix))
             if why:
                 blocked.append((unit, why))
         elif re.fullmatch(r"G0|L\d+/G(4|9|10)", unit):
@@ -847,9 +1295,15 @@ def approve(names, note: str, fix_of: str = "") -> int:
             rec["mode"] = "authorized_fix"
             rec["fix_of"] = fix_of
             rec["diff_summary"] = fix_diffs.get(unit, "")
+        elif trivial_fix:
+            rec["mode"] = "trivial_fix"
+            rec["fix_of"] = trivial_fix
+            rec["diff_summary"] = fix_diffs.get(unit, "")
         a[unit] = rec
         if fix_of:
             print(f"已记录授权纠错落章：{unit}（fix_of={fix_of}，{a[unit]['sha']}，改动：{rec['diff_summary']}）")
+        elif trivial_fix:
+            print(f"已记录规则自动纠错落章：{unit}（trivial_fix={trivial_fix}，{a[unit]['sha']}，改动：{rec['diff_summary']}）")
         else:
             print(f"已记录拍板：{unit}（{a[unit]['sha']}）")
     wr(root() / "design" / "approvals.json", a)
@@ -861,6 +1315,11 @@ def approve(names, note: str, fix_of: str = "") -> int:
         if fix_of:
             add_lines = [
                 f"- [授权纠错] {unit} {today} fix_of:{fix_of} sha:{a[unit]['sha']}（改动：{fix_diffs.get(unit, '')}）：{note or '按已批条目纠错落章'}"
+                for unit in names
+            ]
+        elif trivial_fix:
+            add_lines = [
+                f"- [规则自动纠错] {unit} {today} trivial_fix:{trivial_fix} sha:{a[unit]['sha']}（改动：{fix_diffs.get(unit, '')}）：{note or '按机械白名单自动纠错落章'}"
                 for unit in names
             ]
         else:

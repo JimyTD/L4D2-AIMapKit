@@ -51,7 +51,7 @@ def cmd(a) -> int:
     if c == "status":
         return manage.ack() if a.ack else manage.status()
     if c == "approve":
-        return manage.approve(a.unit, a.note, fix_of=a.fix_of)
+        return manage.approve(a.unit, a.note, fix_of=a.fix_of, trivial_fix=a.trivial_fix)
     if c == "sources":
         if a.sub == "check":
             return manage.sources_check()
@@ -288,6 +288,7 @@ def parser():
     x.add_argument("unit", nargs="+")
     x.add_argument("--note", default="")
     x.add_argument("--fix-of", default="", help="受控授权纠错落章：填写已获用户批准的台账条目 ID（仅限已拍板单元且未触及核心设计红线）")
+    x.add_argument("--trivial-fix", default="", help="极小机械白名单自动纠错落章（与 --fix-of 互斥）：仅限 5 类纯数据/格式笔误，自动写 [规则自动纠错] 并于 G9 汇总")
     x = s.add_parser("sources", help="P2 资料索引")
     ss = x.add_subparsers(dest="sub", required=True)
     ss.add_parser("check")
