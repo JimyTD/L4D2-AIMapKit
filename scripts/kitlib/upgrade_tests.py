@@ -5591,6 +5591,106 @@ def test_u54_mega_plaza_bands() -> int:
     return bad[0]
 
 
+def test_u55_n4_declared_h_with_roofboxes() -> int:
+    """KIT-U55: N4 aligns height benchmark with detailed structure storeys + max(parapet, roof_boxes) without base_z."""
+    import numpy as np
+    from shapely.geometry import LineString
+    import scenery, verify
+
+    bad = [0]
+    U = scenery.U
+    design = type("DesU55", (), {
+        "ox": 0.0, "oy": 0.0,
+        "spec": {"layout": {"origin_m": [0.0, 0.0]}},
+        "structs": {
+            "b_shop": {
+                "origin_hammer": [0.0, 0.0, round(0.6 * U, 2)],
+                "data": {
+                    "outline": "way/9001",
+                    "frame": {"origin": [0.0, 0.0], "u_angle_deg": 0.0},
+                    "storeys": [{"level": lv, "elevation_m": (lv - 1) * 4.5, "height_m": 4.5} for lv in range(1, 4)],
+                    "shell": {
+                        "parapet_m": 1.2,
+                        "roof_boxes": [{"id": "rb_vault", "rect": [10.0, 5.0, 30.0, 15.0], "h_m": 2.5}],
+                    },
+                },
+            },
+        },
+        "areas": {
+            "a1": {
+                "id": "a1",
+                "data": {
+                    "structures": [
+                        {"outline": "way/9001", "name": "商业街", "grade": "可进入", "levels": "3", "height_m": 13.5,
+                         "footprint_m": [[0, 0], [40, 0], [40, 20], [0, 20]]},
+                        {"outline": "way/9002", "name": "无详设远景楼", "grade": "远景", "levels": "4", "height_m": 12.0,
+                         "footprint_m": [[100, 0], [120, 0], [120, 20], [100, 20]]},
+                    ],
+                    "scenery": [], "ground": [], "fixtures": [],
+                },
+            }
+        },
+    })()
+    reg = scenery.registry(design)
+    by_id = {r["id"]: r for r in reg}
+    r_shop = by_id["structure:way/9001"]
+    r_far = by_id["structure:way/9002"]
+
+    _expect(bad, "KIT-U55 struct_design_h：详设商业街记录纯结构总高 13.5+2.5=16.0 m（不含 origin_z 0.6 m），无详设远景为 None",
+            abs((r_shop.get("struct_design_h") or 0.0) - 16.0) < 1e-3 and r_far.get("struct_design_h") is None,
+            f"shop={r_shop.get('struct_design_h')} far={r_far.get('struct_design_h')}")
+
+    dec = {
+        "scene_depth_bands_m": [25, 60, 120, 150],
+        "play_object_brushsides_max": 12000, "near_object_brushsides_max": 320,
+        "mid_object_brushsides_max": 120, "far_object_brushsides_max": 40, "sky_object_brushsides_max": 12,
+        "object_materials_max": {"play": 64, "near": 12, "mid": 6, "far": 3},
+        "scene_size_tol": 0.10, "scene_footprint_tol": 0.15, "far_group_brushsides_max": [100, 240],
+    }
+    route = LineString([(0.0, -5.0), (40.0, -5.0)])
+
+    def _mk_tris(specs):
+        # specs: [(x0, y0, z0, x1, y1, z1, mat, fid)]
+        lo = np.array([[s[0] * U, s[1] * U, s[2] * U] for s in specs], float)
+        hi = np.array([[s[3] * U, s[4] * U, s[5] * U] for s in specs], float)
+        ctr = 0.5 * (lo + hi)
+        n = len(specs)
+        return type("TrisU55", (), {
+            "n": n, "kind": ["face"] * n, "lo": lo, "hi": hi, "ctr": ctr,
+            "nz": np.zeros(n, float), "mat": [s[6] for s in specs], "fid": [s[7] for s in specs],
+        })()
+
+    # 1. Positive: shop built accurately (0..15.3 m perimeter + 15.3..16.6 m rb_vault inside roof_box_zone), far built 0..12.0 m -> 0 N4
+    tris_ok = _mk_tris([
+        (0.0, 0.0, 0.0, 40.0, 20.0, 15.3, "m/wall", 1),
+        (10.0, 5.0, 15.3, 30.0, 15.0, 16.6, "m/skylight", 2),
+        (100.0, 0.0, 0.0, 120.0, 20.0, 12.0, "m/far", 3),
+    ])
+    rep_ok = verify.Report()
+    scenery._tiers(None, rep_ok, tris_ok, reg, route, dec)
+    _expect(bad, "KIT-U55 正例：带合法 roof_boxes 详设楼实测 16.6 m（vs 16.0 m，+3.8% <= 10%）与远景楼 12.0 m 全过 N4",
+            len(rep_ok.findings) == 0, str([f["what"] for f in rep_ok.findings]))
+
+    # 2. Negative: detailed building built too short (12.0 m vs 16.0 m, -25%) AND far building built too short (9.0 m vs 12.0 m, -25%) -> both FAIL N4
+    tris_short = _mk_tris([
+        (0.0, 0.0, 0.0, 40.0, 20.0, 12.0, "m/wall", 1),
+        (100.0, 0.0, 0.0, 120.0, 20.0, 9.0, "m/far", 2),
+    ])
+    rep_short = verify.Report()
+    scenery._tiers(None, rep_short, tris_short, reg, route, dec)
+    fails_s = [f["what"] for f in rep_short.findings if f["check"] == "N4"]
+    _expect(bad, "KIT-U55 反例（整楼偏矮/无详设远景）：详设楼建矮至 12 m 与远景楼建矮至 9 m 均照常报 N4",
+            any("way/9001" in w and "设计高 16.0 m" in w for w in fails_s)
+            and any("way/9002" in w and "设计高 12.0 m" in w for w in fails_s),
+            str(fails_s))
+
+    # 3. Negative (anti-loophole): illegal over-height face OUTSIDE roof_box_zone at (3.0, 10.0, 16.5 m) still rejected by owner() -> N1
+    own_oob = scenery.owner(reg, 3.0, 10.0, 16.5, for_face=True, exclude_ground=True)
+    _expect(bad, "KIT-U55 反例（非屋顶盒区违建不放水）：非拱顶区 16.5 m 违建面仍由 owner() 返回 None 报 N1",
+            own_oob is None, f"own_oob={own_oob and own_oob['id']}")
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -5618,4 +5718,5 @@ def run() -> int:
             + test_u51_scenery_struct_true_height()
             + test_u52_ground_steps_profile_points_z_range()
             + test_u53_scenery_roofbox_local_zone()
-            + test_u54_mega_plaza_bands())
+            + test_u54_mega_plaza_bands()
+            + test_u55_n4_declared_h_with_roofboxes())

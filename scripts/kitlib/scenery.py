@@ -1239,14 +1239,16 @@ def _registry_design(design):
     struct_shifts: dict[str, tuple[float, float]] = {}
     struct_top_z: dict[str, float] = {}
     struct_roof_boxes: dict[str, list] = {}
+    struct_design_h: dict[str, float] = {}
     for _sid, _st in (getattr(design, "structs", None) or {}).items():
         _d = _st.get("data") or {}
         _sh = _st.get("shift_m")
         _ol = _d.get("outline")
         if _ol and isinstance(_sh, (list, tuple)) and len(_sh) >= 2 and (abs(float(_sh[0])) > 1e-6 or abs(float(_sh[1])) > 1e-6):
             struct_shifts[str(_ol)] = (float(_sh[0]), float(_sh[1]))
-        # KIT-U51/U53: compute exact main roof elevation (storeys + parapet_m) separately from localized roof_boxes
-        # so a central skylight/penthouse never inflates z1 across the entire building perimeter.
+        # KIT-U51/U53/U55: compute exact main roof elevation (storeys + parapet_m) separately from localized roof_boxes
+        # so a central skylight/penthouse never inflates z1 across the entire building perimeter, while recording pure
+        # structure design height (top_s + max(parapet_m, max_rb_h), without base_z) for N4 height comparison.
         _storeys = [s for s in (_d.get("storeys") or []) if isinstance(s, dict)]
         if _storeys:
             _oh = _st.get("origin_hammer") or [0.0, 0.0, 0.0]
@@ -1260,20 +1262,25 @@ def _registry_design(design):
                 parapet = float(raw_p if raw_p is not None else (_shell.get("parapet_m") or 0.0))
                 rboxes = (part.get("roof_boxes") if isinstance(part, dict) else None) or []
                 rb_list = []
+                rb_max_h = 0.0
                 for rb in rboxes:
                     if not isinstance(rb, dict):
                         continue
                     rh = float(rb.get("h_m") or rb.get("height_m") or 0.0)
+                    if rh > rb_max_h:
+                        rb_max_h = rh
                     if rh > parapet:
                         wp = _roof_box_world_poly(_st, rb)
                         if wp is not None and not wp.is_empty:
                             rb_list.append((wp, _base_z + top_s + rh))
-                return _base_z + top_s + parapet, rb_list
+                return _base_z + top_s + parapet, rb_list, top_s + max(parapet, rb_max_h)
 
             if _ol:
-                _tz, _rbs = _part_heights(_shell)
+                _tz, _rbs, _dh = _part_heights(_shell)
                 if _tz > 0:
                     struct_top_z[str(_ol)] = max(struct_top_z.get(str(_ol), 0.0), _tz)
+                if _dh > 0:
+                    struct_design_h[str(_ol)] = max(struct_design_h.get(str(_ol), 0.0), _dh)
                 if _rbs:
                     struct_roof_boxes.setdefault(str(_ol), []).extend(_rbs)
             for _tier in _shell.get("tiers") or []:
@@ -1282,9 +1289,11 @@ def _registry_design(design):
                 _tol = _tier.get("outline")
                 if _tol:
                     _lvls = set(_tier.get("levels") or []) or None
-                    _tz, _rbs = _part_heights(_tier, _lvls)
+                    _tz, _rbs, _dh = _part_heights(_tier, _lvls)
                     if _tz > 0:
                         struct_top_z[str(_tol)] = max(struct_top_z.get(str(_tol), 0.0), _tz)
+                    if _dh > 0:
+                        struct_design_h[str(_tol)] = max(struct_design_h.get(str(_tol), 0.0), _dh)
                     if _rbs:
                         struct_roof_boxes.setdefault(str(_tol), []).extend(_rbs)
 
@@ -1344,6 +1353,7 @@ def _registry_design(design):
                         "place": st_place,
                         "landmark": bool(st.get("landmark")),
                         "roof_box_zones": list(struct_roof_boxes.get(str(ol_id), [])) if ol_id else [],
+                        "struct_design_h": struct_design_h.get(str(ol_id)) if ol_id else None,
                         "declared_h": float(st.get("height_m") or 0) or None, "declared_area": p.area,
                         # 地图侧量的是面的外包盒，只能和设计的外包盒比：L 形楼按多边形面积比会永远对不上。
                         "declared_bbox_area": (p.bounds[2] - p.bounds[0]) * (p.bounds[3] - p.bounds[1]),
@@ -2211,8 +2221,9 @@ def _tiers(c, rep, tris, reg, route, dec):
         if o["kind"] == "structure" and o.get("declared_h") and row and row["lo"] is not None:
             # tris.V 是 Hammer 单位：比之前先折成米，否则一条 12 m 的墙会被报成 472 m。
             h = float(row["hi"][2] - row["lo"][2]) / U
-            if abs(h - o["declared_h"]) / o["declared_h"] > tol_h:
-                rep.add("N4", f"{o['id']} 设计高 {o['declared_h']:.1f} m，地图里量到 {h:.1f} m",
+            want_h = max(float(o["declared_h"]), float(o.get("struct_design_h") or 0.0))
+            if abs(h - want_h) / want_h > tol_h:
+                rep.add("N4", f"{o['id']} 设计高 {want_h:.1f} m，地图里量到 {h:.1f} m",
                         "体量和设计不符时，视点算出来的角宽、遮挡关系全都不成立。",
                         "按设计的层数和层高建；要改体量先改设计。", extra={"built_h": round(h, 2)})
             a = float((row["hi"][0] - row["lo"][0]) * (row["hi"][1] - row["lo"][1])) / (U * U)
