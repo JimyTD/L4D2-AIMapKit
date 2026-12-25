@@ -2060,19 +2060,27 @@ def _bands(c, rep, reg, pts, vista, route, dec):
     objs = [r for r in reg if r["kind"] in ("structure", "scenery") and not r["poly"].is_empty and (r["z1"] - r["z0"]) >= near_h]
     # KIT-U42：识别真宽大开阔广场/草坪（单开放区合法带材质非水连通地面面积 >= 2000 m² 且最大内切圆直径 >= 40 m）。
     # 狭长街道/普通院落无法容下直径 40 m 内切圆，绝不触发；且广场点仅在 25–60 m 第二环带已有合法围合时放行 0–25 m 首段。
+    # KIT-U54：识别超大礼仪广场（单开放区合法带材质非水连通地面面积 >= 8000 m² 且最大内切圆直径 >= 100 m，即 buffer(-50 m) 非空）。
+    # 仅在 60–120 m 第三环带已有真实有效围合时，允许 60–120 m 承接 0–25 m 与 25–60 m（0–60 m）；
+    # 中型广场（内切径 < 100 m）、狭长道路及四周无围合空地仍 100% 硬拦。
     broad_plazas = []
+    mega_plazas = []
     by_area_g: dict[str, list] = {}
     for r in reg:
         if r["kind"] == "ground" and r.get("material") and r.get("surface") != "water" and not r["poly"].is_empty:
             by_area_g.setdefault(str(r.get("area_id") or ""), []).append(r["poly"])
     min_plaza_r = max(15.0, float(bands[0]) * 0.8) if bands else 20.0
+    min_mega_r = max(50.0, float(bands[1]) * 0.8) if len(bands) > 1 else 50.0
     for gpolys in by_area_g.values():
         gu = unary_union(gpolys)
         comps = list(gu.geoms) if hasattr(gu, "geoms") else [gu]
         for comp in comps:
             if comp.geom_type == "Polygon" and comp.area >= 2000.0 and not comp.buffer(-min_plaza_r).is_empty:
                 broad_plazas.append(comp)
+                if comp.area >= 8000.0 and not comp.buffer(-min_mega_r).is_empty:
+                    mega_plazas.append(comp)
     broad_plaza_union = unary_union(broad_plazas) if broad_plazas else None
+    mega_plaza_union = unary_union(mega_plazas) if mega_plazas else None
     bad = []
     for p in _pick(pts, 200):
         q = Point(p[0] / U, p[1] / U)
@@ -2113,10 +2121,13 @@ def _bands(c, rep, reg, pts, vista, route, dec):
                 hits.append(o["id"])
             band_hit_ok.append(bool(hits))
         in_broad_plaza = broad_plaza_union is not None and broad_plaza_union.contains(q)
+        in_mega_plaza = mega_plaza_union is not None and mega_plaza_union.contains(q)
         for k, far in enumerate(bands):
             if band_hit_ok[k]:
                 continue
             if k == 0 and in_broad_plaza and len(band_hit_ok) > 1 and band_hit_ok[1]:
+                continue
+            if k in (0, 1) and in_mega_plaza and len(band_hit_ok) > 2 and band_hit_ok[2]:
                 continue
             near = 0.0 if k == 0 else bands[k - 1]
             # 这一整圈环带一件登记的高物体都没有：开阔声明有总量上限，撑不住整圈，所以不豁免

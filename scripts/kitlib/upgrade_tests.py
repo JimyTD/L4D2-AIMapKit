@@ -5541,6 +5541,56 @@ def test_u53_scenery_roofbox_local_zone() -> int:
     return bad[0]
 
 
+def test_u54_mega_plaza_bands() -> int:
+    """KIT-U54: mega ceremonial plaza (inscribed diameter >= 100 m) lets 60-120 m enclosure cover 0-60 m; strict anti-loophole."""
+    import numpy as np
+    from shapely.geometry import Polygon
+    import scenery, verify
+
+    bad = [0]
+    U = scenery.U
+    dec = {"scene_depth_bands_m": [25, 60, 120, 150], "scene_segment_min_deg": 5, "scene_near_band_min_deg": 10, "scene_near_band_min_h_m": 3.0}
+    pt_center = [np.array([0.0, 0.0, 64.0])]
+    ring_bldg_65_135 = {"id": "structure:b_ring", "kind": "structure", "type": "building", "place": "main",
+                        "poly": Polygon([(65, -40), (140, -40), (140, 40), (65, 40)]), "z0": 0.0, "z1": 30.0}
+
+    # 1. Positive: mega plaza 140x140 m (area 19600 m², inscribed diameter 140 m >= 100 m) with 60-120/120-150 m enclosure -> 0 FAIL
+    reg_mega_ok = [
+        {"id": "ground:g_mega", "kind": "ground", "area_id": "plaza", "surface": "paving", "material": "m/stone",
+         "poly": Polygon([(-70, -70), (70, -70), (70, 70), (-70, 70)]), "z0": -0.5, "z1": 3.0},
+        ring_bldg_65_135,
+    ]
+    rep_ok = verify.Report()
+    scenery._bands(None, rep_ok, reg_mega_ok, pt_center, [], None, dec)
+    _expect(bad, "KIT-U54 正例（超大礼仪广场）：内切径 140 m >= 100 m 且 60–120 m 有效围合时承接 0–60 m，零报错",
+            len(rep_ok.findings) == 0, str([f["what"] for f in rep_ok.findings]))
+
+    # 2. Negative: medium plaza 80x80 m (inscribed diameter 80 m < 100 m) missing 25-60 m MUST still fail 0-25 & 25-60
+    reg_med = [
+        {"id": "ground:g_med", "kind": "ground", "area_id": "plaza", "surface": "paving", "material": "m/stone",
+         "poly": Polygon([(-40, -40), (40, -40), (40, 40), (-40, 40)]), "z0": -0.5, "z1": 3.0},
+        ring_bldg_65_135,
+    ]
+    rep_med = verify.Report()
+    scenery._bands(None, rep_med, reg_med, pt_center, [], None, dec)
+    med_bands = [f.get("band") for f in rep_med.findings]
+    _expect(bad, "KIT-U54 反例（中型广场不放水）：内切径 80 m < 100 m 缺 25–60 m 时仍硬拦 0–25 m 与 25–60 m",
+            [0.0, 25.0] in med_bands and [25.0, 60.0] in med_bands, str(med_bands))
+
+    # 3. Negative: unenclosed mega void 140x140 m with NO 60-120 m building/tree_line MUST still fail all bands
+    reg_empty = [
+        {"id": "ground:g_mega", "kind": "ground", "area_id": "plaza", "surface": "paving", "material": "m/stone",
+         "poly": Polygon([(-70, -70), (70, -70), (70, 70), (-70, 70)]), "z0": -0.5, "z1": 3.0},
+    ]
+    rep_empty = verify.Report()
+    scenery._bands(None, rep_empty, reg_empty, pt_center, [], None, dec)
+    empty_bands = [f.get("band") for f in rep_empty.findings]
+    _expect(bad, "KIT-U54 反例（无围合超大空地不放水）：四周无 60–120 m 围合时 0–25/25–60/60–120 m 全部硬拦",
+            [0.0, 25.0] in empty_bands and [25.0, 60.0] in empty_bands and [60.0, 120.0] in empty_bands,
+            str(empty_bands))
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -5567,4 +5617,5 @@ def run() -> int:
             + test_u50_nested_facade_prop_owner()
             + test_u51_scenery_struct_true_height()
             + test_u52_ground_steps_profile_points_z_range()
-            + test_u53_scenery_roofbox_local_zone())
+            + test_u53_scenery_roofbox_local_zone()
+            + test_u54_mega_plaza_bands())
