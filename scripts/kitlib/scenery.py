@@ -794,10 +794,13 @@ class Tris:
             o = (float(vm["src"].get("origin", [0, 0, 0])[0]) / U, float(vm["src"].get("origin", [0, 0, 0])[1]) / U,
                  float(vm["src"].get("origin", [0, 0, 0])[2]) / U)
             own = owner(reg, o[0], o[1], o[2], exclude_ground=True) if reg else None
-            if (own is None or own["kind"] != "structure") and reg and vm["src"].get("kind") == "prop_static":
-                st_own = _structure_facade_owner(reg, lo, hi)
-                if st_own is not None:
-                    own = st_own
+            if reg and vm["src"].get("kind") == "prop_static":
+                if own is None or own["kind"] != "structure":
+                    st_own = _structure_facade_owner(reg, lo, hi)
+                    if st_own is not None:
+                        own = st_own
+                else:
+                    own = _nested_facade_owner(reg, own, o, lo, hi)
             if own is None and reg:
                 own = owner(reg, o[0], o[1], o[2])
             mname = (vm["src"].get("model") or "").lower()
@@ -1384,6 +1387,46 @@ def _structure_facade_owner(reg, lo_u, hi_u, attach_tol_m=0.6, max_cantilever_m=
         if best is None or key < best[0]:
             best = (key, r)
     return best[1] if best is not None else None
+
+
+def _nested_facade_owner(reg, own, o_m, lo_u, hi_u, attach_tol_m=0.6, max_cantilever_m=3.5):
+    """KIT-U50 极窄细化：仅限 prop_static 挂在内嵌主体建筑外壁上的 3D 立面挂件。
+
+    当外包大基底结构（own）因严格包含模型原点而抢走内嵌主体建筑（r_in）的 3D 外凸挂件时，
+    仅在同时满足以下条件时将归属细化为 r_in（绝不动 owner() 笔刷面分支，零 N4/KIT-U41 回归）：
+    ① r_in 为更小的嵌套主图 structure（r_in.area < own.area 且与 own 重叠面积 >= 0.8 * r_in.area）；
+    ② 高度区间落在 r_in [z0 - 0.6, z1 + 1.5] 内；
+    ③ 模型原点贴附 r_in 轮廓 <= 0.6 m，且距 r_in 边界严格比距 own 边界更近；
+    ④ 整个模型水平包络超出 r_in 的最大外挑 <= 3.5 m（沿用 KIT-U46 防蹭边红线）。
+    """
+    if own is None or own.get("kind") != "structure" or own.get("poly") is None or own.get("place") == "skybox":
+        return own
+    pt = Point(o_m[0], o_m[1])
+    out_bnd_d = own["poly"].boundary.distance(pt)
+    x0, y0, z0 = float(lo_u[0]) / U, float(lo_u[1]) / U, float(lo_u[2]) / U
+    x1, y1, z1 = float(hi_u[0]) / U, float(hi_u[1]) / U, float(hi_u[2]) / U
+    corners = (Point(x0, y0), Point(x1, y0), Point(x1, y1), Point(x0, y1))
+    best = None
+    for r in reg:
+        if r is own or r.get("kind") != "structure" or r.get("poly") is None or r.get("place") == "skybox":
+            continue
+        if r["area"] >= own["area"] or r["area"] <= 0:
+            continue
+        if z0 < r["z0"] - 0.6 or z1 > r["z1"] + 1.5 or z1 < r["z0"] - 0.6 or z0 > r["z1"] + 1.5:
+            continue
+        if r["poly"].intersection(own["poly"]).area < 0.8 * r["area"]:
+            continue
+        d_in = r["poly"].distance(pt)
+        if d_in > attach_tol_m:
+            continue
+        if r["poly"].boundary.distance(pt) >= out_bnd_d:
+            continue
+        if max(r["poly"].distance(c_pt) for c_pt in corners) > max_cantilever_m:
+            continue
+        key = (round(d_in, 4), r["area"])
+        if best is None or key < best[0]:
+            best = (key, r)
+    return best[1] if best is not None else own
 
 
 def _dist_to_route(p, route):

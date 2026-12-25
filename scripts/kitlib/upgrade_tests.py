@@ -5265,6 +5265,65 @@ def test_u48_optional_mesh_gen_p0_and_doctor() -> int:
     return bad[0]
 
 
+def test_u50_nested_facade_prop_owner() -> int:
+    """KIT-U50: nested inner structure prop_static facade attribution without touching owner() brush faces."""
+    import numpy as np
+    from shapely.geometry import Polygon
+    import scenery
+
+    bad = [0]
+    U = scenery.U
+    p_out = Polygon([(0, 0), (40, 0), (40, 40), (0, 40)])
+    p_in = Polygon([(8, 8), (32, 8), (32, 32), (8, 32)])
+    p_adj = Polygon([(40, 0), (50, 0), (50, 20), (40, 20)])  # adjacent non-nested smaller wing
+    r_out = {"id": "structure:base", "kind": "structure", "place": "main",
+             "poly": p_out, "pb": p_out.buffer(0.6), "area": p_out.area, "z0": 0.0, "z1": 28.0}
+    r_in = {"id": "structure:tower", "kind": "structure", "place": "main",
+            "poly": p_in, "pb": p_in.buffer(0.6), "area": p_in.area, "z0": 0.0, "z1": 24.0}
+    r_adj = {"id": "structure:wing", "kind": "structure", "place": "main",
+             "poly": p_adj, "pb": p_adj.buffer(0.6), "area": p_adj.area, "z0": 0.0, "z1": 12.0}
+    reg = [r_out, r_in, r_adj]
+
+    # 1. Positive: 3D pilaster prop_static mounted 0.02 m outside tower south wall (y=7.98, 7.98 m inside base)
+    #    owner() returns r_out (strictly contains point), _nested_facade_owner refines to r_in
+    o_ok = (20.0, 7.98, 4.0)
+    own0 = scenery.owner(reg, *o_ok, exclude_ground=True)
+    lo_ok = np.array([19.5 * U, 7.4 * U, 1.0 * U])
+    hi_ok = np.array([20.5 * U, 8.0 * U, 18.0 * U])
+    own_ref = scenery._nested_facade_owner(reg, own0, o_ok, lo_ok, hi_ok)
+    _expect(bad, "KIT-U50 正例：贴附内嵌主体外壁 0.02 m 的 3D prop_static 挂件精准归属内嵌主体（不被外包基底抢走）",
+            own0 is r_out and own_ref is r_in, f"own0={own0 and own0['id']} own_ref={own_ref and own_ref['id']}")
+
+    # 2. Negative: brush face (for_face=True) at same point MUST keep owner() unchanged (protects KIT-U41 / N4)
+    own_face = scenery.owner(reg, *o_ok, for_face=True, exclude_ground=True)
+    _expect(bad, "KIT-U50 反例（笔刷面不串归）：owner(for_face=True) 保持严格命中优先，绝不破坏 N4/KIT-U41",
+            own_face is r_out, f"own_face={own_face and own_face['id']}")
+
+    # 3. Negative: excessive cantilever (>3.5 m beyond inner wall) MUST be rejected
+    lo_far = np.array([19.5 * U, 3.0 * U, 1.0 * U])  # protrudes 5.0 m south of tower wall y=8
+    hi_far = np.array([20.5 * U, 8.0 * U, 6.0 * U])
+    own_far = scenery._nested_facade_owner(reg, r_out, o_ok, lo_far, hi_far)
+    _expect(bad, "KIT-U50 反例（越界外挑）：超出内嵌主体外壁 >3.5 m 的长挑件不予归属内嵌主体",
+            own_far is r_out, f"own_far={own_far and own_far['id']}")
+
+    # 4. Negative: prop closer to outer base boundary than inner tower boundary MUST stay on outer base
+    o_outer_wall = (20.0, 0.2, 4.0)
+    lo_ow = np.array([19.5 * U, 0.0 * U, 1.0 * U])
+    hi_ow = np.array([20.5 * U, 0.5 * U, 6.0 * U])
+    own_ow = scenery._nested_facade_owner(reg, r_out, o_outer_wall, lo_ow, hi_ow)
+    _expect(bad, "KIT-U50 反例（更近外墙）：贴近外包基底外壁的挂件保持归属外包基底",
+            own_ow is r_out, f"own_ow={own_ow and own_ow['id']}")
+
+    # 5. Negative: non-nested adjacent smaller wing (overlap 0) MUST NOT steal prop on outer base
+    o_adj_edge = (39.9, 10.0, 4.0)
+    lo_ae = np.array([39.5 * U, 9.5 * U, 1.0 * U])
+    hi_ae = np.array([40.0 * U, 10.5 * U, 6.0 * U])
+    own_ae = scenery._nested_facade_owner(reg, r_out, o_adj_edge, lo_ae, hi_ae)
+    _expect(bad, "KIT-U50 反例（非嵌套邻接）：无重叠邻接小翼楼不抢外包主楼上的挂件",
+            own_ae is r_out, f"own_ae={own_ae and own_ae['id']}")
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -5287,4 +5346,5 @@ def run() -> int:
             + test_u45_engine_budget_gates()
             + test_u46_model_mesh_quality_and_facade_owner()
             + test_u47_asset_routing_mesh_generator_and_docs()
-            + test_u48_optional_mesh_gen_p0_and_doctor())
+            + test_u48_optional_mesh_gen_p0_and_doctor()
+            + test_u50_nested_facade_prop_owner())
