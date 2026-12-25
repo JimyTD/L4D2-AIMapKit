@@ -2073,14 +2073,24 @@ def _bands(c, rep, reg, pts, vista, route, dec):
     # KIT-U54：识别超大礼仪广场（单开放区合法带材质非水连通地面面积 >= 8000 m² 且最大内切圆直径 >= 100 m，即 buffer(-50 m) 非空）。
     # 仅在 60–120 m 第三环带已有真实有效围合时，允许 60–120 m 承接 0–25 m 与 25–60 m（0–60 m）；
     # 中型广场（内切径 < 100 m）、狭长道路及四周无围合空地仍 100% 硬拦。
+    # KIT-U56：识别开阔水面上的可站立浅水点（本关合法带材质连通水面——深水+浅水并集面积 >= 2000 m² 且内切圆直径 >= 40 m，
+    # 即 buffer(-20 m) 非空）；仅当采样点在 25–60 m 第二环带已有真实有效围合时，允许 25–60 m 承接 0–25 m 首段；
+    # 窄河沟、小水池（内切径 < 40 m）及四周无围合空湖仍 100% 硬拦。
     broad_plazas = []
     mega_plazas = []
+    open_waters = []
     by_area_g: dict[str, list] = {}
+    water_polys: list = []
     for r in reg:
-        if r["kind"] == "ground" and r.get("material") and r.get("surface") != "water" and not r["poly"].is_empty:
+        if r["kind"] != "ground" or not r.get("material") or r["poly"].is_empty:
+            continue
+        if r.get("surface") == "water":
+            water_polys.append(r["poly"])
+        else:
             by_area_g.setdefault(str(r.get("area_id") or ""), []).append(r["poly"])
     min_plaza_r = max(15.0, float(bands[0]) * 0.8) if bands else 20.0
     min_mega_r = max(50.0, float(bands[1]) * 0.8) if len(bands) > 1 else 50.0
+    min_water_r = max(20.0, float(bands[0]) * 0.8) if bands else 20.0
     for gpolys in by_area_g.values():
         gu = unary_union(gpolys)
         comps = list(gu.geoms) if hasattr(gu, "geoms") else [gu]
@@ -2089,8 +2099,15 @@ def _bands(c, rep, reg, pts, vista, route, dec):
                 broad_plazas.append(comp)
                 if comp.area >= 8000.0 and not comp.buffer(-min_mega_r).is_empty:
                     mega_plazas.append(comp)
+    if water_polys:
+        wu = unary_union(water_polys)
+        w_comps = list(wu.geoms) if hasattr(wu, "geoms") else [wu]
+        for comp in w_comps:
+            if comp.geom_type == "Polygon" and comp.area >= 2000.0 and not comp.buffer(-min_water_r).is_empty:
+                open_waters.append(comp)
     broad_plaza_union = unary_union(broad_plazas) if broad_plazas else None
     mega_plaza_union = unary_union(mega_plazas) if mega_plazas else None
+    open_water_union = unary_union(open_waters) if open_waters else None
     bad = []
     for p in _pick(pts, 200):
         q = Point(p[0] / U, p[1] / U)
@@ -2132,10 +2149,11 @@ def _bands(c, rep, reg, pts, vista, route, dec):
             band_hit_ok.append(bool(hits))
         in_broad_plaza = broad_plaza_union is not None and broad_plaza_union.contains(q)
         in_mega_plaza = mega_plaza_union is not None and mega_plaza_union.contains(q)
+        in_open_water = open_water_union is not None and open_water_union.contains(q)
         for k, far in enumerate(bands):
             if band_hit_ok[k]:
                 continue
-            if k == 0 and in_broad_plaza and len(band_hit_ok) > 1 and band_hit_ok[1]:
+            if k == 0 and (in_broad_plaza or in_open_water) and len(band_hit_ok) > 1 and band_hit_ok[1]:
                 continue
             if k in (0, 1) and in_mega_plaza and len(band_hit_ok) > 2 and band_hit_ok[2]:
                 continue

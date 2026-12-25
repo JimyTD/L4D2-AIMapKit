@@ -5691,6 +5691,59 @@ def test_u55_n4_declared_h_with_roofboxes() -> int:
     return bad[0]
 
 
+def test_u56_open_shallow_water_bands() -> int:
+    """KIT-U56: open shallow water (connected water >=2000 m2, inscribed diameter >=40 m) lets 25-60 m cover 0-25 m."""
+    import numpy as np
+    from shapely.geometry import Polygon
+    import scenery, verify
+
+    bad = [0]
+    dec = {"scene_depth_bands_m": [25, 60, 120, 150], "scene_segment_min_deg": 5, "scene_near_band_min_deg": 10, "scene_near_band_min_h_m": 3.0}
+    pt_shallow = [np.array([0.0, 0.0, 64.0])]
+    ring_grove_30_160 = {"id": "scenery:grove_shore", "kind": "scenery", "type": "tree_line", "place": "main",
+                         "poly": Polygon([(30, -40), (160, -40), (160, 40), (30, 40)]), "z0": 0.0, "z1": 12.0}
+
+    # 1. Positive: shallow strip (-5..10 x -30..30, 900 m2) connected to adjacent deep lake (-65..-5 x -30..30, 3600 m2)
+    #    Union is 75x60 m (4500 m2, inscribed diameter 60 m >= 40 m) + 25-60 m enclosure -> 0-25 m covered, 0 FAIL
+    reg_lake_ok = [
+        {"id": "ground:g_shallow", "kind": "ground", "area_id": "lake_e", "surface": "water", "material": "m/water_s",
+         "poly": Polygon([(-5, -30), (10, -30), (10, 30), (-5, 30)]), "z0": -0.5, "z1": 2.5},
+        {"id": "ground:g_deep", "kind": "ground", "area_id": "lake_w", "surface": "water", "material": "m/water_d",
+         "poly": Polygon([(-65, -30), (-5, -30), (-5, 30), (-65, 30)]), "z0": -2.0, "z1": 2.5},
+        ring_grove_30_160,
+    ]
+    rep_ok = verify.Report()
+    scenery._bands(None, rep_ok, reg_lake_ok, pt_shallow, [], None, dec)
+    _expect(bad, "KIT-U56 正例（开阔浅水湖滩）：连通水面 >=2000 m² 且内切径 60 m >= 40 m，25–60 m 围合承接 0–25 m",
+            len(rep_ok.findings) == 0, str([f["what"] for f in rep_ok.findings]))
+
+    # 2. Negative: narrow canal 20x200 m (area 4000 m2, inscribed diameter 20 m < 40 m) -> MUST still fail 0-25 m
+    reg_canal = [
+        {"id": "ground:g_canal", "kind": "ground", "area_id": "canal", "surface": "water", "material": "m/water_s",
+         "poly": Polygon([(-10, -100), (10, -100), (10, 100), (-10, 100)]), "z0": -0.5, "z1": 2.5},
+        ring_grove_30_160,
+    ]
+    rep_canal = verify.Report()
+    scenery._bands(None, rep_canal, reg_canal, pt_shallow, [], None, dec)
+    canal_bands = [f.get("band") for f in rep_canal.findings]
+    _expect(bad, "KIT-U56 反例（窄河沟不放水）：虽面积 4000 m² 但内切径 20 m < 40 m，仍硬拦 0–25 m",
+            [0.0, 25.0] in canal_bands, str(canal_bands))
+
+    # 3. Negative: open lake with NO 25-60 m enclosure -> MUST still fail 0-25 m & 25-60 m
+    reg_empty_lake = [
+        {"id": "ground:g_shallow", "kind": "ground", "area_id": "lake_e", "surface": "water", "material": "m/water_s",
+         "poly": Polygon([(-5, -30), (10, -30), (10, 30), (-5, 30)]), "z0": -0.5, "z1": 2.5},
+        {"id": "ground:g_deep", "kind": "ground", "area_id": "lake_w", "surface": "water", "material": "m/water_d",
+         "poly": Polygon([(-65, -30), (-5, -30), (-5, 30), (-65, 30)]), "z0": -2.0, "z1": 2.5},
+    ]
+    rep_empty = verify.Report()
+    scenery._bands(None, rep_empty, reg_empty_lake, pt_shallow, [], None, dec)
+    empty_bands = [f.get("band") for f in rep_empty.findings]
+    _expect(bad, "KIT-U56 反例（无围合空湖不放水）：四周无 25–60 m 围合时 0–25 m 与 25–60 m 全部硬拦",
+            [0.0, 25.0] in empty_bands and [25.0, 60.0] in empty_bands, str(empty_bands))
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -5719,4 +5772,5 @@ def run() -> int:
             + test_u52_ground_steps_profile_points_z_range()
             + test_u53_scenery_roofbox_local_zone()
             + test_u54_mega_plaza_bands()
-            + test_u55_n4_declared_h_with_roofboxes())
+            + test_u55_n4_declared_h_with_roofboxes()
+            + test_u56_open_shallow_water_bands())
