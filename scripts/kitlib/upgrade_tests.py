@@ -5123,6 +5123,67 @@ def test_u46_model_mesh_quality_and_facade_owner() -> int:
     return bad[0]
 
 
+def test_u47_asset_routing_mesh_generator_and_docs() -> int:
+    """KIT-U47: G0/G2/G3/G5/G7 routing & visual closure docs + mesh_generator unique-lock contract validation."""
+    import project, gtools
+    from project import KIT, KitError
+
+    bad = [0]
+    g0 = (KIT / "references/steps/G0-art-standard.md").read_text(encoding="utf-8")
+    g2 = (KIT / "references/steps/G2-references.md").read_text(encoding="utf-8")
+    g3 = (KIT / "references/steps/G3-geometry.md").read_text(encoding="utf-8")
+    g5 = (KIT / "references/steps/G5-look.md").read_text(encoding="utf-8")
+    g7 = (KIT / "references/steps/G7-environment.md").read_text(encoding="utf-8")
+    sub = (KIT / "references/subagents.md").read_text(encoding="utf-8")
+
+    _expect(bad, "KIT-U47 G0：已废除一维瀑布、写入 A/B/C/D 默认路由及 mesh_generator 唯一锁定契约",
+            "前一层够用就不往后走" not in g0
+            and "A 类" in g0 and "B 类" in g0 and "C 类" in g0 and "D 类" in g0
+            and "mesh_generator" in g0 and "严禁不同关卡" in g0 and "单进程串行锁" in g0
+            and "Brush 不挖洞 ≠ 禁止立体层次" in g0)
+    _expect(bad, "KIT-U47 G2/G3：同步改为四类资产路由并破除平面贴纸立面诱导",
+            "A/B/C/D" in g2 and "Brush 不挖洞 ≠ 平面贴纸楼" in g3 and "prop_static" in g3)
+    _expect(bad, "KIT-U47 G5：包含模块化立面 4 条规范、100% 非 D 类带光 Asset QC 与首关可选 G5a 切片",
+            "solid=0" in g5 and "min(2 u, ground_snap_tol_u)" in g5 and "hanging_models" in g5
+            and "Asset QC" in g5 and "中性三点光" in g5 and "Standard/sRGB" in g5
+            and "FLAT + WORLD cavity + Standard sRGB" in g5 and "G5a" in g5 and "不挂 `stepgate` 全关硬锁" in g5)
+    _expect(bad, "KIT-U47 G7/subagents：包含 N5 植被配额/远景豁免 Alpha Card 及 Asset QC 子 agent 隔离",
+            "Overdraw" in g7 and "75%" in g7 and "Asset QC" in sub)
+
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u47_"))
+    try:
+        (tmp / "kit.local.json").write_text(json.dumps({"mesh_generator": None}), encoding="utf-8")
+        _expect(bad, "KIT-U47 mesh_generator：null 合法表示全项目禁用", project.mesh_generator_config(tmp) is None)
+        (tmp / "kit.local.json").write_text(json.dumps({"mesh_generator": ["python", "adapter.py"]}), encoding="utf-8")
+        _expect(bad, "KIT-U47 mesh_generator：非空字符串列表合法返回", project.mesh_generator_config(tmp) == ["python", "adapter.py"])
+        for bad_val in ("python adapter.py", [], ["python", ""]):
+            (tmp / "kit.local.json").write_text(json.dumps({"mesh_generator": bad_val}), encoding="utf-8")
+            rejected = False
+            try:
+                project.mesh_generator_config(tmp)
+            except KitError:
+                rejected = True
+            _expect(bad, f"KIT-U47 mesh_generator 防放水：拒绝非法值 {bad_val!r}", rejected)
+        (tmp / "work").mkdir(parents=True, exist_ok=True)
+        (tmp / "work" / "models.json").write_text(json.dumps([
+            {"path": "models/custom/sign_ok.mdl", "category": "sign", "size_u": [32, 8, 24], "text_materials": ["custom/sign_*"]},
+        ]), encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc_ok = gtools.model_check(project=tmp)
+        _expect(bad, "KIT-U47 gtools model-check：合法 text_materials 列表通过", rc_ok == 0, buf.getvalue())
+        (tmp / "work" / "models.json").write_text(json.dumps([
+            {"path": "models/custom/sign_bad.mdl", "category": "sign", "size_u": [32, 8, 24], "text_materials": "not_a_list"},
+        ]), encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc_bad = gtools.model_check(project=tmp)
+        _expect(bad, "KIT-U47 gtools model-check：非法 text_materials 类型被拦截", rc_bad == 1, buf.getvalue())
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -5143,4 +5204,5 @@ def run() -> int:
             + test_u43_trivial_fix_whitelist()
             + test_u44_scenery_elev_cover_omitted_facade_and_sibling_ref()
             + test_u45_engine_budget_gates()
-            + test_u46_model_mesh_quality_and_facade_owner())
+            + test_u46_model_mesh_quality_and_facade_owner()
+            + test_u47_asset_routing_mesh_generator_and_docs())

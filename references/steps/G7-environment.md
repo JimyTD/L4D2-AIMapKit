@@ -18,6 +18,7 @@
    - 天空盒：`sky_camera` 必须有，缩放 ≥ `sky_camera_min_scale`，可玩范围到天空盒边界 ≥ `sky_camera_min_extent_m`（12 m 的旧值作废）。
    - `place: skybox` 的远景对象放进天空盒坐标；`place: main` 的按主图坐标建。`tier: sky` 的对象在主图坐标出现即算错。
    - 远景楼按设计写的 `facade` + `color` 建立面，不做窗洞、不做阳台；`far` 档单件笔刷面 ≤ `far_object_brushsides_max`，材质种数 ≤ `object_materials_max.far`。
+   - **高密度林带与远景树配额**：`N5` 保持 450 万静态道具三角面硬上限不动；近中景高密度林带优先选低面原版树/带 LOD 树种并控密，严禁原版高模巨树吃光配额（静态道具 > 50% 上限且植被 > 75% 触发 `N5` WARN）反过来挤压核心建筑立面 `prop_static`；`> 150 m` 远景与 3D 天空盒林带豁免 Alpha Card 以防 Source 1 Overdraw。
    - 设计没写的远景、天际线、地面类型，不自己补、不用墙和横幅挡。`kit verify` 的 N1 会报“画面里有、账上没有”。
 6. **光照密度**：室外大面 lightmapscale_out，室内 lightmapscale_in。
 7. **音景**按美术规范的对照表：每种空间类型放对应的原版 soundscape。会响的物件：设计数据里没有声音字段的，同样不从中文推，登记进 fallbacks.json。

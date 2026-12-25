@@ -103,6 +103,9 @@ def model_check(level: int | None = None, project: Path | None = None) -> int:
             sz = row.get("size_u")
             if sz is not None and (not isinstance(sz, list) or len(sz) != 3 or any(float(v) <= 0 for v in sz)):
                 bad.append(f"{mp} 的 size_u 非正三元组：{sz}")
+            tm = row.get("text_materials")
+            if tm is not None and (not isinstance(tm, list) or not all(isinstance(x, str) and x.strip() for x in tm)):
+                bad.append(f"{mp} 的 text_materials 须为非空字符串列表：{tm}")
     for b in bad:
         print("FAIL " + b)
     print(f"model check: {total} 个模型，{len(bad)} 个问题")

@@ -151,6 +151,18 @@ def local() -> dict:
     return rd(p) if p.exists() else {}
 
 
+def mesh_generator_config(project_dir: Path | None = None) -> list[str] | None:
+    """Validate and return project-locked mesh_generator command list from kit.local.json (None when disabled)."""
+    p = (Path(project_dir) if project_dir is not None else root()) / "kit.local.json"
+    cfg = rd(p) if p.exists() else {}
+    if "mesh_generator" not in cfg or cfg["mesh_generator"] is None:
+        return None
+    cmd = cfg["mesh_generator"]
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x.strip() for x in cmd):
+        raise KitError("kit.local.json 的 mesh_generator 必须为 null（禁用）或非空字符串命令参数列表（项目级唯一锁死，禁止各关私换）")
+    return list(cmd)
+
+
 def game_dir() -> Path | None:
     g = local().get("game_dir")
     return Path(g) if g else None

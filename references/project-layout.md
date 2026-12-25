@@ -8,7 +8,7 @@
   TODO.md               由 kit todo 生成，不手改：等你定、等你验收、开发中、已关闭
   HUMAN.md              要用户亲手做的事
   AGENTS.md             项目的工作规则
-  kit.local.json        本机配置（不提交）：python、game_dir、agents
+  kit.local.json        本机配置（不提交）：python、game_dir、agents、blind_feature_renderer、mesh_generator（可选唯一外部网格后端，null 禁用）
   sources/              资料库：原始证据，只增不改
     index.json          总索引
     photos/ panoramas/ video/ web/ geodata/ game/ oral/
