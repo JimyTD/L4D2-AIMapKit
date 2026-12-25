@@ -4932,6 +4932,21 @@ def test_u45_engine_budget_gates() -> int:
     rep_n5_lo = verify.Report()
     scenery._budget(None, rep_n5_lo, md_n5_lo, {"static_prop_tris_max": 4500000, "n5_veg_share_warn": 0.75})
     _expect(bad, "KIT-U45 N5 防误报：小图总面数未超上限 50% 时即使 100% 是树也不触发 WARN", len(rep_n5_lo.findings) == 0, str(rep_n5_lo.findings))
+    # Over-cap N5 FAIL must directly carry vegetation share & Top models in what
+    props_over = [type("P", (), {"model": "models/props_foliage/urban_tree_giant01.mdl"})() for _ in range(500)]
+    md_n5_over = type("MdN5Over", (), {
+        "content": _FakeContent(zf_ok, pak_ok, mm_n5),
+        "bsp": type("BspN5Over", (), {"props": props_over})(),
+        "visible_models": staticmethod(lambda: []),
+        "displacements": staticmethod(lambda: []),
+    })()
+    rep_n5_over = verify.Report()
+    scenery._budget(None, rep_n5_over, md_n5_over, {"static_prop_tris_max": 4500000, "n5_veg_share_warn": 0.75})
+    n5_fails = [f for f in rep_n5_over.findings if f["check"] == "N5" and f["severity"] == "FAIL"]
+    _expect(bad, "KIT-U45 N5 超上限 FAIL：文案直接附带植被占比与 Top 模型归因（不叠重复 WARN）",
+            len(n5_fails) == 1 and "植被/树木占比 100%" in n5_fails[0]["what"] and "Top:" in n5_fails[0]["what"]
+            and not any(f["severity"] == "WARN" for f in rep_n5_over.findings),
+            str(rep_n5_over.findings))
     return bad[0]
 
 
@@ -5024,6 +5039,14 @@ def test_u46_model_mesh_quality_and_facade_owner() -> int:
     s_fl = np.zeros(len(t_fl), dtype=np.int64)
     # Alpha leaf subpart at z=20..30 (should NOT trigger floating WARN)
     s_leaf = np.concatenate([np.zeros(len(t_b1), dtype=np.int64), np.ones(len(t_b2), dtype=np.int64)])
+    # Long horizontal beam (100 u wide at z=0..4) + vertical picket (z=4..40 at x=22..24, 26 u from beam midpoint/ends)
+    # Real geometric distance is 0.0 u -> MUST NOT trigger floating WARN!
+    v_beam, n_beam, _, t_beam = _make_box_mesh((0, 0, 0), (100, 4, 4), smooth=False)
+    v_pick, n_pick, _, t_pick = _make_box_mesh((22, 1, 4), (24, 3, 40), smooth=False)
+    v_fenc = np.vstack([v_beam, v_pick])
+    n_fenc = np.vstack([n_beam, n_pick])
+    t_fenc = np.vstack([t_beam, t_pick + len(v_beam)])
+    s_fenc = np.zeros(len(t_fenc), dtype=np.int64)
 
     # Text UV: ok Trim Sheet sub-rect [0.1, 0.4]x[0.2, 0.5] (should PASS - no <0.95 clip fail!),
     # mirrored quad (should FAIL T1), tiled quad u in [0, 3] (should FAIL T2)
@@ -5042,6 +5065,7 @@ def test_u46_model_mesh_quality_and_facade_owner() -> int:
         "models/custom/deg_box.mdl": b"IDST",
         "models/custom/float_box.mdl": b"IDST",
         "models/custom/alpha_tree.mdl": b"IDST",
+        "models/custom/fence_beam_picket.mdl": b"IDST",
         "models/custom/sign_trim_ok.mdl": b"IDST",
         "models/custom/sign_mirror.mdl": b"IDST",
         "models/custom/sign_repeat.mdl": b"IDST",
@@ -5064,6 +5088,8 @@ def test_u46_model_mesh_quality_and_facade_owner() -> int:
                                         "mesh_material_slots": s_fl, "material_skins": [["plain"]], "material_folders": ["custom"]},
         "models/custom/alpha_tree.mdl": {"tris": len(t_fl), "mesh": (v_fl, t_fl), "mesh_normals": n_fl,
                                          "mesh_material_slots": s_leaf, "material_skins": [["plain", "leaf_mat"]], "material_folders": ["custom"]},
+        "models/custom/fence_beam_picket.mdl": {"tris": len(t_fenc), "mesh": (v_fenc, t_fenc), "mesh_normals": n_fenc,
+                                                "mesh_material_slots": s_fenc, "material_skins": [["plain"]], "material_folders": ["custom"]},
         "models/custom/sign_trim_ok.mdl": {"tris": 2, "mesh": (v_q, t_q), "mesh_normals": None, "mesh_uvs": uv_trim_ok,
                                            "mesh_material_slots": s_q, "material_skins": [["sign_board"]], "material_folders": ["custom"]},
         "models/custom/sign_mirror.mdl": {"tris": 2, "mesh": (v_q, t_q), "mesh_normals": None, "mesh_uvs": uv_mirror,
@@ -5079,8 +5105,8 @@ def test_u46_model_mesh_quality_and_facade_owner() -> int:
     verify._check_custom_model_mesh_quality(c, md, seen)
     m1_fails = [f["what"] for f in c.rep.findings if f["check"] == "M1" and f["severity"] == "FAIL"]
     m1_warns = [f["what"] for f in c.rep.findings if f["check"] == "M1" and f["severity"] == "WARN"]
-    _expect(bad, "KIT-U46 M1：放行硬边盒与 alpha 树叶，拦截 90°平滑(即使有$bumpmap)/内翻水密壳/NaN/退化面，悬空子件报 WARN",
-            (not any("ok_box" in w or "alpha_tree" in w for w in m1_fails + m1_warns))
+    _expect(bad, "KIT-U46 M1：放行硬边盒/alpha树叶/长横梁插竖杆，拦截 90°平滑(即使有$bumpmap)/内翻水密壳/NaN/退化面，真悬空子件报 WARN",
+            (not any("ok_box" in w or "alpha_tree" in w or "fence_beam_picket" in w for w in m1_fails + m1_warns))
             and any("smooth_box_bump" in w and "全局平滑法线" in w for w in m1_fails)
             and any("inv_box" in w and "法线整壳内翻" in w for w in m1_fails)
             and any("nan_box" in w and "NaN/Inf" in w for w in m1_fails)

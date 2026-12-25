@@ -2593,6 +2593,7 @@ def _budget(c, rep, md, dec):
         for ml, (cnt, t, is_v) in sorted(by_model.items(), key=lambda kv: -(kv[1][0] * kv[1][1]))[:5]
     ]
     veg_share = (veg_tris / prop_tris) if prop_tris > 0 else 0.0
+    top_txt = ""
     if prop_tris > 0:
         top_txt = "、".join(f"{Path(r['model']).name}×{r['count']}={r['total_tris']/1e4:.1f}万" for r in top5[:3])
         rep.notes.append(
@@ -2601,6 +2602,7 @@ def _budget(c, rep, md, dec):
     totals = (("model_tris_total_max", sum(len(m["tris"]) for m in md.visible_models()), "可见模型三角面"),
               ("displacement_tris_max", sum(len(d["tris"]) for d in md.displacements()), "位移三角面"),
               ("static_prop_tris_max", prop_tris, "静态道具三角面"))
+    veg_warn = float(_opt(dec, "n5_veg_share_warn", 0.75))
     for cap, tot, label in totals:
         limit = float(_opt(dec, cap, float("inf")))
         extra = {"total": tot}
@@ -2608,10 +2610,12 @@ def _budget(c, rep, md, dec):
             extra.update({"veg_tris": veg_tris, "other_tris": other_tris,
                           "veg_share": round(veg_share, 4), "top5_models": top5})
         if tot > limit:
-            rep.add("N5", f"全关{label} {tot}，超过上限 {limit:.0f}", "总量超了就是帧率超了；按档位削减远处的做法。",
+            what_msg = f"全关{label} {tot}，超过上限 {limit:.0f}"
+            if cap == "static_prop_tris_max" and veg_share > veg_warn and top_txt:
+                what_msg += f"（其中植被/树木占比 {veg_share:.0%}，Top: {top_txt}）"
+            rep.add("N5", what_msg, "总量超了就是帧率超了；按档位削减远处的做法。",
                     "先减远景和 mid 的细节，再谈近处（若植被占比过高，优先换低面树/LOD 树并控密，把面数配额留给核心建筑）。", extra=extra)
         elif cap == "static_prop_tris_max" and limit < float("inf"):
-            veg_warn = float(_opt(dec, "n5_veg_share_warn", 0.75))
             if tot > limit * 0.5 and veg_share > veg_warn:
                 rep.add("N5", f"静态道具已占上限 {tot/limit:.0%}（{tot/1e4:.1f} 万/{limit/1e4:.0f} 万），其中植被/树木占比达 {veg_share:.0%}（预警线 {veg_warn:.0%}）",
                         "原版高模树过度密铺会迅速吃光全关三角面配额，反过来挤压核心建筑立面 prop_static 套件预算。",

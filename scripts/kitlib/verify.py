@@ -2121,6 +2121,151 @@ def _vmt_flags(ct, vmt_path: str | None) -> tuple[bool, bool]:
     return has_bump, is_alpha
 
 
+def _min_point_to_tris_dist(pts: np.ndarray, tri_a: np.ndarray, tri_b: np.ndarray, tri_c: np.ndarray) -> float:
+    """Exact minimum Euclidean distance between points (P, 3) and triangles (tri_a, tri_b, tri_c) each (M, 3)."""
+    if not len(pts) or not len(tri_a):
+        return float("inf")
+    ab = tri_b - tri_a  # (M, 3)
+    ac = tri_c - tri_a  # (M, 3)
+    best_d2 = float("inf")
+    # Process in small chunks of points to keep peak memory tiny
+    chunk = 64
+    for s in range(0, len(pts), chunk):
+        P = pts[s:s + chunk][:, None, :]  # (K, 1, 3)
+        ap = P - tri_a[None, :, :]        # (K, M, 3)
+        d1 = np.einsum("ij,kij->ki", ab, ap)
+        d2 = np.einsum("ij,kij->ki", ac, ap)
+        # Region A: vertex a
+        bp = P - tri_b[None, :, :]
+        d3 = np.einsum("ij,kij->ki", ab, bp)
+        d4 = np.einsum("ij,kij->ki", ac, bp)
+        cp = P - tri_c[None, :, :]
+        d5 = np.einsum("ij,kij->ki", ab, cp)
+        d6 = np.einsum("ij,kij->ki", ac, cp)
+
+        vc = d1 * d4 - d3 * d2
+        vb = d5 * d2 - d1 * d6
+        va = d3 * d6 - d5 * d4
+
+        # Compute closest point per Voronoi region using masks
+        closest = np.empty_like(ap)
+        # Inside face region (default)
+        denom = va + vb + vc
+        safe_denom = np.where(np.abs(denom) > 1e-12, denom, 1.0)
+        v_f = vb / safe_denom
+        w_f = vc / safe_denom
+        closest[:] = tri_a[None, :, :] + ab[None, :, :] * v_f[:, :, None] + ac[None, :, :] * w_f[:, :, None]
+
+        # Edge BC
+        m_bc = (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
+        if np.any(m_bc):
+            w_bc = (d4 - d3) / np.where(np.abs((d4 - d3) + (d5 - d6)) > 1e-12, (d4 - d3) + (d5 - d6), 1.0)
+            bc_pt = tri_b[None, :, :] + (tri_c - tri_b)[None, :, :] * np.clip(w_bc, 0.0, 1.0)[:, :, None]
+            closest[m_bc] = bc_pt[m_bc]
+        # Edge AC
+        m_ac = (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
+        if np.any(m_ac):
+            w_ac = d2 / np.where(np.abs(d2 - d6) > 1e-12, d2 - d6, 1.0)
+            ac_pt = tri_a[None, :, :] + ac[None, :, :] * np.clip(w_ac, 0.0, 1.0)[:, :, None]
+            closest[m_ac] = ac_pt[m_ac]
+        # Edge AB
+        m_ab = (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
+        if np.any(m_ab):
+            v_ab = d1 / np.where(np.abs(d1 - d3) > 1e-12, d1 - d3, 1.0)
+            ab_pt = tri_a[None, :, :] + ab[None, :, :] * np.clip(v_ab, 0.0, 1.0)[:, :, None]
+            closest[m_ab] = ab_pt[m_ab]
+        # Vertex C
+        m_c = (d6 >= 0.0) & (d5 <= d6)
+        if np.any(m_c):
+            closest[m_c] = np.broadcast_to(tri_c[None, :, :], closest.shape)[m_c]
+        # Vertex B
+        m_b = (d3 >= 0.0) & (d4 <= d3)
+        if np.any(m_b):
+            closest[m_b] = np.broadcast_to(tri_b[None, :, :], closest.shape)[m_b]
+        # Vertex A
+        m_a = (d1 <= 0.0) & (d2 <= 0.0)
+        if np.any(m_a):
+            closest[m_a] = np.broadcast_to(tri_a[None, :, :], closest.shape)[m_a]
+
+        diff = P - closest
+        d2_min = float(np.min(np.einsum("kij,kij->ki", diff, diff)))
+        if d2_min < best_d2:
+            best_d2 = d2_min
+            if best_d2 <= 1e-8:
+                return 0.0
+    return math.sqrt(best_d2) if best_d2 < float("inf") else float("inf")
+
+
+def _segments_hit_tris(seg_p0: np.ndarray, seg_p1: np.ndarray,
+                       tri_a: np.ndarray, tri_b: np.ndarray, tri_c: np.ndarray) -> bool:
+    """Möller–Trumbore check whether any segment (seg_p0 -> seg_p1) intersects any triangle."""
+    if not len(seg_p0) or not len(tri_a):
+        return False
+    e1 = tri_b - tri_a  # (M, 3)
+    e2 = tri_c - tri_a  # (M, 3)
+    dirs = seg_p1 - seg_p0
+    for s in range(0, len(seg_p0), 64):
+        o = seg_p0[s:s + 64][:, None, :]  # (K, 1, 3)
+        d = dirs[s:s + 64][:, None, :]    # (K, 1, 3)
+        h = np.cross(d, e2[None, :, :])
+        a = np.einsum("kij,ij->ki", h, e1)
+        valid = np.abs(a) > 1e-9
+        f = np.where(valid, 1.0 / np.where(valid, a, 1.0), 0.0)
+        sv = o - tri_a[None, :, :]
+        u = f * np.einsum("kij,kij->ki", sv, h)
+        q = np.cross(sv, e1[None, :, :])
+        v = f * np.einsum("kij,kij->ki", d, q)
+        t = f * np.einsum("ij,kij->ki", e2, q)
+        hit = valid & (u >= -1e-6) & (v >= -1e-6) & (u + v <= 1.0 + 1e-6) & (t >= -1e-6) & (t <= 1.0 + 1e-6)
+        if np.any(hit):
+            return True
+    return False
+
+
+def _exact_component_gap(idx_i: np.ndarray, other_idx: np.ndarray,
+                         A: np.ndarray, B: np.ndarray, C: np.ndarray,
+                         tol: float, fallback_gap: float) -> float:
+    """Refined exact distance (point-to-triangle both ways + segment-triangle intersection) for candidate > tol."""
+    ta_i, tb_i, tc_i = A[idx_i], B[idx_i], C[idx_i]
+    lo_i = np.minimum(np.minimum(ta_i.min(0), tb_i.min(0)), tc_i.min(0)) - tol
+    hi_i = np.maximum(np.maximum(ta_i.max(0), tb_i.max(0)), tc_i.max(0)) + tol
+    ta_o, tb_o, tc_o = A[other_idx], B[other_idx], C[other_idx]
+    tri_lo_o = np.minimum(np.minimum(ta_o, tb_o), tc_o)
+    tri_hi_o = np.maximum(np.maximum(ta_o, tb_o), tc_o)
+    near_o = (tri_hi_o >= lo_i).all(1) & (tri_lo_o <= hi_i).all(1)
+    if not np.any(near_o):
+        return fallback_gap
+    ta_o, tb_o, tc_o = ta_o[near_o], tb_o[near_o], tc_o[near_o]
+    lo_o = np.minimum(np.minimum(ta_o.min(0), tb_o.min(0)), tc_o.min(0)) - tol
+    hi_o = np.maximum(np.maximum(ta_o.max(0), tb_o.max(0)), tc_o.max(0)) + tol
+    tri_lo_i = np.minimum(np.minimum(ta_i, tb_i), tc_i)
+    tri_hi_i = np.maximum(np.maximum(ta_i, tb_i), tc_i)
+    near_i = (tri_hi_i >= lo_o).all(1) & (tri_lo_i <= hi_o).all(1)
+    if not np.any(near_i):
+        return fallback_gap
+    ta_i, tb_i, tc_i = ta_i[near_i], tb_i[near_i], tc_i[near_i]
+
+    pts_i = np.unique(np.round(np.vstack([ta_i, tb_i, tc_i, 0.5 * (ta_i + tb_i), 0.5 * (tb_i + tc_i), 0.5 * (tc_i + ta_i)]), 4), axis=0)
+    d1 = _min_point_to_tris_dist(pts_i, ta_o, tb_o, tc_o)
+    if d1 <= tol:
+        return d1
+    pts_o = np.unique(np.round(np.vstack([ta_o, tb_o, tc_o, 0.5 * (ta_o + tb_o), 0.5 * (tb_o + tc_o), 0.5 * (tc_o + ta_o)]), 4), axis=0)
+    d2 = _min_point_to_tris_dist(pts_o, ta_i, tb_i, tc_i)
+    best = min(d1, d2, fallback_gap)
+    if best <= tol:
+        return best
+    # Cross-penetrating long beams where neither endpoint lies within tol of the other face
+    e0_i = np.vstack([ta_i, tb_i, tc_i])
+    e1_i = np.vstack([tb_i, tc_i, ta_i])
+    if _segments_hit_tris(e0_i, e1_i, ta_o, tb_o, tc_o):
+        return 0.0
+    e0_o = np.vstack([ta_o, tb_o, tc_o])
+    e1_o = np.vstack([tb_o, tc_o, ta_o])
+    if _segments_hit_tris(e0_o, e1_o, ta_i, tb_i, tc_i):
+        return 0.0
+    return best
+
+
 def _check_custom_model_mesh_quality(c, md, seen):
     """M1 扩展（KIT-U46）：仅查自制打包模型——
     1) NaN/Inf 顶点或法线（零容忍 FAIL）+ 零面积退化三角容差（>1% 或 >20 FAIL）；
@@ -2273,10 +2418,10 @@ def _check_custom_model_mesh_quality(c, md, seen):
                     non_alpha_comps.append(keep)
             if len(non_alpha_comps) > 1:
                 model_min_z = float(V[T[valid_idx]].reshape(-1, 3)[:, 2].min())
+                comp_idx = [np.asarray(comp, dtype=np.int64) for comp in non_alpha_comps]
                 comp_pts = []
                 comp_min_z = []
-                for comp in non_alpha_comps:
-                    idx_c = np.asarray(comp, dtype=np.int64)
+                for idx_c in comp_idx:
                     p0, p1, p2 = A[idx_c], B[idx_c], C[idx_c]
                     samples = np.vstack([p0, p1, p2, 0.5 * (p0 + p1), 0.5 * (p1 + p2), 0.5 * (p2 + p0), (p0 + p1 + p2) / 3.0])
                     comp_pts.append(samples)
@@ -2290,6 +2435,9 @@ def _check_custom_model_mesh_quality(c, md, seen):
                     tree = cKDTree(others)
                     dists, _ = tree.query(pts_i, k=1)
                     gap = float(np.min(dists))
+                    if gap > 2.0:
+                        other_idx = np.concatenate([comp_idx[j_c] for j_c in range(len(comp_idx)) if j_c != i_c])
+                        gap = _exact_component_gap(comp_idx[i_c], other_idx, A, B, C, 2.0, gap)
                     if gap > 2.0:
                         floating += 1
                         if gap > max_gap:
