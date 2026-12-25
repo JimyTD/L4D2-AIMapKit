@@ -4711,6 +4711,230 @@ def test_u43_trivial_fix_whitelist() -> int:
     return bad[0]
 
 
+def _make_vtf_bytes(w: int, h: int, hi_fmt: int = 13, mips: int = 6, flags: int = 0,
+                    v1: int = 7, v2: int = 4, pad_bytes: int = 0) -> bytes:
+    hdr = bytearray(64)
+    hdr[0:4] = b"VTF\0"
+    hdr[4:8] = int(v1).to_bytes(4, "little")
+    hdr[8:12] = int(v2).to_bytes(4, "little")
+    hdr[12:16] = (64).to_bytes(4, "little")
+    hdr[16:18] = int(w).to_bytes(2, "little")
+    hdr[18:20] = int(h).to_bytes(2, "little")
+    hdr[20:24] = int(flags).to_bytes(4, "little")
+    hdr[52:56] = int(hi_fmt).to_bytes(4, "little", signed=True)
+    hdr[56] = int(mips) & 0xFF
+    if pad_bytes > 0:
+        hdr.extend(b"\x00" * pad_bytes)
+    return bytes(hdr)
+
+
+def test_u45_engine_budget_gates() -> int:
+    """KIT-U45: R2 VTF/pack/VRAM/orphan, C4 entity warn & prop_dynamic misuse, M1 .phy hulls & unique family, N5 veg breakdown."""
+    import io, zipfile
+    import numpy as np
+    import scenery, verify
+
+    bad = [0]
+
+    def _mk_ctx(overrides=None):
+        ov = dict(overrides or {})
+        starts = verify.starts()
+        def dec(k):
+            if k in ov:
+                return ov[k]
+            return starts[k]["start"] if "start" in starts[k] else starts[k].get("value")
+        return type("CtxU45", (), {"rep": verify.Report(), "dec": staticmethod(dec), "level": 1, "vmf_path": None})()
+
+    class _FakeEnt(dict):
+        def __init__(self, d, outputs=None):
+            super().__init__(d)
+            self.outputs = list(outputs or [])
+        def __getitem__(self, k):
+            return self.get(k, "")
+
+    def _mk_zip(files: dict):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+            for k, v in files.items():
+                zf.writestr(k, v)
+        buf.seek(0)
+        zf = zipfile.ZipFile(buf, "r")
+        pak = {i.filename.lower().replace("\\", "/"): i for i in zf.infolist()}
+        return zf, pak
+
+    # 1. R2: VTF size / format / mipmap + pack/VRAM + orphan pak assets
+    files_bad = {
+        "materials/custom/wall_ok.vmt": b'LightmappedGeneric { "$basetexture" "custom/wall_ok" }',
+        "materials/custom/wall_ok.vtf": _make_vtf_bytes(1024, 1024, hi_fmt=13, mips=11),
+        "materials/custom/trim_ok.vmt": b'LightmappedGeneric { "$basetexture" "custom/trim_ok" }',
+        "materials/custom/trim_ok.vtf": _make_vtf_bytes(2048, 2048, hi_fmt=15, mips=12),
+        "materials/custom/sign_small.vmt": b'LightmappedGeneric { "$basetexture" "custom/sign_small" }',
+        "materials/custom/sign_small.vtf": _make_vtf_bytes(256, 256, hi_fmt=12, mips=9),
+        "materials/custom/too_big.vmt": b'LightmappedGeneric { "$basetexture" "custom/too_big" }',
+        "materials/custom/too_big.vtf": _make_vtf_bytes(2048, 2048, hi_fmt=13, mips=12),
+        "materials/custom/uncomp.vmt": b'LightmappedGeneric { "$basetexture" "custom/uncomp" }',
+        "materials/custom/uncomp.vtf": _make_vtf_bytes(512, 512, hi_fmt=12, mips=10),
+        "materials/custom/nomip.vmt": b'LightmappedGeneric { "$basetexture" "custom/nomip" }',
+        "materials/custom/nomip.vtf": _make_vtf_bytes(512, 512, hi_fmt=13, mips=1, flags=0x0100),
+        "materials/custom/orphan_unused.vtf": _make_vtf_bytes(512, 512, hi_fmt=13, mips=10),
+        "models/custom/orphan_prop.mdl": b"IDST" + b"\x00" * 60,
+    }
+    zf, pak = _mk_zip(files_bad)
+    class _FakeContent:
+        def __init__(self, z, p, models_map=None):
+            self.zip, self.pak, self._mm = z, p, dict(models_map or {})
+        def read(self, path):
+            k = path.lower().replace("\\", "/")
+            return self.zip.read(self.pak[k]) if k in self.pak else None
+        def where(self, path):
+            k = path.lower().replace("\\", "/")
+            return "pak" if k in self.pak else None
+        def model(self, path):
+            return self._mm.get(path.lower().replace("\\", "/"))
+
+    ct = _FakeContent(zf, pak)
+    md = type("MdU45", (), {
+        "content": ct,
+        "ents": [_FakeEnt({"classname": "worldspawn", "skyname": ""})],
+        "bsp": type("BspU45", (), {"props": [], "textures": [], "overlays": []})(),
+    })()
+    c = _mk_ctx({"vtf_vram_max_mb": 4.0, "bsp_custom_pack_max_mb": 50.0})
+    used_mats = {
+        "custom/wall_ok": "笔刷面", "custom/trim_ok": "笔刷面", "custom/sign_small": "笔刷面",
+        "custom/too_big": "笔刷面", "custom/uncomp": "笔刷面", "custom/nomip": "笔刷面",
+    }
+    verify._check_vtf_and_pack_budget(c, md, {}, used_mats, [n for n in pak if n.endswith(".vtf")])
+    r2_fails = [f["what"] for f in c.rep.findings if f["check"] == "R2" and f["severity"] == "FAIL"]
+    _expect(bad, "KIT-U45 R2：放行 1024 普通贴图、2048 trim 图与 ≤256 字牌，精准拦截超尺寸/未压缩/缺Mipmap/孤儿资源/超显存",
+            (not any("wall_ok" in w or "trim_ok" in w or "sign_small" in w for w in r2_fails))
+            and any("too_big" in w and "超过上限 1024" in w for w in r2_fails)
+            and any("uncomp" in w and "未压缩格式 BGRA8888" in w for w in r2_fails)
+            and any("nomip" in w and "缺少 Mipmap" in w for w in r2_fails)
+            and any("孤儿资源（1 个 .mdl、1 张 .vtf" in w for w in r2_fails)
+            and any("估算显存" in w and "超过硬上限" in w for w in r2_fails),
+            str(r2_fails))
+
+    # Clean pack passes with 0 findings
+    zf_ok, pak_ok = _mk_zip({
+        "materials/custom/wall_ok.vmt": b'LightmappedGeneric { "$basetexture" "custom/wall_ok" }',
+        "materials/custom/wall_ok.vtf": _make_vtf_bytes(1024, 1024, hi_fmt=13, mips=11),
+    })
+    md_ok = type("MdU45Ok", (), {
+        "content": _FakeContent(zf_ok, pak_ok),
+        "ents": [_FakeEnt({"classname": "worldspawn", "skyname": ""})],
+        "bsp": type("BspU45Ok", (), {"props": [], "textures": [], "overlays": []})(),
+    })()
+    c_ok = _mk_ctx()
+    verify._check_vtf_and_pack_budget(c_ok, md_ok, {}, {"custom/wall_ok": "笔刷面"}, ["materials/custom/wall_ok.vtf"])
+    _expect(bad, "KIT-U45 R2 正例：合法闭包 DXT1 1024+Mipmap 零报错", len(c_ok.rep.findings) == 0, str(c_ok.rep.findings))
+
+    # 2. C4: prop_dynamic misuse vs legal exemptions (I/O, parent, anim, vanilla NOT_static_ok)
+    zf_c4, pak_c4 = _mk_zip({"models/custom/fence.mdl": b"IDST"})
+    mm_c4 = {
+        "models/vanilla/static_crate.mdl": {"static_ok": True},
+        "models/vanilla/phys_box.mdl": {"static_ok": False},
+        "models/custom/fence.mdl": {"static_ok": False},
+    }
+    out_ref = type("OutU45", (), {"target": "io_prop_*"})()
+    ents_c4 = [
+        _FakeEnt({"classname": "logic_relay", "origin": "0 0 0"}, outputs=[out_ref]),
+        # Should FAIL: vanilla static_ok misused as prop_dynamic
+        _FakeEnt({"classname": "prop_dynamic", "model": "models/vanilla/static_crate.mdl", "origin": "10 0 0"}),
+        # Should FAIL: custom model missing $staticprop used as prop_dynamic_override
+        _FakeEnt({"classname": "prop_dynamic_override", "model": "models/custom/fence.mdl", "origin": "20 0 0"}),
+        # Should PASS: vanilla NOT_static_ok exempted (avoid C5 deadlock)
+        _FakeEnt({"classname": "prop_dynamic_override", "model": "models/vanilla/phys_box.mdl", "origin": "30 0 0"}),
+        # Should PASS: targeted by wildcard I/O
+        _FakeEnt({"classname": "prop_dynamic", "targetname": "io_prop_01", "model": "models/vanilla/static_crate.mdl", "origin": "40 0 0"}),
+        # Should PASS: has parentname
+        _FakeEnt({"classname": "prop_dynamic", "parentname": "lift_01", "model": "models/vanilla/static_crate.mdl", "origin": "50 0 0"}),
+        # Should PASS: has non-idle animation
+        _FakeEnt({"classname": "prop_dynamic", "defaultanim": "spin", "model": "models/vanilla/static_crate.mdl", "origin": "60 0 0"}),
+        # Should PASS: has glowstate
+        _FakeEnt({"classname": "prop_dynamic", "glowstate": "3", "model": "models/vanilla/static_crate.mdl", "origin": "70 0 0"}),
+    ]
+    md_c4 = type("MdC4", (), {"content": _FakeContent(zf_c4, pak_c4, mm_c4), "ents": ents_c4})()
+    c_c4 = _mk_ctx()
+    verify._check_static_prop_dynamic_misuse(c_c4, md_c4)
+    c4_fails = [f["what"] for f in c_c4.rep.findings if f["check"] == "C4" and f["severity"] == "FAIL"]
+    _expect(bad, "KIT-U45 C4：拦截原版 static_ok 与自制缺 $staticprop 的纯静态 prop_dynamic，严格豁免 I/O/parent/动画/发光/原版 NOT_static_ok",
+            len(c4_fails) == 2
+            and any("static_crate.mdl" in w and "共 1 个" in w for w in c4_fails)
+            and any("fence.mdl" in w and "缺 $staticprop" in w for w in c4_fails),
+            str(c4_fails))
+
+    # 3. M1: .phy hull/tris limits & unique model family WARN
+    uniq_pak = {f"models/custom/rail_edge_{i:04x}.mdl": b"IDST" for i in range(22)}
+    uniq_pak["models/custom/bad_phy.mdl"] = b"IDST"
+    uniq_pak["models/custom/large_ok_phy.mdl"] = b"IDST"
+    zf_m1, pak_m1 = _mk_zip(uniq_pak)
+    mm_m1 = {
+        "models/custom/bad_phy.mdl": {
+            "tris": 500, "hull_lo": np.array([0.0, 0.0, 0.0]), "hull_hi": np.array([40.0, 40.0, 40.0]),
+            "phy_stats": {"hull_count": 30, "max_hull_tris": 24, "total_phy_tris": 400},
+        },
+        "models/custom/large_ok_phy.mdl": {
+            "tris": 800, "hull_lo": np.array([0.0, 0.0, 0.0]), "hull_hi": np.array([200.0, 40.0, 40.0]),
+            "phy_stats": {"hull_count": 32, "max_hull_tris": 30, "total_phy_tris": 700},
+        },
+    }
+    for i in range(22):
+        mm_m1[f"models/custom/rail_edge_{i:04x}.mdl"] = {
+            "tris": 60, "hull_lo": np.array([0.0, 0.0, 0.0]), "hull_hi": np.array([32.0, 8.0, 32.0]),
+            "phy_stats": {"hull_count": 1, "max_hull_tris": 12, "total_phy_tris": 12},
+        }
+    props_m1 = [type("P", (), {"model": k, "origin": type("V", (), {"x": 0.0, "y": 0.0, "z": 0.0})()})() for k in uniq_pak]
+    md_m1 = type("MdM1", (), {
+        "content": _FakeContent(zf_m1, pak_m1, mm_m1),
+        "ents": [],
+        "bsp": type("BspM1", (), {"props": props_m1, "faces": []})(),
+    })()
+    c_m1 = _mk_ctx()
+    verify.check_models(c_m1, md_m1, None)
+    m1_fails = [f["what"] for f in c_m1.rep.findings if f["check"] == "M1" and f["severity"] == "FAIL"]
+    m1_warns = [f["what"] for f in c_m1.rep.findings if f["check"] == "M1" and f["severity"] == "WARN"]
+    _expect(bad, "KIT-U45 M1：拦截普通模型 30 凸包(>24)，放行大构件 32 凸包(<=40)，并对 22 个同类唯一模型报 WARN",
+            len(m1_fails) == 1 and "bad_phy.mdl" in m1_fails[0]
+            and len(m1_warns) == 1 and "rail_edge_*" in m1_warns[0],
+            f"fails={m1_fails} warns={m1_warns}")
+
+    # 4. N5: vegetation breakdown + >50% cap & >75% veg WARN (and no WARN when <=50% cap)
+    mm_n5 = {
+        "models/props_foliage/urban_tree_giant01.mdl": {"tris": 10000},
+        "models/custom/facade_arch.mdl": {"tris": 2000},
+    }
+    props_hi = (
+        [type("P", (), {"model": "models/props_foliage/urban_tree_giant01.mdl"})() for _ in range(250)]
+        + [type("P", (), {"model": "models/custom/facade_arch.mdl"})() for _ in range(100)]
+    )
+    md_n5 = type("MdN5", (), {
+        "content": _FakeContent(zf_ok, pak_ok, mm_n5),
+        "bsp": type("BspN5", (), {"props": props_hi})(),
+        "visible_models": staticmethod(lambda: []),
+        "displacements": staticmethod(lambda: []),
+    })()
+    rep_n5 = verify.Report()
+    scenery._budget(None, rep_n5, md_n5, {"static_prop_tris_max": 4500000, "n5_veg_share_warn": 0.75})
+    n5_warns = [f for f in rep_n5.findings if f["check"] == "N5" and f["severity"] == "WARN"]
+    _expect(bad, "KIT-U45 N5：静态道具 >50% 上限且植被占 93%(>75%) 触发 WARN 并输出 Top5",
+            len(n5_warns) == 1 and n5_warns[0]["veg_share"] > 0.9
+            and len(n5_warns[0]["top5_models"]) == 2
+            and any("植被/树木" in n for n in rep_n5.notes),
+            f"warns={n5_warns} notes={rep_n5.notes}")
+
+    props_lo = [type("P", (), {"model": "models/props_foliage/urban_tree_giant01.mdl"})() for _ in range(20)]
+    md_n5_lo = type("MdN5Lo", (), {
+        "content": _FakeContent(zf_ok, pak_ok, mm_n5),
+        "bsp": type("BspN5Lo", (), {"props": props_lo})(),
+        "visible_models": staticmethod(lambda: []),
+        "displacements": staticmethod(lambda: []),
+    })()
+    rep_n5_lo = verify.Report()
+    scenery._budget(None, rep_n5_lo, md_n5_lo, {"static_prop_tris_max": 4500000, "n5_veg_share_warn": 0.75})
+    _expect(bad, "KIT-U45 N5 防误报：小图总面数未超上限 50% 时即使 100% 是树也不触发 WARN", len(rep_n5_lo.findings) == 0, str(rep_n5_lo.findings))
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -4729,4 +4953,5 @@ def run() -> int:
             + test_u39_blind_feature_text_boundaries() + test_u40_ident_area_structure_shift()
             + test_u41_owner_strict_water_samples_and_band_rings() + test_u42_elevated_ground_and_broad_plaza_band()
             + test_u43_trivial_fix_whitelist()
-            + test_u44_scenery_elev_cover_omitted_facade_and_sibling_ref())
+            + test_u44_scenery_elev_cover_omitted_facade_and_sibling_ref()
+            + test_u45_engine_budget_gates())

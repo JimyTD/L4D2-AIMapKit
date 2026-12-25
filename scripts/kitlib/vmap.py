@@ -336,8 +336,19 @@ class Grid:
 
 def parse_phy(data: bytes):
     """Convex pieces of a .phy file as point arrays in model units (inches, model axes)."""
+    pieces, _ = _parse_phy_detail(data)
+    return pieces
+
+
+def parse_phy_stats(data: bytes):
+    """Summary stats of a .phy file: {hull_count, max_hull_tris, total_phy_tris}."""
+    _, stats = _parse_phy_detail(data)
+    return stats
+
+
+def _parse_phy_detail(data: bytes):
     hs, _, ns, _ = struct.unpack_from("<iiii", data, 0)
-    off, out = hs, []
+    off, out, total_tris, max_hull_tris = hs, [], 0, 0
     for _ in range(ns):
         size, = struct.unpack_from("<i", data, off)
         s = off + 4
@@ -350,8 +361,12 @@ def parse_phy(data: bytes):
             if right == 0:
                 L = nd + led
                 pto, _, _, ntri, _ = struct.unpack_from("<iiIhh", data, L)
+                ntri_i = max(0, int(ntri))
+                total_tris += ntri_i
+                if ntri_i > max_hull_tris:
+                    max_hull_tris = ntri_i
                 idx = set()
-                for t in range(ntri):
+                for t in range(ntri_i):
                     for e in range(3):
                         ed, = struct.unpack_from("<I", data, L + 16 + t * 16 + 4 + e * 4)
                         idx.add(ed & 0xFFFF)
@@ -362,7 +377,7 @@ def parse_phy(data: bytes):
                 stack.append(nd + 28)
                 stack.append(nd + right)
         off = s + size
-    return out
+    return out, {"hull_count": len(out), "max_hull_tris": max_hull_tris, "total_phy_tris": total_tris}
 
 
 def vtx_tris(data: bytes):
@@ -665,10 +680,14 @@ class Content:
                 fs = VirtualFileSystem(files)
                 md = Model(fs, fs[p])
                 phy_error = None
+                phy_stats = None
                 try:
-                    pieces = parse_phy(files[p[:-4] + ".phy"]) if p[:-4] + ".phy" in files else []
+                    if p[:-4] + ".phy" in files:
+                        pieces, phy_stats = _parse_phy_detail(files[p[:-4] + ".phy"])
+                    else:
+                        pieces = []
                 except Exception as exc:
-                    pieces, phy_error = [], f"{type(exc).__name__}: {exc}"
+                    pieces, phy_stats, phy_error = [], None, f"{type(exc).__name__}: {exc}"
                 vt = files.get(p[:-4] + ".dx90.vtx")
                 mats = []
                 for t in md.iter_textures():
@@ -676,7 +695,7 @@ class Content:
                 res = {"hull_lo": np.array(list(md.hull_min), float), "hull_hi": np.array(list(md.hull_max), float),
                        "pieces": pieces, "static_ok": Flags.static_prop in md.flags and "prop_data" not in (md.keyvalues or ""),
                        "tris": vtx_tris(vt) if vt else None, "materials": mats,
-                       "phy_present": p[:-4] + ".phy" in files, "phy_error": phy_error,
+                       "phy_present": p[:-4] + ".phy" in files, "phy_stats": phy_stats, "phy_error": phy_error,
                        "keyvalues": md.keyvalues, "mass": md.mass}
                 res["material_skins"] = md.skins
                 res["material_folders"] = md.cdmaterials

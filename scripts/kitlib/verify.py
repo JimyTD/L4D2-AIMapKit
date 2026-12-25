@@ -449,6 +449,12 @@ def check_compile(c, md, log, design=None):
     if ne > MAX_EDICTS:
         rep.add("C4", f"BSP 里有 {ne} 个实体，超过运行时上限 {MAX_EDICTS}", "运行时还要加上刷出来的感染者，超了游戏会崩。",
                 "合并灯光、去掉不需要名字的实体。", severity="WARN")
+    elif ne > int(c.dec("entity_warn_cap")):
+        rep.add("C4", f"BSP 里有 {ne} 个实体，已接近运行时上限 {MAX_EDICTS}（预警线 {int(c.dec('entity_warn_cap'))}）",
+                "运行时还要为尸潮、特感、掉落武器与粒子留足实体名额，超 1600 极易在尸潮期触发 ED_Alloc 崩溃。",
+                "把无 I/O 与动画需求的静态装饰改为 prop_static，并合并冗余灯光/逻辑实体。", severity="WARN",
+                extra={"entities": ne, "warn_cap": int(c.dec("entity_warn_cap"))})
+    _check_static_prop_dynamic_misuse(c, md)
     rep.ran("C5")
     for mdl in sorted(set(re.findall(r"Error loading studio model \"([^\"]+)\"", runs["vbsp"]))):
         rep.add("C5", f"vbsp 加载不了模型 {mdl}，这个静态道具被删掉了", "日志里只有一行，退出码 0；地图里少了东西。",
@@ -490,6 +496,73 @@ def check_compile(c, md, log, design=None):
                         extra={"outdoor_area_m2": round(outdoor)})
     check_prt(c, design)
     return runs
+
+
+def _check_static_prop_dynamic_misuse(c, md):
+    """C4：拦截纯静态装饰错用 prop_dynamic / prop_dynamic_override 占用 2048 运行时实体。
+
+    完整豁免：有 I/O 引用（含通配符）、自身有输出、带 parentname 或被作为父级、有非 idle 动画、发光、
+    初始禁用、特效渲染模式、挂 vscripts，以及原版 NOT_static_ok 模型（防与 C5 死锁）。
+    自制打包模型若仅因 QC 漏写 $staticprop 而用 prop_dynamic_override，不予豁免。
+    """
+    rep, ct = c.rep, md.content
+    io_targets = set()
+    parent_names = set()
+    for e in md.ents:
+        pn = (e["parentname"] or "").strip().lower()
+        if pn:
+            parent_names.add(pn)
+        for o in e.outputs:
+            tgt = (getattr(o, "target", "") or "").strip().lower()
+            if tgt:
+                io_targets.add(tgt)
+    misuse = {}
+    for e in md.ents:
+        cls = (e["classname"] or "").lower()
+        if cls not in ("prop_dynamic", "prop_dynamic_override"):
+            continue
+        m = (e["model"] or "").lower().replace("\\", "/")
+        if not m.endswith(".mdl"):
+            continue
+        if e.outputs:
+            continue
+        tn = (e["targetname"] or "").strip().lower()
+        if tn and (tn in parent_names or any(fnmatch.fnmatchcase(tn, pat) for pat in io_targets)):
+            continue
+        if (e["parentname"] or "").strip():
+            continue
+        anim = (e["defaultanim"] or "").strip().lower()
+        if anim and anim != "idle":
+            continue
+        if (e["glowstate"] or "").strip() not in ("", "0"):
+            continue
+        if (e["startdisabled"] or "").strip() == "1":
+            continue
+        if (e["renderfx"] or "").strip() not in ("", "0"):
+            continue
+        if (e["rendermode"] or "").strip() not in ("", "0"):
+            continue
+        if (e["vscripts"] or "").strip():
+            continue
+        if (e["pressuredelay"] or "").strip():
+            continue
+        mi = ct.model(m)
+        if not mi or "broken" in mi:
+            continue
+        is_custom = m in ct.pak
+        static_ok = bool(mi.get("static_ok"))
+        if not static_ok and not is_custom:
+            continue
+        rec = misuse.setdefault(m, {"count": 0, "custom_no_static": (is_custom and not static_ok),
+                                    "where": vmap_vec(e["origin"]), "cls": cls})
+        rec["count"] += 1
+    for m, rec in sorted(misuse.items(), key=lambda kv: (-kv[1]["count"], kv[0])):
+        tail = "（该自制模型 QC 缺 $staticprop，须补 $staticprop 重编并改 prop_static）" if rec["custom_no_static"] else "（该模型支持静态，可直接改 prop_static）"
+        rep.add("C4", f"纯静态装饰 {m} 错用 {rec['cls']} 共 {rec['count']} 个{tail}",
+                "prop_dynamic 会占用 2048 运行时实体上限（MAX_EDICTS），且不支持静态合批/光照贴图，极易拖垮帧率或导致尸潮期实体溢出。",
+                "无 I/O、父子联动或动画需求的装饰统一改为 prop_static（不需碰撞设 solidity=0；自制模型在 QC 补 $staticprop）。",
+                where=rec["where"], entity={"class": rec["cls"], "model": m},
+                extra={"count": rec["count"], "custom_missing_staticprop": rec["custom_no_static"]})
 
 
 def _quick_passed(q):
@@ -1120,16 +1193,288 @@ def check_resources(c, md, design):
             rep.add("R1", f"BSP 打包里的 {name} 是 0 字节", "空文件等于没有，引擎会报错或显示错误。", "重新生成这个文件再打包。", entity={"file": name})
     vtfs = [n for n in ct.pak if n.endswith(".vtf")]
     rep.ran("R2", len(vtfs))
+    _check_vtf_and_pack_budget(c, md, seen, mats, vtfs)
+
+
+_VTF_UNCOMPRESSED_FMTS = {
+    0: "RGBA8888", 1: "ABGR8888", 2: "RGB888", 3: "BGR888",
+    12: "BGRA8888", 16: "BGRX8888", 21: "RGBA16161616",
+}
+_VTF_BPP = {
+    0: 4.0, 1: 4.0, 2: 3.0, 3: 3.0, 4: 2.0, 5: 1.0, 6: 2.0, 7: 1.0, 8: 1.0,
+    9: 3.0, 10: 3.0, 11: 4.0, 12: 4.0, 13: 0.5, 14: 1.0, 15: 1.0, 16: 4.0,
+    17: 2.0, 18: 2.0, 19: 2.0, 20: 0.5, 21: 8.0, 24: 8.0, 25: 8.0,
+}
+_VMT_TEX_KEYS = {
+    "$basetexture", "$basetexture2", "$bumpmap", "$bumpmap2", "$normalmap",
+    "$detail", "$envmapmask", "$blendmodulatetexture", "$lightwarptexture",
+    "$selfillummask", "$phongexponenttexture", "$dudvmap", "$flowmap",
+    "$hdrbasetexture", "$hdrcompressedtexture", "$ambientoccltexture", "$iris",
+}
+
+
+def _parse_vtf_header(data: bytes):
+    """Parse key fields from VTF 7.x header (needs first 64 bytes)."""
+    if len(data) < 20 or data[:4] != b"VTF\0":
+        return None
+    v1, v2 = int.from_bytes(data[4:8], "little"), int.from_bytes(data[8:12], "little")
+    w, h = int.from_bytes(data[16:18], "little"), int.from_bytes(data[18:20], "little")
+    flags = int.from_bytes(data[20:24], "little") if len(data) >= 24 else 0
+    hi_fmt = int.from_bytes(data[52:56], "little", signed=True) if len(data) >= 56 else -1
+    mips = data[56] if len(data) >= 57 else 1
+    return {"v1": v1, "v2": v2, "w": w, "h": h, "flags": flags, "hi_fmt": hi_fmt, "mips": mips}
+
+
+def _norm_mat_path(p: str) -> str:
+    q = p.strip().strip('"').lower().replace("\\", "/").lstrip("/")
+    if not q.startswith("materials/"):
+        q = "materials/" + q
+    return q if q.endswith(".vmt") else q + ".vmt"
+
+
+def _norm_vtf_path(p: str) -> str:
+    q = p.strip().strip('"').lower().replace("\\", "/").lstrip("/")
+    if not q.startswith("materials/"):
+        q = "materials/" + q
+    return q if q.endswith(".vtf") else q + ".vtf"
+
+
+def _referenced_pack_assets(c, md, seen_models, seen_mats):
+    """BFS closure of all .mdl / .vmt / .vtf assets actually referenced by this BSP."""
+    ct = md.content
+    queue = []
+    visited = set()
+
+    def enqueue(p: str):
+        q = p.lower().replace("\\", "/").lstrip("/")
+        if q and q not in visited:
+            visited.add(q)
+            queue.append(q)
+
+    for m in seen_models:
+        enqueue(m)
+    for t in seen_mats:
+        if not t.startswith(("tools/", "__")):
+            enqueue(_norm_mat_path(t))
+    for e in md.ents:
+        cls = (e["classname"] or "").lower()
+        if cls in SUPPLY_FGD_MODELS and cls not in ("weapon_spawn", "weapon_melee_spawn") and not (e["model"] or "").lower().endswith(".mdl"):
+            enqueue(SUPPLY_FGD_MODELS[cls])
+        if cls == "worldspawn":
+            sky = (e["skyname"] or "").strip()
+            if sky:
+                for side in ("up", "dn", "lf", "rt", "ft", "bk"):
+                    enqueue(f"materials/skybox/{sky}{side}.vmt")
+                    enqueue(f"materials/skybox/{sky}{side}_hdr.vmt")
+                    enqueue(f"materials/skybox/{sky}{side}.vtf")
+                    enqueue(f"materials/skybox/{sky}{side}_hdr.vtf")
+            det = (e["detailmaterial"] or "").strip()
+            if det:
+                enqueue(_norm_mat_path(det))
+        for k, v in e.items():
+            if not v:
+                continue
+            kl = k.lower()
+            vl = str(v).strip().replace("\\", "/")
+            if kl == "vscripts":
+                for s in vl.split():
+                    s = s.lower().removesuffix(".nut") + ".nut"
+                    enqueue(s if s.startswith("scripts/vscripts/") else "scripts/vscripts/" + s)
+            elif kl in ("texture", "material", "overlaymaterial") and not vl.startswith("*"):
+                enqueue(_norm_mat_path(vl))
+            elif cls in ("env_sprite", "env_glow", "env_spritetrail") and kl == "model" and not vl.startswith("*"):
+                enqueue(_norm_mat_path(vl))
+            elif re.search(r"\.(mdl|vmt|vtf|nut)$", vl, re.I):
+                if vl.lower().endswith(".vmt"):
+                    enqueue(_norm_mat_path(vl))
+                elif vl.lower().endswith(".vtf"):
+                    enqueue(_norm_vtf_path(vl))
+                elif vl.lower().endswith(".nut"):
+                    enqueue(vl if vl.lower().startswith("scripts/vscripts/") else "scripts/vscripts/" + vl)
+                else:
+                    enqueue(vl)
+        for o in e.outputs:
+            if (getattr(o, "input", "") or "").lower() == "runscriptfile" and getattr(o, "params", ""):
+                s = o.params.strip().lower().removesuffix(".nut") + ".nut"
+                enqueue(s if s.startswith("scripts/vscripts/") else "scripts/vscripts/" + s)
+
+    while queue:
+        path = queue.pop()
+        data = ct.read(path)
+        if path.endswith(".mdl"):
+            mi = ct.model(path)
+            if mi and "broken" not in mi:
+                for ext in (".vvd", ".dx90.vtx", ".phy", ".ani"):
+                    enqueue(path[:-4] + ext)
+                for t in mi.get("materials") or []:
+                    enqueue(_norm_mat_path(t))
+                skins = mi.get("material_skins") or []
+                folders = mi.get("material_folders") or [""]
+                for skin in skins:
+                    for tex in skin:
+                        t_clean = str(tex).strip().lower().replace("\\", "/").lstrip("/")
+                        if not t_clean:
+                            continue
+                        for folder in folders:
+                            f_clean = str(folder).strip().lower().replace("\\", "/").strip("/")
+                            cand = _norm_mat_path(f"{f_clean}/{t_clean}" if f_clean else t_clean)
+                            if cand in ct.pak or ct.where(cand) is not None:
+                                enqueue(cand)
+                        enqueue(_norm_mat_path(t_clean))
+            if data:
+                try:
+                    from srctools.filesys import VirtualFileSystem
+                    from srctools.mdl import Model
+                    fs = VirtualFileSystem({path: data})
+                    mdl_obj = Model(fs, fs[path])
+                    for inc in mdl_obj.included_models:
+                        if getattr(inc, "filename", ""):
+                            enqueue(inc.filename)
+                except Exception:
+                    pass
+        elif path.endswith(".vmt") and data:
+            txt = data.decode("utf-8", errors="ignore")
+            parsed_kv = False
+            try:
+                from srctools import Keyvalues
+                kv = Keyvalues.parse(txt, path, allow_escapes=False)
+                for node in kv.iter_tree():
+                    if node.has_children():
+                        continue
+                    kl = node.name.lower()
+                    val = node.value.strip()
+                    if not val:
+                        continue
+                    if kl in _VMT_TEX_KEYS or (kl == "$envmap" and val.lower() != "env_cubemap"):
+                        enqueue(_norm_vtf_path(val))
+                    elif kl in ("include", "$fallbackmaterial", "$bottommaterial", "$crackmaterial"):
+                        enqueue(_norm_mat_path(val))
+                parsed_kv = True
+            except Exception:
+                pass
+            if not parsed_kv:
+                for m_kv in re.finditer(r'"?(\$[a-z0-9_]+|include)"?\s+"?([^"\s{}]+)"?', txt, re.I):
+                    kl, val = m_kv.group(1).lower(), m_kv.group(2)
+                    if kl in _VMT_TEX_KEYS or (kl == "$envmap" and val.lower() != "env_cubemap"):
+                        enqueue(_norm_vtf_path(val))
+                    elif kl in ("include", "$fallbackmaterial", "$bottommaterial", "$crackmaterial"):
+                        enqueue(_norm_mat_path(val))
+        elif path.endswith(".nut") and data:
+            txt = data.decode("utf-8", errors="ignore")
+            for fn_name, arg in re.findall(r'\b(IncludeScript|DoIncludeScript|PrecacheModel)\s*\(\s*"([^"\n]+)"', txt):
+                if fn_name == "PrecacheModel":
+                    enqueue(arg)
+                else:
+                    s = arg.lower().removesuffix(".nut") + ".nut"
+                    enqueue(s if s.startswith("scripts/vscripts/") else "scripts/vscripts/" + s)
+    return visited
+
+
+def _check_vtf_and_pack_budget(c, md, seen_models, seen_mats, vtfs):
+    """R2 扩展：VTF 尺寸/压缩/Mipmap + 单关自制资源 Packfile/VRAM 双预算 + 未引用孤儿资产硬拦。"""
+    rep, ct = c.rep, md.content
+    size_max = int(c.dec("vtf_size_max"))
+    trim_max = min(int(c.dec("vtf_trim_size_max")), 2048)
+    trim_pats = [p.lower() for p in (c.dec("vtf_trim_patterns") or [])]
+    text_pats = [p.lower() for p in (c.dec("text_materials") or [])]
+    vram_bytes = 0.0
+    custom_vtf_count = 0
     for n in vtfs:
-        data = ct.zip.read(ct.pak[n])[:20]
-        if len(data) < 20 or data[:4] != b"VTF\0":
+        data = ct.zip.read(ct.pak[n])[:64]
+        hdr = _parse_vtf_header(data)
+        if hdr is None:
             rep.add("R2", f"{n} 不是 VTF 文件", "引擎读不了。", "重新转换贴图。", entity={"file": n})
             continue
-        v1, v2 = int.from_bytes(data[4:8], "little"), int.from_bytes(data[8:12], "little")
-        w, h = int.from_bytes(data[16:18], "little"), int.from_bytes(data[18:20], "little")
-        if (v1, v2) != (7, 4) or w & (w - 1) or h & (h - 1):
+        v1, v2, w, h, flags, hi_fmt, mips = hdr["v1"], hdr["v2"], hdr["w"], hdr["h"], hdr["flags"], hdr["hi_fmt"], hdr["mips"]
+        if (v1, v2) != (7, 4) or w <= 0 or h <= 0 or (w & (w - 1)) or (h & (h - 1)):
             rep.add("R2", f"{n} 是 VTF {v1}.{v2}、{w}×{h}", "L4D2 用 7.4；不是 2 的幂的贴图在一些显卡和画质设置下显示错。",
                     "用 VTF 7.4 重新转换，尺寸调到 2 的幂。", entity={"file": n})
+            continue
+        nl = n.lower()
+        is_map_internal = nl.startswith("maps/") or nl.startswith("materials/maps/")
+        is_sky_or_ui = nl.startswith(("materials/skybox/", "materials/vgui/", "materials/console/"))
+        if not is_map_internal:
+            custom_vtf_count += 1
+            bpp = _VTF_BPP.get(hi_fmt, 1.0)
+            vram_bytes += float(w) * float(h) * bpp * (4.0 / 3.0 if mips > 1 else 1.0)
+            max_dim = max(w, h)
+            is_trim = any(fnmatch.fnmatch(nl, pat) for pat in trim_pats)
+            cap = trim_max if is_trim else size_max
+            if max_dim >= 4096 or max_dim > cap:
+                rep.add("R2", f"{n} 尺寸 {w}×{h} 超过上限 {cap}（严禁 ≥4096）",
+                        "32 位 Source 1 进程显存与地址空间极度紧张，超大贴图会直接触发换关或运行时 OOM 崩溃。",
+                        f"将贴图缩放至 ≤{cap}（Trim Sheet/大立面最高 2048，普通贴图 ≤{size_max}）。",
+                        entity={"file": n}, extra={"width": w, "height": h, "cap": cap})
+            mat_rel = nl[len("materials/"):-4] if nl.startswith("materials/") and nl.endswith(".vtf") else nl
+            is_small_text = (max_dim <= 256) and (is_sky_or_ui or any(fnmatch.fnmatch(mat_rel, pat) or fnmatch.fnmatch(nl, pat) for pat in text_pats))
+            if hi_fmt in _VTF_UNCOMPRESSED_FMTS and not is_small_text:
+                rep.add("R2", f"{n}（{w}×{h}）使用了未压缩格式 {_VTF_UNCOMPRESSED_FMTS[hi_fmt]}",
+                        "未压缩大图显存占用是 DXT1 的 6–8 倍，极易撑爆 32 位引擎内存。",
+                        "改用 DXT1（无透明）或 DXT5（带透明通道）重新编码 VTF。",
+                        entity={"file": n}, extra={"format": _VTF_UNCOMPRESSED_FMTS[hi_fmt], "width": w, "height": h})
+            if max_dim > 64 and not is_sky_or_ui:
+                no_mip = bool(flags & 0x0100)
+                if mips <= 1 or no_mip:
+                    rep.add("R2", f"{n}（{w}×{h}）缺少 Mipmap（mipmapCount={mips}, NOMIP={no_mip}）",
+                            "大于 64px 的场景/模型贴图缺少 Mipmap 会在远处剧烈闪烁摩尔纹并拉高显存带宽开销。",
+                            "转换 VTF 时开启 Mipmap 生成并取消 NOMIP 标志。",
+                            entity={"file": n}, extra={"mips": mips, "nomip": no_mip})
+    custom_pack_bytes = sum(
+        info.file_size for name, info in ct.pak.items()
+        if not name.startswith(("maps/", "materials/maps/")) and not name.endswith(".nav")
+    )
+    pack_mb = custom_pack_bytes / (1024.0 * 1024.0)
+    vram_mb = vram_bytes / (1024.0 * 1024.0)
+    if custom_pack_bytes > 0:
+        rep.ran("R2")
+        rep.notes.append(f"R2 自制资源体量：BSP 内嵌自定义资源 {pack_mb:.1f} MB，自制 VTF {custom_vtf_count} 张（估算显存 {vram_mb:.1f} MB）")
+        pack_max = float(c.dec("bsp_custom_pack_max_mb"))
+        pack_warn = float(c.dec("bsp_custom_pack_warn_mb"))
+        if pack_mb > pack_max:
+            rep.add("R2", f"单关 BSP 内嵌自定义资源 {pack_mb:.1f} MB，超过硬上限 {pack_max:.0f} MB",
+                    "32 位 L4D2 换关时自定义资源驻留地址空间，超限极易 OOM 闪退。",
+                    "按本关闭包裁剪未用资源、复用共享 Trim Sheet 并压缩超大 VTF。",
+                    extra={"pack_mb": round(pack_mb, 2), "cap_mb": pack_max})
+        elif pack_mb > pack_warn:
+            rep.add("R2", f"单关 BSP 内嵌自定义资源 {pack_mb:.1f} MB，超过预警线 {pack_warn:.0f} MB（硬上限 {pack_max:.0f} MB）",
+                    "已逼近 32 位引擎安全体量，建议尽早复用共享材质与裁剪冗余资产。",
+                    "检查是否有未复用大贴图或未裁剪资源。", severity="WARN",
+                    extra={"pack_mb": round(pack_mb, 2), "warn_mb": pack_warn, "cap_mb": pack_max})
+        vram_max = float(c.dec("vtf_vram_max_mb"))
+        vram_warn = float(c.dec("vtf_vram_warn_mb"))
+        if vram_mb > vram_max:
+            rep.add("R2", f"单关去重自制 VTF 估算显存 {vram_mb:.1f} MB，超过硬上限 {vram_max:.0f} MB",
+                    "自制贴图显存总占用过高会导致 32 位进程 OOM 或严重掉帧。",
+                    "合入共享 Trim Sheet、下调非主角材质分辨率并确保使用 DXT1/DXT5。",
+                    extra={"vram_mb": round(vram_mb, 2), "cap_mb": vram_max})
+        elif vram_mb > vram_warn:
+            rep.add("R2", f"单关去重自制 VTF 估算显存 {vram_mb:.1f} MB，超过预警线 {vram_warn:.0f} MB（硬上限 {vram_max:.0f} MB）",
+                    "贴图显存占用偏高，建议收敛独立小贴图到共享图集。",
+                    "优先合并重复纹理并控制法线/高光贴图尺寸。", severity="WARN",
+                    extra={"vram_mb": round(vram_mb, 2), "warn_mb": vram_warn, "cap_mb": vram_max})
+    checkable_pak = [
+        name for name in ct.pak
+        if name.endswith((".mdl", ".vtf"))
+        and not name.startswith(("maps/", "materials/maps/", "materials/vgui/", "materials/console/", "materials/correction/", "materials/engine/"))
+    ]
+    if checkable_pak:
+        referenced = _referenced_pack_assets(c, md, seen_models, seen_mats)
+        orphan_mdl = sorted(n for n in checkable_pak if n.endswith(".mdl") and n not in referenced)
+        orphan_vtf = sorted(n for n in checkable_pak if n.endswith(".vtf") and n not in referenced)
+        if orphan_mdl or orphan_vtf:
+            waste_bytes = sum(ct.pak[n].file_size for n in orphan_mdl + orphan_vtf)
+            for m in orphan_mdl:
+                for ext in (".vvd", ".dx90.vtx", ".phy", ".ani"):
+                    q = m[:-4] + ext
+                    if q in ct.pak:
+                        waste_bytes += ct.pak[q].file_size
+            waste_mb = waste_bytes / (1024.0 * 1024.0)
+            samples = (orphan_mdl[:8] + orphan_vtf[:8])[:15]
+            rep.add("R2", f"BSP 打包了本关未引用的孤儿资源（{len(orphan_mdl)} 个 .mdl、{len(orphan_vtf)} 张 .vtf，浪费 {waste_mb:.1f} MB）",
+                    "把整仓未用资源盲目塞进单关 BSP 会白白膨胀体积并挤爆 32 位引擎内存。",
+                    "改用按本关实际引用闭包裁剪的打包脚本，只打包本关用到的模型、材质与贴图。",
+                    extra={"orphan_mdl_count": len(orphan_mdl), "orphan_vtf_count": len(orphan_vtf),
+                           "waste_mb": round(waste_mb, 2), "samples": samples})
 
 
 def check_ident(c):
@@ -1543,6 +1888,45 @@ def check_models(c, md, design):
             if mi["tris"] > cap:
                 rep.add("M1", f"模型 {m} 有 {mi['tris']} 个三角面，超过所在档位上限 {cap}（离路线最近 {near * 0.0254:.0f} m）",
                         "超档的模型拖帧率；远处的模型看不清细节。", "降面或做 LOD；远处的换简化版。", entity={"model": m}, where=pts[0])
+    hull_max = int(c.dec("phy_hulls_max"))
+    hull_large_max = int(c.dec("phy_hulls_large_max"))
+    phy_tris_max = int(c.dec("phy_tris_max"))
+    phy_tris_large_max = int(c.dec("phy_tris_large_max"))
+    unique_families = {}
+    for m, pts in sorted(seen.items()):
+        if m not in ct.pak:
+            continue
+        mi = ct.model(m)
+        if not mi or "broken" in mi:
+            continue
+        pstats = mi.get("phy_stats")
+        if isinstance(pstats, dict):
+            lo, hi = mi.get("hull_lo"), mi.get("hull_hi")
+            bbox_max = float(np.max(hi - lo)) if lo is not None and hi is not None else 0.0
+            is_large = bbox_max > 128.0
+            h_cap = hull_large_max if is_large else hull_max
+            t_cap = phy_tris_large_max if is_large else phy_tris_max
+            hc = int(pstats.get("hull_count") or 0)
+            pt = int(pstats.get("total_phy_tris") or 0)
+            if hc > h_cap or pt > t_cap:
+                rep.add("M1", f"自制模型 {m} 碰撞体过复杂（{hc} 个凸包 / {pt} 碰撞三角，上限 {h_cap} 凸包 / {t_cap} 三角）",
+                        "VPhysics 对多凸包模型做碰撞检测的 CPU 开销呈非线性增长，易引发尸潮/物理交互卡顿。",
+                        "简化碰撞体为少量大盒凸包，高处纯装饰立面构件直接改用 solid 0（由底层简洁笔刷承接碰撞）。",
+                        entity={"model": m}, where=pts[0],
+                        extra={"hull_count": hc, "total_phy_tris": pt, "hull_cap": h_cap, "tris_cap": t_cap, "is_large": is_large})
+        if len(pts) == 1:
+            stem = Path(m).stem.lower()
+            fam = re.sub(r"(?:_[0-9a-f]{4,}|_\d+)$", "", stem)
+            if fam and fam != stem:
+                parent = str(Path(m).parent).replace("\\", "/")
+                unique_families.setdefault(f"{parent}/{fam}_*", []).append(m)
+    fam_warn = int(c.dec("unique_model_family_warn"))
+    for fam, items in sorted(unique_families.items()):
+        if len(items) >= fam_warn:
+            rep.add("M1", f"同类非复用唯一自制模型 {fam} 多达 {len(items)} 种（各仅用 1 次，预警线 {fam_warn}）",
+                    "把每段栏杆/构件按边长烤成唯一模型会失去 prop_static 实例化复用优势并迅速膨胀内存与编译时间。",
+                    "收敛为 3–5 种标准模数长度的模块化原型重复实例化拼装。",
+                    severity="WARN", extra={"family": fam, "count": len(items), "samples": items[:10]})
     lim = c.dec("texture_stretch_max")
     worst, mat_counts, mat_pts, n = {}, {}, {}, 0
     for f in md.bsp.faces:

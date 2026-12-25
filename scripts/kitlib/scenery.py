@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+from pathlib import Path
 
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
@@ -2503,25 +2505,84 @@ def _visual(c, rep, md, tris, reg, design, route, dec):
     # N5 总量在 check() 里单独跑：它不依赖室外场地，纯室内关也要算。
 
 
+_VEG_MODEL_RE = re.compile(
+    r"(?:^|[/_\-])(foliage|tree|trees|bush|bushes|shrub|hedge|palm|ginkgo|bamboo|"
+    r"pine|oak|maple|cypress|willow|metaseq|fern|grass|vine|ivy|weed|flower|forest|canopy)(?:[/_\-\d.]|$)",
+    re.I,
+)
+
+
+def _is_veg_model(model_path: str, cat_map: dict) -> bool:
+    m = model_path.lower().replace("\\", "/")
+    cat = cat_map.get(m)
+    if cat is not None:
+        return cat == "vegetation"
+    return "props_foliage/" in m or bool(_VEG_MODEL_RE.search(m))
+
+
 def _budget(c, rep, md, dec):
     """N5：全关三角面总量 + 笔刷面/笔刷账。纯室内关也要算，所以不放进取景判断里。"""
+    cat_map = {}
+    try:
+        from project import rd, root
+        models_p = root() / "work" / "models.json"
+        if models_p.is_file():
+            rows = rd(models_p)
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict) and row.get("path") and row.get("category"):
+                        cat_map[str(row["path"]).lower().replace("\\", "/")] = str(row["category"]).lower()
+    except Exception:
+        pass
     prop_tris, unresolved = 0, 0
+    veg_tris, other_tris = 0, 0
+    by_model = {}
     for p in getattr(md.bsp, "props", []) or []:
         mi = md.content.model(p.model)
         if mi and mi.get("tris"):
-            prop_tris += int(mi["tris"])
+            t = int(mi["tris"])
+            prop_tris += t
+            ml = p.model.lower().replace("\\", "/")
+            is_v = _is_veg_model(ml, cat_map)
+            if is_v:
+                veg_tris += t
+            else:
+                other_tris += t
+            rec = by_model.setdefault(ml, [0, t, is_v])
+            rec[0] += 1
         else:
             unresolved += 1
     if unresolved:
         rep.uncovered("N5", "static_props", f"{unresolved} 个静态道具的模型读不出三角面（不在资源母表里）")
+    top5 = [
+        {"model": ml, "count": cnt, "tris": t, "total_tris": cnt * t, "kind": "vegetation" if is_v else "building_or_prop"}
+        for ml, (cnt, t, is_v) in sorted(by_model.items(), key=lambda kv: -(kv[1][0] * kv[1][1]))[:5]
+    ]
+    veg_share = (veg_tris / prop_tris) if prop_tris > 0 else 0.0
+    if prop_tris > 0:
+        top_txt = "、".join(f"{Path(r['model']).name}×{r['count']}={r['total_tris']/1e4:.1f}万" for r in top5[:3])
+        rep.notes.append(
+            f"N5 静态道具三角面构成：总 {prop_tris/1e4:.1f} 万（植被/树木 {veg_tris/1e4:.1f} 万 / {veg_share:.0%}，建筑与道具 {other_tris/1e4:.1f} 万 / {1-veg_share:.0%}；Top: {top_txt}）"
+        )
     totals = (("model_tris_total_max", sum(len(m["tris"]) for m in md.visible_models()), "可见模型三角面"),
               ("displacement_tris_max", sum(len(d["tris"]) for d in md.displacements()), "位移三角面"),
               ("static_prop_tris_max", prop_tris, "静态道具三角面"))
     for cap, tot, label in totals:
         limit = float(_opt(dec, cap, float("inf")))
+        extra = {"total": tot}
+        if cap == "static_prop_tris_max":
+            extra.update({"veg_tris": veg_tris, "other_tris": other_tris,
+                          "veg_share": round(veg_share, 4), "top5_models": top5})
         if tot > limit:
             rep.add("N5", f"全关{label} {tot}，超过上限 {limit:.0f}", "总量超了就是帧率超了；按档位削减远处的做法。",
-                    "先减远景和 mid 的细节，再谈近处。", extra={"total": tot})
+                    "先减远景和 mid 的细节，再谈近处（若植被占比过高，优先换低面树/LOD 树并控密，把面数配额留给核心建筑）。", extra=extra)
+        elif cap == "static_prop_tris_max" and limit < float("inf"):
+            veg_warn = float(_opt(dec, "n5_veg_share_warn", 0.75))
+            if tot > limit * 0.5 and veg_share > veg_warn:
+                rep.add("N5", f"静态道具已占上限 {tot/limit:.0%}（{tot/1e4:.1f} 万/{limit/1e4:.0f} 万），其中植被/树木占比达 {veg_share:.0%}（预警线 {veg_warn:.0%}）",
+                        "原版高模树过度密铺会迅速吃光全关三角面配额，反过来挤压核心建筑立面 prop_static 套件预算。",
+                        "将中远景林带换为低面原版树/带 LOD 树种并控制种植间距，把三角面配额留给核心建筑与地标。",
+                        severity="WARN", extra=extra)
     rep.ran("N5")
 
 

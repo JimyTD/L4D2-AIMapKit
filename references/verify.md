@@ -69,7 +69,7 @@ kit verify <关号> [--step G3|G4|G5|G6|G7|G9] [--build quick|full] [--only 组,
 - **C1 无漏点**。有漏点时 vvis 不做、vrad 全图照亮。原版地图全部封闭。
 - **C2 vbsp 日志没有 bounds out of range**。vbsp 把近乎轴向的斜面吸附成轴向却不挪距离，细长的刷子编译时变成无界，退出码 0，游戏拒绝加载（Map coordinate extents are too large）。只看最后一次 vbsp 的输出。
 - **C3 编译后世界包围盒在 ±16384 以内**（引擎上限，见 [engine-facts.md](engine-facts.md)）。
-- **C4 笔刷、笔刷面不超 map_budget_ratio 的判定比例乘上限（本关在 `approved` 里有批准记录的取批准的 `ratio`）；平面不超 65536；实体超过 2048 提醒**。
+- **C4 笔刷、笔刷面不超 map_budget_ratio 的判定比例乘上限（本关在 `approved` 里有批准记录的取批准的 `ratio`）；平面不超 65536；实体超 `entity_warn_cap`（默认 1600）预警、超 2048 提醒**。同时**硬拦纯静态装饰错用 `prop_dynamic` / `prop_dynamic_override`**（无 I/O 引用、无父子联动、无动画/发光/特效模式且模型支持静态或属自制打包模型；严格豁免原版 `NOT_static_ok` 物理模型防与 C5 死锁），防止无谓耗尽 2048 实体上限。
 - **C5 vbsp 没有丢掉模型**：日志里的 Error loading studio model、Static prop … outside the map、不能做静态道具。这些模型在地图里直接消失，日志只有一行。
 - **C6 说是完整编译的，日志里 vvis、vrad 都完整跑过**（--build full 时查）：快速档的可见性和光照是粗估，当完整编译交付或发布，进游戏才发现帧率和光照不对。
 - **C7 完整编译的这份 VMF 先在快速档上过了 kit verify**（完整编译时查）：`work/L<nn>/verify-quick.json` 记的 VMF 指纹和这次相同、passed 为 true、没加 --only、跑到的步骤不早于这次。`passed` 只看已执行的静态项有没有错，不看还有多少对象没覆盖（覆盖到什么程度另看 `coverage_complete` 和 `kit status`，交付看覆盖清单）。没有快速档记录就说明快速档能查出的问题被拖到了完整编译以后。
@@ -139,7 +139,7 @@ kit verify <关号> [--step G3|G4|G5|G6|G7|G9] [--build quick|full] [--only 组,
 ### 资源（resources，G5 起）
 
 - **R1 没有缺失或 0 字节的资源**：地图用到的模型、材质（笔刷面、覆盖、贴花、模型自带的）在 BSP 打包或游戏里都找得到；打包里没有 0 字节的文件。
-- **R2 打包的贴图是 VTF 7.4、尺寸是 2 的幂**。
+- **R2 打包的贴图是 VTF 7.4、尺寸是 2 的幂，且符合 32 位引擎显存/体量预算与闭包打包**：① 单张自制 VTF 单边 ≤ `vtf_size_max`（默认 1024；Trim Sheet/大立面/天空盒 ≤ `vtf_trim_size_max` 默认 2048；严禁 ≥4096）；② 除 cubemap 与 ≤256 精细字牌外禁止未压缩大图（强制 DXT1/DXT5）；③ 边长 >64 非天空盒/UI 贴图必须含 Mipmap；④ 单关 BSP 内嵌自定义资源总字节 ≤ `bsp_custom_pack_max_mb`（默认 250 MB，预警 180 MB）、去重自制 VTF 估算显存 ≤ `vtf_vram_max_mb`（默认 220 MB，预警 150 MB）；⑤ **硬拦未引用孤儿 `.mdl`/`.vtf` 打包进 BSP**（须按本关闭包裁剪）。
 - **R3 要素表的东西做像了**。设计侧有要素表的，每条须有当前画面的眼高比对记录（`ident-review.json`，见 [G9](steps/G9-delivery.md)）。`compare` 逐项作答，全部一样才计入 `complete`。不一样按 `visual_sha` 计失败轮，三轮仍不一样时单列并停止重试。放弃须有理由和负责人同意记录。`visual_sha` 和 R4 同口径，快速档和完整编译画面一致时可以沿用。没有设计侧要素表的关继续按 `work/L<nn>/ident.json` 旧台账核对，必做项写 `done: true` 并附当前画面的近景或几何复算证据。
   - 只有 `图案`、`比例` 可以答“不可比”。`kit ident` 和 R3 一起核对独立审阅记录，要求当前 `visual_sha`、全部设计参照和实际采用的补照、每张参照的物理原因及缺什么证据。任一参照可判、答错比较项、整条答不可比或缺依据均报错。照片的可见性由独立审阅者判读。
   - 合规不可比保留为未完成，既不计失败轮，也不计 `complete`。`verify.json` 和 `VERIFY.md` 分开列通过、不一样、不可比和放弃。同一条里有真差异和不可比时，两类问题都记录。全项不可比单列交负责人。正常 `kit verify` 还在设计侧 `ident.done.json` 的既有做法记录中附 `review_status`、`review_incomparable` 和 `review_visual_sha`。G9 可先出待拍板材料，全部不可比项经处置后才可登记。
@@ -154,7 +154,7 @@ kit verify <关号> [--step G3|G4|G5|G6|G7|G9] [--build quick|full] [--only 组,
 
 ### 模型和贴图（models，G5 起）
 
-- **M1 三角面数在档位内**（model_tris_tiers；离路线 25 m 以内按最高档，以外按最低档）。只查打包进地图的自制模型。
+- **M1 三角面数、碰撞凸包复杂度在档位内**（只查打包进地图的自制模型）：① 三角面数在 `model_tris_tiers` 档位内（离路线 25 m 以内按最高档，以外按最低档）；② `.phy` 碰撞凸包数 ≤ `phy_hulls_max`（默认 24；大构件 >128 u ≤ `phy_hulls_large_max` 默认 40），总碰撞三角 ≤ `phy_tris_max`（600）/ `phy_tris_large_max`（1000）；③ 同类前缀仅用 1 次的非复用唯一自制模型达到 `unique_model_family_warn`（默认 20）触发 WARN。
 - **M2 贴图不拉伸**：一个面上横竖缩放比差不超过 texture_stretch_max。
 
 ### 外观（looks，G5 起）
@@ -212,7 +212,7 @@ P1、P2 量碰撞体（.phy），P3 一般量碰撞底。实际来源为游戏�
 - **N2 不许未声明虚空，纵深每一段都有内容**：命中天空面或无命中的方位，只有在**采样点所在开放区自己的** `vista_sectors` 里才放过（扇区不加容差，开阔声明按并集算总量；不同开放区的声明不能叠加）；打在设计写的边界段（墙、围挡）上的视线**穿过去再看一次**：墙后面是天空、虚空或设计里没有的东西，照样算虚空，所以一圈墙后面到天边一片黄平地会报。每个采样点还要求 `scene_sector_cover_min` 的方位由 ≥`scene_near_band_min_h_m`、`scene_vertical_reach_m` 内的登记高物体撑住（本区声明过的开阔方位算已交代），最大连续缺口 ≤ `scene_sector_gap_max_deg`；纵深按 `scene_depth_bands_m`（默认 25/60/120/150 m）逐段要求有高物体，近两段只认楼、建筑列、树带（按景物真实 `type` 认，`boundary_kind` 不能顶替），单件角宽不够 `scene_near_band_min_deg`（近两段）/ `scene_segment_min_deg`（其余）的不算，这条不因 vista 豁免。
 - **N3 设计写的视点真的看得到它写的东西**：每个 `views[].sees` 在 fov 内（±5° 余量）、角宽 ≥1°、至少 `scene_view_hit_share_min` 的方位第一命中是它（射线最远 `scene_view_reach_m`）；那个方向是空的报“账上有、几何里没有”；被更近的登记对象挡住报设计侧（不能靠删前面的东西解决，删了 N1 会报）；被未登记的几何挡住报生成线并给出挡住它的材质。`sees` 少于 3 件、少于 2 种类型在 `kit detail area` 就拦。
 - **N4 档位与体量**：`tier` 与对象到主路线的距离对得上（≤ 第二段 near、≤ 最后一段 mid、再远 far，按 `scene_depth_bands_m`）；`play` 不能自报：只有可进入的楼、地标，或离主路线不超过第一段的对象才算 play；单对象笔刷面（按面中心归属，不按笔刷中心）不超过 `play/near/mid/far/sky_object_brushsides_max`——每一档都有上限，分级只管做法和面数，不豁免；`far` 组合计每 100 m 不超过 `far_group_brushsides_max`；材质种数不超过 `object_materials_max`；结构体实测高度、外包盒面积（米、m²）与设计偏差不超过 `scene_size_tol`、`scene_footprint_tol`；远景楼没写 `place`/`facade`/`color` 报错。
-- **N5 全关三角面在预算内**（待完整编译）：可见模型三角面 ≤ `model_tris_total_max`、位移三角面 ≤ `displacement_tris_max`、静态道具三角面（按模型逐个累加，读不出模型的记未覆盖）≤ `static_prop_tris_max`。起始值按官方 24 张图实测定（静态道具 0.82–3.94 M、位移实测 ≤55 k，上限留到 100 k）。全关笔刷、笔刷面的总量由 C4 按 `brush_cap`/`brushside_cap` × `map_budget_ratio` 判，不在 N5 重复。
+- **N5 全关三角面在预算内**（待完整编译）：可见模型三角面 ≤ `model_tris_total_max`、位移三角面 ≤ `displacement_tris_max`、静态道具三角面（按模型逐个累加，读不出模型的记未覆盖）≤ `static_prop_tris_max`（450 万硬上限不动）。报告同时拆出“植被/树木 vs 建筑与道具”占比与 Top 5 吃面模型；当静态道具总面数 > 上限 50% 且植被占比 > `n5_veg_share_warn`（默认 75%）时触发 WARN，防止原版高模树吃光配额挤压核心建筑立面 `prop_static`。全关笔刷、笔刷面的总量由 C4 按 `brush_cap`/`brushside_cap` × `map_budget_ratio` 判，不在 N5 重复。
 - **N6 地面有 detail、overlay、植被，材质和天空盒对得上设计**：`planting`/`bare` 的格子 detail 覆盖 ≥ `detail_coverage_min`、`paved` ≥ `detail_grid_cover_paved`（每 `detail_grid_m2` 一格、每格 ≥ `detail_per_cell_min` 个）；整关一个 detail prop 都没有报错；overlay 数量 ≥ max(`overlay_min_count`, 室外面积 / `overlay_area_div_m2`)、材质 ≥ `overlay_material_min` 种、路线第一段距离外的比例 ≥ `overlay_beyond_25m`；地面顶面（朝上、落在该分区标高带里的面）材质与设计写的 `material` 不符超过 `ground_material_mismatch_max` 报错；室外（含水面）≥ `outdoor_site_min_m2` 必须有 `sky_camera`，缩放 ≥ `sky_camera_min_scale`（官方全是 32），天空盒覆盖半径（`SKY_3D` 叶离相机最远距离 × 缩放）≥ `sky_camera_min_extent_m`，天空盒里一块几何都没有直接报错；`planting` 区树冠覆盖 ≥ `planting_coverage_min`。
 - **N8 设计写的都建出来了**（反向账）：每个结构体、景物（`sky` 档除外，它在天空盒里）在自己的占地范围内要有面或模型；写了 `count`（>1）的景物，模型件数不能比设计少超过 `scene_instances_tol`（一棵巨型树、一整块笔刷捏的“树带”都过不了：笔刷不算件）；`boundary_kind: fence` 且 `cross.sight: through` 的边界段，沿段每 1 m、0.6 m 和 1.4 m 两种眼高平视穿过去，被实心面挡住的比例超过 `fence_blocked_max` 就报“拿墙当栅栏”；结构体没写占地报错；远景楼写 `place: main` 却在主图里找不到报错。
 - **N7 场地账拍过板**：`L<nn>/site` 单元（`grades.json` + 全部开放区文件 + 外立面/远景楼的结构体文件）的指纹与 `design/approvals.json` 一致才算；没拍板记未覆盖，拍板后改过直接报错，G9 的 `coverage_complete` 拦住。`kit approve L<nn>/site` 之前要求场地账写齐、`kit scene audit` 没有空扇区、文件都在版本控制里。

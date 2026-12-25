@@ -1301,6 +1301,152 @@
       "status": "暂定",
       "hint": "交付细目表同类复数群组（树林、车阵、路灯列等）允许的最大数量允差比例上限（默认 0.25，即 min_ratio ≥ 0.75）；单体禁止设允差",
       "scope": "quality_floor"
+    },
+    {
+      "id": "vtf_size_max",
+      "value": null,
+      "unit": "px",
+      "status": "暂定",
+      "step": "G5",
+      "start": 1024,
+      "hint": "R2：普通自制 VTF 单边最大像素上限（默认 1024；严禁 ≥4096）",
+      "scope": "engineering"
+    },
+    {
+      "id": "vtf_trim_size_max",
+      "value": null,
+      "unit": "px",
+      "status": "暂定",
+      "step": "G5",
+      "start": 2048,
+      "hint": "R2：共享 Trim Sheet / 建筑大立面 / 天空盒等大贴图允许的单边像素上限（默认 2048；严禁 ≥4096）",
+      "scope": "engineering"
+    },
+    {
+      "id": "vtf_trim_patterns",
+      "value": null,
+      "unit": "路径通配",
+      "status": "暂定",
+      "step": "G5",
+      "start": [
+        "*trim*",
+        "*atlas*",
+        "*facade*",
+        "*sheet*",
+        "materials/skybox/*"
+      ],
+      "hint": "R2：适用 vtf_trim_size_max 放宽上限的自制贴图路径通配",
+      "scope": "engineering"
+    },
+    {
+      "id": "bsp_custom_pack_warn_mb",
+      "value": null,
+      "unit": "MB",
+      "status": "暂定",
+      "step": "G5",
+      "start": 180,
+      "hint": "R2：单关 BSP 内嵌自定义资源总字节预警线（排除 maps/ cubemap 与 .nav）",
+      "scope": "engineering"
+    },
+    {
+      "id": "bsp_custom_pack_max_mb",
+      "value": null,
+      "unit": "MB",
+      "status": "暂定",
+      "step": "G5",
+      "start": 250,
+      "hint": "R2：单关 BSP 内嵌自定义资源总字节硬上限（防 32 位引擎 OOM）",
+      "scope": "engineering"
+    },
+    {
+      "id": "vtf_vram_warn_mb",
+      "value": null,
+      "unit": "MB",
+      "status": "暂定",
+      "step": "G5",
+      "start": 150,
+      "hint": "R2：单关去重自制 VTF 估算驻留显存预警线",
+      "scope": "engineering"
+    },
+    {
+      "id": "vtf_vram_max_mb",
+      "value": null,
+      "unit": "MB",
+      "status": "暂定",
+      "step": "G5",
+      "start": 220,
+      "hint": "R2：单关去重自制 VTF 估算驻留显存硬上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "phy_hulls_max",
+      "value": null,
+      "unit": "个",
+      "status": "暂定",
+      "step": "G5",
+      "start": 24,
+      "hint": "M1：普通自制模型 .phy 碰撞凸包数量上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "phy_hulls_large_max",
+      "value": null,
+      "unit": "个",
+      "status": "暂定",
+      "step": "G5",
+      "start": 40,
+      "hint": "M1：大构件自制模型（包围盒最长边 > 128 u）.phy 碰撞凸包数量上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "phy_tris_max",
+      "value": null,
+      "unit": "三角面",
+      "status": "暂定",
+      "step": "G5",
+      "start": 600,
+      "hint": "M1：普通自制模型 .phy 碰撞总三角面数上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "phy_tris_large_max",
+      "value": null,
+      "unit": "三角面",
+      "status": "暂定",
+      "step": "G5",
+      "start": 1000,
+      "hint": "M1：大构件自制模型（包围盒最长边 > 128 u）.phy 碰撞总三角面数上限",
+      "scope": "engineering"
+    },
+    {
+      "id": "entity_warn_cap",
+      "value": null,
+      "unit": "个",
+      "status": "暂定",
+      "step": "G3",
+      "start": 1600,
+      "hint": "C4：BSP 静态实体数预警线（2048 MAX_EDICTS 需为尸潮/特感/掉落物预留名额）",
+      "scope": "engineering"
+    },
+    {
+      "id": "unique_model_family_warn",
+      "value": null,
+      "unit": "种",
+      "status": "暂定",
+      "step": "G5",
+      "start": 20,
+      "hint": "M1：同一前缀族内仅使用 1 次的非复用唯一自制模型数量预警线（拦截不复用烤唯一模型）",
+      "scope": "engineering"
+    },
+    {
+      "id": "n5_veg_share_warn",
+      "value": null,
+      "unit": "比例",
+      "status": "暂定",
+      "step": "G7",
+      "start": 0.75,
+      "hint": "N5：当全关静态道具总三角面超过上限 50% 且植被/树木占比超过该值时触发 WARN",
+      "scope": "engineering"
     }
   ]
 }
