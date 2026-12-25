@@ -5210,6 +5210,52 @@ def test_u47_asset_routing_mesh_generator_and_docs() -> int:
     return bad[0]
 
 
+def test_u48_optional_mesh_gen_p0_and_doctor() -> int:
+    """KIT-U48: P0/G0 conditional mesh_generator guardrails & doctor OPT/INFO non-blocking probe."""
+    import manage
+    from project import KIT
+
+    bad = [0]
+    p0 = (KIT / "references/steps/P0-init.md").read_text(encoding="utf-8")
+    g0 = (KIT / "references/steps/G0-art-standard.md").read_text(encoding="utf-8")
+    _expect(bad, "KIT-U48 P0：包含可选重型依赖条件触发、硬件门槛、低配平滑回退与不打断前台工作红线",
+            "可选重型依赖" in p0 and "12–16 GB" in p0 and "35–40 GB" in p0
+            and "平滑回退" in p0 and "绝不阻塞 P0" in p0
+            and "kit lock acquire mesh-gen" in p0 and "实时空闲显存" in p0 and "严禁强杀" in p0)
+    _expect(bad, "KIT-U48 G0：mesh_generator 契约已回指 P0 硬件前提与不打断前台工作红线",
+            "P0-init.md" in g0 and "kit lock acquire mesh-gen" in g0 and "实时空闲显存" in g0 and "严禁强杀" in g0)
+
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u48_"))
+    try:
+        # 1. No GPU + mesh_generator=null -> zero error, non-blocking
+        (tmp / "kit.local.json").write_text(json.dumps({"mesh_generator": None}), encoding="utf-8")
+        res_no_gpu = manage._probe_optional_mesh_gen_env(tmp, gpu_query=lambda: None)
+        _expect(bad, "KIT-U48 doctor 探测：无独显且 mesh_generator=null 返回零报错",
+                res_no_gpu["gpu"] is None and res_no_gpu["mesh_generator_error"] is None
+                and res_no_gpu["disk_free_gb"] is not None and "未启用" in res_no_gpu["mesh_generator"],
+                str(res_no_gpu))
+
+        # 2. With GPU + locked command list -> reports GPU and locked state
+        (tmp / "kit.local.json").write_text(json.dumps({"mesh_generator": ["python", "adapter.py"]}), encoding="utf-8")
+        res_gpu = manage._probe_optional_mesh_gen_env(
+            tmp, gpu_query=lambda: {"name": "Sample GPU", "total_gb": 16.0, "free_gb": 14.5}
+        )
+        _expect(bad, "KIT-U48 doctor 探测：有独显且已锁定后端准确回传硬件与状态",
+                res_gpu["gpu"]["total_gb"] == 16.0 and res_gpu["mesh_generator_error"] is None
+                and "已锁定" in res_gpu["mesh_generator"],
+                str(res_gpu))
+
+        # 3. Invalid mesh_generator format -> surfaces error prompt without raising
+        (tmp / "kit.local.json").write_text(json.dumps({"mesh_generator": "bad_raw_string"}), encoding="utf-8")
+        res_bad = manage._probe_optional_mesh_gen_env(tmp, gpu_query=lambda: None)
+        _expect(bad, "KIT-U48 doctor 探测：mesh_generator 格式非法时返回提示且不崩溃",
+                res_bad["mesh_generator"] == "格式非法" and bool(res_bad["mesh_generator_error"]),
+                str(res_bad))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -5231,4 +5277,5 @@ def run() -> int:
             + test_u44_scenery_elev_cover_omitted_facade_and_sibling_ref()
             + test_u45_engine_budget_gates()
             + test_u46_model_mesh_quality_and_facade_owner()
-            + test_u47_asset_routing_mesh_generator_and_docs())
+            + test_u47_asset_routing_mesh_generator_and_docs()
+            + test_u48_optional_mesh_gen_p0_and_doctor())

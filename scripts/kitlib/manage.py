@@ -56,6 +56,46 @@ def _run(cmd):
         return None
 
 
+def _probe_optional_mesh_gen_env(project_dir: Path | None = None, gpu_query=None) -> dict:
+    """Read-only hardware & mesh_generator status probe for kit doctor (never blocks exit code on missing GPU)."""
+    import project as proj_mod
+
+    r = Path(project_dir) if project_dir is not None else root()
+    gpu_info = None
+    if gpu_query is not None:
+        gpu_info = gpu_query()
+    else:
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=3, encoding="utf-8", errors="replace",
+            )
+            if out.returncode == 0 and out.stdout.strip():
+                parts = [p.strip() for p in out.stdout.strip().splitlines()[0].split(",")]
+                if len(parts) >= 3:
+                    gpu_info = {
+                        "name": parts[0],
+                        "total_gb": round(float(parts[1]) / 1024.0, 1),
+                        "free_gb": round(float(parts[2]) / 1024.0, 1),
+                    }
+        except Exception:
+            gpu_info = None
+    disk_free_gb = None
+    try:
+        disk_free_gb = round(shutil.disk_usage(r if r.exists() else r.parent).free / (1024.0 ** 3), 1)
+    except Exception:
+        disk_free_gb = None
+    mg_state, mg_error = "未启用（null，走原版/CC0/Blender）", None
+    try:
+        cmd = proj_mod.mesh_generator_config(r)
+        if cmd:
+            mg_state = f"已锁定（{len(cmd)} 段命令）"
+    except KitError as exc:
+        mg_state = "格式非法"
+        mg_error = str(exc)
+    return {"gpu": gpu_info, "disk_free_gb": disk_free_gb, "mesh_generator": mg_state, "mesh_generator_error": mg_error}
+
+
 def doctor(write: bool) -> int:
     """List what the design line needs and what is missing. Writes nothing unless --write (then it only fills
     detected paths into kit.local.json). It never installs anything: the agent asks the user first."""
@@ -93,6 +133,18 @@ def doctor(write: bool) -> int:
         row(f"kit.local.json 的 {k}", k in local, json.dumps(local.get(k), ensure_ascii=False) if k in local else "没写", "P0 问用户后写")
     for item, ok, have in rows:
         print(f"{'OK  ' if ok else 'MISS'} {item}: {have}")
+    opt = _probe_optional_mesh_gen_env(root())
+    if opt["gpu"]:
+        g = opt["gpu"]
+        print(f"OPT  可选本地 3D 生成硬件（GPU）: {g['name']}（总显存 {g['total_gb']} GB / 当前空闲 {g['free_gb']} GB；建议 ≥12 GB 且不抢占前台）")
+    else:
+        print("OPT  可选本地 3D 生成硬件（GPU）: 未检测到可查询独显（不影响必装流程，可走原版/CC0/Blender）")
+    if opt["disk_free_gb"] is not None:
+        print(f"INFO 项目所在磁盘剩余空间: {opt['disk_free_gb']} GB（启用本地 3D 后端建议留 ≥40 GB）")
+    if opt["mesh_generator_error"]:
+        print(f"WARN kit.local.json 的 mesh_generator: {opt['mesh_generator_error']}（请改为 null 或固定命令参数列表）")
+    else:
+        print(f"OPT  kit.local.json 的 mesh_generator: {opt['mesh_generator']}")
     if write and gok:
         local.setdefault("python", sys.executable)
         local["game_dir"] = str(game)
