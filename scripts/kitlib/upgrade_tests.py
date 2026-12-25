@@ -5381,9 +5381,10 @@ def test_u51_scenery_struct_true_height() -> int:
     r_tier = by_id["structure:way/1002"]
     r_far = by_id["structure:way/2001"]
 
-    # 1. Positive: detailed 8F building gets exact 0.15 + 36.6 + 1.8 = 38.55 m (NOT 8*3.3=26.4 m)
-    _expect(bad, "KIT-U51 正例（详设高楼）：按 origin_z + storeys + max(parapet, roof_box) 精确计算 z1=38.55 m",
-            abs(r_main["z1"] - 38.55) < 0.02 and r_main["declared_h"] is None,
+    # 1. Positive: detailed 8F building main z1 = 0.15 + 36.6 + 1.4 (parapet) = 38.15 m (NOT 8*3.3=26.4 m);
+    #    localized roof_box (h_m=1.8 -> 38.55 m) is tracked separately in roof_box_zones (KIT-U53).
+    _expect(bad, "KIT-U51/U53 正例（详设高楼）：按 origin_z + storeys + parapet 精确计算主顶 z1=38.15 m",
+            abs(r_main["z1"] - 38.15) < 0.02 and r_main["declared_h"] is None,
             f"z1={r_main['z1']}, declared_h={r_main['declared_h']}")
     # 2. Positive: stepped tier gets exact 0.15 + 14.0 + 1.0 = 15.15 m (NOT 3*3.3=9.9 m)
     _expect(bad, "KIT-U51 正例（退台 tiers）：按子层段 levels=[1,2,3] + parapet 精确计算 z1=15.15 m",
@@ -5472,6 +5473,74 @@ def test_u52_ground_steps_profile_points_z_range() -> int:
     return bad[0]
 
 
+def test_u53_scenery_roofbox_local_zone() -> int:
+    """KIT-U53: localized roof_box height zones prevent central skylights from stealing taller adjacent gatehouse faces."""
+    import scenery
+
+    bad = [0]
+    U = scenery.U
+    # Main building (0..40 x 0..40, main roof 0.6 + 22.5 + 1.1 = 24.2 m) with central skylight rect [10,10,30,30] h_m=2.5 (top 25.6 m)
+    # Adjacent taller gatehouse (40..50 x 10..30, top 28.8 m) shares the east edge x=40.
+    # Non-zero layout origin_m=[100, -50] verifies coordinate shifting of roof_box_zones.
+    design = type("DesU53", (), {
+        "ox": 100.0, "oy": -50.0,
+        "spec": {"layout": {"origin_m": [100.0, -50.0]}},
+        "structs": {
+            "lib_main": {
+                "origin_hammer": [0.0, 0.0, round(0.6 * U, 2)],
+                "data": {
+                    "outline": "way/8001",
+                    "frame": {"origin": [100.0, -50.0], "u_angle_deg": 0.0},
+                    "storeys": [{"level": lv, "elevation_m": (lv - 1) * 4.5, "height_m": 4.5} for lv in range(1, 6)],
+                    "shell": {
+                        "parapet_m": 1.1,
+                        "roof_boxes": [{"id": "rb_skylight", "rect": [10.0, 10.0, 30.0, 30.0], "h_m": 2.5}],
+                    },
+                },
+            }
+        },
+        "areas": {
+            "a1": {
+                "id": "a1",
+                "data": {
+                    "structures": [
+                        {"outline": "way/8001", "name": "主馆", "grade": "可进入", "levels": "5", "height_m": 23.6,
+                         "footprint_m": [[100, -50], [140, -50], [140, -10], [100, -10]]},
+                        {"outline": "way/8002", "name": "门楼", "grade": "可进入", "levels": "6", "height_m": 28.8,
+                         "footprint_m": [[140, -40], [150, -40], [150, -20], [140, -20]]},
+                    ],
+                    "scenery": [], "ground": [], "fixtures": [],
+                },
+            }
+        },
+    })()
+    reg = scenery.registry(design)
+    by_id = {r["id"]: r for r in reg}
+    r_main = by_id["structure:way/8001"]
+    r_gh = by_id["structure:way/8002"]
+
+    _expect(bad, "KIT-U53 主楼顶高：z1 收紧为主楼顶 24.2 m（不平摊中央采光顶），并登记局部 roof_box_zones",
+            abs(r_main["z1"] - 24.2) < 0.02 and len(r_main.get("roof_box_zones") or []) == 1
+            and abs(r_main["roof_box_zones"][0][2] - 25.6) < 0.02,
+            f"z1={r_main['z1']}, rbz={len(r_main.get('roof_box_zones') or [])}")
+
+    # 1. Positive: central skylight face at map coords (20, 20, 25.55 m) MUST belong to r_main
+    own_sky = scenery.owner(reg, 20.0, 20.0, 25.55, for_face=True, exclude_ground=True)
+    _expect(bad, "KIT-U53 正例（局部采光顶归属）：中央天窗区 (20, 20, 25.55 m) 精准归属主馆",
+            own_sky is r_main, f"own_sky={own_sky and own_sky['id']}")
+
+    # 2. Negative: taller adjacent gatehouse wall at shared edge (40.0, 20.0, 25.33 m) MUST belong to gatehouse, NOT main
+    own_gh = scenery.owner(reg, 40.0, 20.0, 25.33, for_face=True, exclude_ground=True)
+    _expect(bad, "KIT-U53 反例（邻栋门楼不被抢面）：共边处 25.33 m 门楼竖面归属更高门楼，不被主馆借天窗抢走",
+            own_gh is r_gh, f"own_gh={own_gh and own_gh['id']}")
+
+    # 3. Negative (anti-loophole): illegal over-height face at perimeter outside skylight (3.0, 20.0, 25.5 m) MUST return None (N1)
+    own_illegal = scenery.owner(reg, 3.0, 20.0, 25.5, for_face=True, exclude_ground=True)
+    _expect(bad, "KIT-U53 反例（非屋顶盒区违建不放水）：主馆边沿非采光顶区域 25.5 m 违建面返回 None 报 N1",
+            own_illegal is None, f"own_illegal={own_illegal and own_illegal['id']}")
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -5497,4 +5566,5 @@ def run() -> int:
             + test_u48_optional_mesh_gen_p0_and_doctor()
             + test_u50_nested_facade_prop_owner()
             + test_u51_scenery_struct_true_height()
-            + test_u52_ground_steps_profile_points_z_range())
+            + test_u52_ground_steps_profile_points_z_range()
+            + test_u53_scenery_roofbox_local_zone())

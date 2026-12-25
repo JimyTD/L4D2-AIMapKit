@@ -1089,6 +1089,13 @@ def registry(design):
     for r in out:
         if not r["poly"].is_empty:
             r["poly"] = _shift(design, r["poly"])
+        if r.get("roof_box_zones"):
+            shifted_rb = []
+            for rbp, rbz in r["roof_box_zones"]:
+                if rbp is not None and not rbp.is_empty:
+                    sp = _shift(design, rbp)
+                    shifted_rb.append((sp, prep(sp.buffer(0.6)), float(rbz)))
+            r["roof_box_zones"] = shifted_rb
     for r in out:
         if r["poly"].is_empty:
             r.setdefault("pb", None)
@@ -1197,6 +1204,29 @@ def _ground_z_range(g: dict) -> tuple[float, float]:
     return z, z
 
 
+def _roof_box_world_poly(st: dict, rb: dict):
+    """Transform a structure shell roof_box (local rect or poly) into design world coordinates."""
+    d = st.get("data") or {}
+    fr = d.get("frame") or {}
+    orig = fr.get("origin") or [0.0, 0.0]
+    ang = math.radians(float(fr.get("u_angle_deg") or 0.0))
+    sh = st.get("shift_m") or [0.0, 0.0]
+    ox = float(orig[0]) + (float(sh[0]) if len(sh) >= 1 else 0.0)
+    oy = float(orig[1]) + (float(sh[1]) if len(sh) >= 2 else 0.0)
+    ca, sa = math.cos(ang), math.sin(ang)
+
+    def to_w(u: float, v: float) -> tuple[float, float]:
+        return (ox + u * ca - v * sa, oy + u * sa + v * ca)
+
+    if isinstance(rb.get("poly"), list) and len(rb["poly"]) >= 3:
+        return valid_poly(Polygon([to_w(float(p[0]), float(p[1])) for p in rb["poly"]]))
+    rc = rb.get("rect")
+    if isinstance(rc, (list, tuple)) and len(rc) == 4:
+        x0, y0, x1, y1 = (float(v) for v in rc)
+        return valid_poly(Polygon([to_w(x0, y0), to_w(x1, y0), to_w(x1, y1), to_w(x0, y1)]))
+    return None
+
+
 def _registry_design(design):
     """登记对象，设计坐标。只给 registry() 用。"""
     from shapely.affinity import translate
@@ -1208,41 +1238,55 @@ def _registry_design(design):
     # before area.export wrote shifted_m still align with compiled shifted structure geometry (without double-shifting).
     struct_shifts: dict[str, tuple[float, float]] = {}
     struct_top_z: dict[str, float] = {}
+    struct_roof_boxes: dict[str, list] = {}
     for _sid, _st in (getattr(design, "structs", None) or {}).items():
         _d = _st.get("data") or {}
         _sh = _st.get("shift_m")
         _ol = _d.get("outline")
         if _ol and isinstance(_sh, (list, tuple)) and len(_sh) >= 2 and (abs(float(_sh[0])) > 1e-6 or abs(float(_sh[1])) > 1e-6):
             struct_shifts[str(_ol)] = (float(_sh[0]), float(_sh[1]))
-        # KIT-U51: compute exact world top elevation from detailed structure storeys + parapet/roof_boxes (incl. tiers)
+        # KIT-U51/U53: compute exact main roof elevation (storeys + parapet_m) separately from localized roof_boxes
+        # so a central skylight/penthouse never inflates z1 across the entire building perimeter.
         _storeys = [s for s in (_d.get("storeys") or []) if isinstance(s, dict)]
         if _storeys:
             _oh = _st.get("origin_hammer") or [0.0, 0.0, 0.0]
             _base_z = float(_oh[2]) * 0.0254 if len(_oh) >= 3 else 0.0
             _shell = _d.get("shell") or {}
 
-            def _part_top(part, level_filter=None):
+            def _part_heights(part, level_filter=None):
                 sts = [s for s in _storeys if level_filter is None or s.get("level") in level_filter] or _storeys
                 top_s = max(float(s.get("elevation_m", 0.0)) + float(s.get("height_m", 0.0)) for s in sts)
                 raw_p = part.get("parapet_m") if isinstance(part, dict) else None
                 parapet = float(raw_p if raw_p is not None else (_shell.get("parapet_m") or 0.0))
                 rboxes = (part.get("roof_boxes") if isinstance(part, dict) else None) or []
-                rb_h = max((float(rb.get("h_m") or rb.get("height_m") or 0.0) for rb in rboxes if isinstance(rb, dict)), default=0.0)
-                return _base_z + top_s + max(parapet, rb_h)
+                rb_list = []
+                for rb in rboxes:
+                    if not isinstance(rb, dict):
+                        continue
+                    rh = float(rb.get("h_m") or rb.get("height_m") or 0.0)
+                    if rh > parapet:
+                        wp = _roof_box_world_poly(_st, rb)
+                        if wp is not None and not wp.is_empty:
+                            rb_list.append((wp, _base_z + top_s + rh))
+                return _base_z + top_s + parapet, rb_list
 
             if _ol:
-                _tz = _part_top(_shell)
+                _tz, _rbs = _part_heights(_shell)
                 if _tz > 0:
                     struct_top_z[str(_ol)] = max(struct_top_z.get(str(_ol), 0.0), _tz)
+                if _rbs:
+                    struct_roof_boxes.setdefault(str(_ol), []).extend(_rbs)
             for _tier in _shell.get("tiers") or []:
                 if not isinstance(_tier, dict):
                     continue
                 _tol = _tier.get("outline")
                 if _tol:
                     _lvls = set(_tier.get("levels") or []) or None
-                    _tz = _part_top(_tier, _lvls)
+                    _tz, _rbs = _part_heights(_tier, _lvls)
                     if _tz > 0:
                         struct_top_z[str(_tol)] = max(struct_top_z.get(str(_tol), 0.0), _tz)
+                    if _rbs:
+                        struct_roof_boxes.setdefault(str(_tol), []).extend(_rbs)
 
     def _outside_main(poly_d):
         if poly_d.is_empty:
@@ -1299,6 +1343,7 @@ def _registry_design(design):
                         "grade": st.get("grade"),
                         "place": st_place,
                         "landmark": bool(st.get("landmark")),
+                        "roof_box_zones": list(struct_roof_boxes.get(str(ol_id), [])) if ol_id else [],
                         "declared_h": float(st.get("height_m") or 0) or None, "declared_area": p.area,
                         # 地图侧量的是面的外包盒，只能和设计的外包盒比：L 形楼按多边形面积比会永远对不上。
                         "declared_bbox_area": (p.bounds[2] - p.bounds[0]) * (p.bounds[3] - p.bounds[1]),
@@ -1385,7 +1430,16 @@ def owner(reg, x, y, z_m=None, tol=0.6, for_face=False, exclude_ground=False, ex
     5) 严格轮廓内命中优先（poly.distance(pt) <= 1e-3），仅无严格命中时再回退 tol 外扩缓冲，防止紧邻小轮廓靠缓冲抢走相邻大楼内部面。
     6) 同优先级多个时取面积最小的那个（共墙归小的）。"""
     pt = Point(x, y)
-    hits = [r for r in reg if (z_m is None or r["z0"] - tol <= z_m <= r["z1"] + tol)
+
+    def _z_matches(r):
+        if z_m is None or r["z0"] - tol <= z_m <= r["z1"] + tol:
+            return True
+        for rbp, rb_pb, rbz in r.get("roof_box_zones") or ():
+            if r["z0"] - tol <= z_m <= rbz + tol and (rb_pb.contains(pt) if tol == 0.6 else rbp.buffer(tol).contains(pt)):
+                return True
+        return False
+
+    hits = [r for r in reg if _z_matches(r)
             and r.get("pb") is not None
             and (not exclude_ground or r["kind"] != "ground")
             and (not exclude_skybox or r.get("place") != "skybox")
