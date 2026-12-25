@@ -79,6 +79,27 @@ def starts():
     return _START_CACHE
 
 
+def _dec_num(c, key: str, default: float) -> float:
+    try:
+        val = c.dec(key)
+    except Exception:
+        return float(default)
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _dec_list(c, key: str, default: list) -> list:
+    try:
+        val = c.dec(key)
+    except Exception:
+        return list(default)
+    return list(val) if isinstance(val, (list, tuple)) else list(default)
+
+
 CHECKS = {}  # id -> (group, title)
 for _cid, _g, _t in [
     ("F1", "fresh", "地图 VMF 是用这一关依赖的生成器、设计和标准值的现状做的"), ("F2", "fresh", "BSP 比 VMF（含实例文件）新"), ("F3", "fresh", "编译日志里有这次编译"),
@@ -449,11 +470,13 @@ def check_compile(c, md, log, design=None):
     if ne > MAX_EDICTS:
         rep.add("C4", f"BSP 里有 {ne} 个实体，超过运行时上限 {MAX_EDICTS}", "运行时还要加上刷出来的感染者，超了游戏会崩。",
                 "合并灯光、去掉不需要名字的实体。", severity="WARN")
-    elif ne > int(c.dec("entity_warn_cap")):
-        rep.add("C4", f"BSP 里有 {ne} 个实体，已接近运行时上限 {MAX_EDICTS}（预警线 {int(c.dec('entity_warn_cap'))}）",
+    else:
+        ew = int(_dec_num(c, "entity_warn_cap", 1600))
+        if ne > ew:
+            rep.add("C4", f"BSP 里有 {ne} 个实体，已接近运行时上限 {MAX_EDICTS}（预警线 {ew}）",
                 "运行时还要为尸潮、特感、掉落武器与粒子留足实体名额，超 1600 极易在尸潮期触发 ED_Alloc 崩溃。",
                 "把无 I/O 与动画需求的静态装饰改为 prop_static，并合并冗余灯光/逻辑实体。", severity="WARN",
-                extra={"entities": ne, "warn_cap": int(c.dec("entity_warn_cap"))})
+                extra={"entities": ne, "warn_cap": ew})
     _check_static_prop_dynamic_misuse(c, md)
     rep.ran("C5")
     for mdl in sorted(set(re.findall(r"Error loading studio model \"([^\"]+)\"", runs["vbsp"]))):
@@ -1373,10 +1396,10 @@ def _referenced_pack_assets(c, md, seen_models, seen_mats):
 def _check_vtf_and_pack_budget(c, md, seen_models, seen_mats, vtfs):
     """R2 扩展：VTF 尺寸/压缩/Mipmap + 单关自制资源 Packfile/VRAM 双预算 + 未引用孤儿资产硬拦。"""
     rep, ct = c.rep, md.content
-    size_max = int(c.dec("vtf_size_max"))
-    trim_max = min(int(c.dec("vtf_trim_size_max")), 2048)
-    trim_pats = [p.lower() for p in (c.dec("vtf_trim_patterns") or [])]
-    text_pats = [p.lower() for p in (c.dec("text_materials") or [])]
+    size_max = int(_dec_num(c, "vtf_size_max", 1024))
+    trim_max = min(int(_dec_num(c, "vtf_trim_size_max", 2048)), 2048)
+    trim_pats = [str(p).lower() for p in _dec_list(c, "vtf_trim_patterns", ["*trim*", "*atlas*", "*facade*", "*sheet*", "materials/skybox/*"])]
+    text_pats = [str(p).lower() for p in _dec_list(c, "text_materials", [])]
     vram_bytes = 0.0
     custom_vtf_count = 0
     for n in vtfs:
@@ -1428,8 +1451,8 @@ def _check_vtf_and_pack_budget(c, md, seen_models, seen_mats, vtfs):
     if custom_pack_bytes > 0:
         rep.ran("R2")
         rep.notes.append(f"R2 自制资源体量：BSP 内嵌自定义资源 {pack_mb:.1f} MB，自制 VTF {custom_vtf_count} 张（估算显存 {vram_mb:.1f} MB）")
-        pack_max = float(c.dec("bsp_custom_pack_max_mb"))
-        pack_warn = float(c.dec("bsp_custom_pack_warn_mb"))
+        pack_max = _dec_num(c, "bsp_custom_pack_max_mb", 250.0)
+        pack_warn = _dec_num(c, "bsp_custom_pack_warn_mb", 180.0)
         if pack_mb > pack_max:
             rep.add("R2", f"单关 BSP 内嵌自定义资源 {pack_mb:.1f} MB，超过硬上限 {pack_max:.0f} MB",
                     "32 位 L4D2 换关时自定义资源驻留地址空间，超限极易 OOM 闪退。",
@@ -1440,8 +1463,8 @@ def _check_vtf_and_pack_budget(c, md, seen_models, seen_mats, vtfs):
                     "已逼近 32 位引擎安全体量，建议尽早复用共享材质与裁剪冗余资产。",
                     "检查是否有未复用大贴图或未裁剪资源。", severity="WARN",
                     extra={"pack_mb": round(pack_mb, 2), "warn_mb": pack_warn, "cap_mb": pack_max})
-        vram_max = float(c.dec("vtf_vram_max_mb"))
-        vram_warn = float(c.dec("vtf_vram_warn_mb"))
+        vram_max = _dec_num(c, "vtf_vram_max_mb", 220.0)
+        vram_warn = _dec_num(c, "vtf_vram_warn_mb", 150.0)
         if vram_mb > vram_max:
             rep.add("R2", f"单关去重自制 VTF 估算显存 {vram_mb:.1f} MB，超过硬上限 {vram_max:.0f} MB",
                     "自制贴图显存总占用过高会导致 32 位进程 OOM 或严重掉帧。",
@@ -1803,6 +1826,135 @@ def check_text(c, md, design):
             rep.add("T2", f"文字贴花 {mat} 大小 {size[0]:.0f}×{size[1]:.0f}，比它所在的面（约 {face[0]:.0f}×{face[1]:.0f}）大",
                     "贴花大小只由贴图像素和 $decalscale 决定，不看它要贴的牌子多大，超出的部分贴到旁边。",
                     "改 $decalscale 让贴花小于承载面，或改用 info_overlay 并按牌子定大小。", key=key, where=p, entity=ent_ref(e))
+    _check_model_text_uv(c, md, design, is_text)
+
+
+def _model_slot_material_paths(mi: dict, ct) -> dict[int, tuple[str, str | None]]:
+    """Map material slot index -> (short_name, resolved 'materials/...vmt' or None)."""
+    skins = mi.get("material_skins") or []
+    folders = mi.get("material_folders") or [""]
+    out = {}
+    if not skins:
+        return out
+    for idx, tex in enumerate(skins[0]):
+        t_clean = str(tex).strip().lower().replace("\\", "/").lstrip("/")
+        if not t_clean:
+            continue
+        found = None
+        for folder in folders:
+            f_clean = str(folder).strip().lower().replace("\\", "/").strip("/")
+            cand = _norm_mat_path(f"{f_clean}/{t_clean}" if f_clean else t_clean)
+            if cand in ct.pak or ct.where(cand) is not None:
+                found = cand
+                break
+        if found is None:
+            cand = _norm_mat_path(t_clean)
+            if cand in ct.pak or ct.where(cand) is not None:
+                found = cand
+        out[idx] = (t_clean, found)
+    return out
+
+
+def _load_model_declared_text_mats() -> dict[str, set[str]]:
+    """Optional per-model text_materials declarations from work/models.json."""
+    out = {}
+    try:
+        p = root() / "work" / "models.json"
+        if p.is_file():
+            rows = rd(p)
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict) and row.get("path") and isinstance(row.get("text_materials"), list):
+                        mp = str(row["path"]).lower().replace("\\", "/")
+                        out[mp] = {str(x).lower().replace("\\", "/") for x in row["text_materials"] if x}
+    except Exception:
+        pass
+    return out
+
+
+def _check_model_text_uv(c, md, design, is_text):
+    """T1/T2 扩展：自制打包模型文字面 UV 镜像（逐面按自身朝外法线判定，不盲剔背片）与重复平铺 (>1.05)。
+
+    故意不设 <0.95 裁切下限，以完全兼容共享 Trim Sheet / Texture Atlas。
+    """
+    rep, ct = c.rep, md.content
+    seen = {}
+    for p in md.bsp.props:
+        seen.setdefault(p.model.lower().replace("\\", "/"), np.array([p.origin.x, p.origin.y, p.origin.z]))
+    for e in md.ents:
+        m = (e["model"] or "").lower().replace("\\", "/")
+        if m.endswith(".mdl"):
+            seen.setdefault(m, vmap_vec(e["origin"]))
+    declared = _load_model_declared_text_mats()
+    for m, where in sorted(seen.items()):
+        if m not in ct.pak:
+            continue
+        mi = ct.model(m)
+        if not mi or not mi.get("mesh") or mi.get("mesh_uvs") is None or mi.get("mesh_material_slots") is None:
+            continue
+        V, T = mi["mesh"]
+        UV = mi["mesh_uvs"]
+        S = mi["mesh_material_slots"]
+        if not len(T) or len(S) != len(T):
+            continue
+        slot_map = _model_slot_material_paths(mi, ct)
+        decl_set = declared.get(m, set())
+        A, B, C = V[T[:, 0]], V[T[:, 1]], V[T[:, 2]]
+        area = 0.5 * np.linalg.norm(np.cross(C - A, B - A), axis=1)
+        for sl, (short_name, vmt_path) in sorted(slot_map.items()):
+            mat_rel = (vmt_path[len("materials/"):-4] if vmt_path and vmt_path.startswith("materials/") and vmt_path.endswith(".vmt") else short_name)
+            matched = is_text(mat_rel) or is_text(short_name) or any(
+                fnmatch.fnmatch(mat_rel, pat) or fnmatch.fnmatch(short_name, pat) for pat in decl_set
+            )
+            if not matched:
+                continue
+            idx = np.where((S == sl) & (area > 1.0))[0]
+            if not len(idx):
+                continue
+            rep.ran("T1")
+            rep.ran("T2")
+            u0, u1, u2 = UV[T[idx, 0]], UV[T[idx, 1]], UV[T[idx, 2]]
+            du1, du2 = u1 - u0, u2 - u0
+            uv_det = du1[:, 0] * du2[:, 1] - du1[:, 1] * du2[:, 0]
+            mirror_tris = int((uv_det < -1e-7).sum())
+            if mirror_tris > 0:
+                rep.add("T1", f"自制模型 {m} 文字材质槽 {mat_rel} 有 {mirror_tris}/{len(idx)} 个三角面 UV 镜像（文字左右反了）",
+                        "模型文字面 UV 绕向反向会导致从正面（或双面牌背面）看到反字。",
+                        "在 Blender 中修正该文字面 UV 展开方向（双面牌背面请独立正排 UV 或改贴无字背板材质）。",
+                        where=where, entity={"model": m, "material": mat_rel},
+                        extra={"mirrored_tris": mirror_tris, "total_tris": int(len(idx))})
+            v_adj = {}
+            for ti in idx.tolist():
+                for vi in T[ti]:
+                    v_adj.setdefault(int(vi), []).append(ti)
+            visited = set()
+            max_du, max_dv = 0.0, 0.0
+            for ti in idx.tolist():
+                if ti in visited:
+                    continue
+                comp, stk = [], [ti]
+                visited.add(ti)
+                while stk:
+                    cur = stk.pop()
+                    comp.append(cur)
+                    for vi in T[cur]:
+                        for nb in v_adj.get(int(vi), ()):
+                            if nb not in visited:
+                                visited.add(nb)
+                                stk.append(nb)
+                pts_uv = UV[T[comp]].reshape(-1, 2)
+                du = float(pts_uv[:, 0].max() - pts_uv[:, 0].min())
+                dv = float(pts_uv[:, 1].max() - pts_uv[:, 1].min())
+                if du > max_du:
+                    max_du = du
+                if dv > max_dv:
+                    max_dv = dv
+            if max_du > 1.05 or max_dv > 1.05:
+                rep.add("T2", f"自制模型 {m} 文字材质槽 {mat_rel} 单个 UV 岛跨度达 {max_du:.2f}×{max_dv:.2f}（上限 1.05，文字重复平铺）",
+                        "文字面 UV 跨度大于 1 会导致标牌文字在模型表面重复平铺。",
+                        "将该文字面的 UV 归一化到单张贴图（或 Trim Sheet 中对应子块）内，确保跨度 ≤ 1.0。",
+                        where=where, entity={"model": m, "material": mat_rel},
+                        extra={"uv_span_u": round(max_du, 3), "uv_span_v": round(max_dv, 3)})
 
 
 def decal_size(md, mat):
@@ -1888,10 +2040,10 @@ def check_models(c, md, design):
             if mi["tris"] > cap:
                 rep.add("M1", f"模型 {m} 有 {mi['tris']} 个三角面，超过所在档位上限 {cap}（离路线最近 {near * 0.0254:.0f} m）",
                         "超档的模型拖帧率；远处的模型看不清细节。", "降面或做 LOD；远处的换简化版。", entity={"model": m}, where=pts[0])
-    hull_max = int(c.dec("phy_hulls_max"))
-    hull_large_max = int(c.dec("phy_hulls_large_max"))
-    phy_tris_max = int(c.dec("phy_tris_max"))
-    phy_tris_large_max = int(c.dec("phy_tris_large_max"))
+    hull_max = int(_dec_num(c, "phy_hulls_max", 24))
+    hull_large_max = int(_dec_num(c, "phy_hulls_large_max", 40))
+    phy_tris_max = int(_dec_num(c, "phy_tris_max", 600))
+    phy_tris_large_max = int(_dec_num(c, "phy_tris_large_max", 1000))
     unique_families = {}
     for m, pts in sorted(seen.items()):
         if m not in ct.pak:
@@ -1920,13 +2072,14 @@ def check_models(c, md, design):
             if fam and fam != stem:
                 parent = str(Path(m).parent).replace("\\", "/")
                 unique_families.setdefault(f"{parent}/{fam}_*", []).append(m)
-    fam_warn = int(c.dec("unique_model_family_warn"))
+    fam_warn = int(_dec_num(c, "unique_model_family_warn", 20))
     for fam, items in sorted(unique_families.items()):
         if len(items) >= fam_warn:
             rep.add("M1", f"同类非复用唯一自制模型 {fam} 多达 {len(items)} 种（各仅用 1 次，预警线 {fam_warn}）",
                     "把每段栏杆/构件按边长烤成唯一模型会失去 prop_static 实例化复用优势并迅速膨胀内存与编译时间。",
                     "收敛为 3–5 种标准模数长度的模块化原型重复实例化拼装。",
                     severity="WARN", extra={"family": fam, "count": len(items), "samples": items[:10]})
+    _check_custom_model_mesh_quality(c, md, seen)
     lim = c.dec("texture_stretch_max")
     worst, mat_counts, mat_pts, n = {}, {}, {}, 0
     for f in md.bsp.faces:
@@ -1953,6 +2106,200 @@ def check_models(c, md, design):
         rep.add("M2", f"材质 {mat} 在这里横竖缩放差 {st:.0%}（上限 {lim:.0%}，共 {mat_counts[mat]} 个超标面）", "贴图被拉长或压扁，砖缝、文字变形。",
                 "把这个面的贴图缩放改成横竖一致。", key=design.locate(p) if design else None, where=p,
                 entity={"material": mat}, extra={"faces": mat_counts[mat], "max_stretch": round(st, 3), "sample_points": mat_pts.get(mat, [])})
+
+
+def _vmt_flags(ct, vmt_path: str | None) -> tuple[bool, bool]:
+    """Return (has_bumpmap, is_alpha_transparent) for a VMT path."""
+    if not vmt_path:
+        return False, False
+    data = ct.read(vmt_path)
+    if not data:
+        return False, False
+    txt = data.decode("utf-8", errors="ignore").lower()
+    has_bump = bool(re.search(r'"?\$(?:bumpmap|normalmap)"?\s+"?[^"\s{}]+', txt))
+    is_alpha = bool(re.search(r'"?\$(?:alphatest|translucent)"?\s+"?1"?', txt))
+    return has_bump, is_alpha
+
+
+def _check_custom_model_mesh_quality(c, md, seen):
+    """M1 扩展（KIT-U46）：仅查自制打包模型——
+    1) NaN/Inf 顶点或法线（零容忍 FAIL）+ 零面积退化三角容差（>1% 或 >20 FAIL）；
+    2) 大面积硬边平滑法线误用（两面均 >16 u²、夹角 >75° 共享平滑按面积占比 >25% FAIL；>=82° 绝不因 $bumpmap 豁免）；
+    3) 封闭水密连通分量整壳法线内翻（FAIL，开放壳/双面纸/树叶自动跳过）；
+    4) 模型内部孤立悬浮子部件（仅查 bodygroup 0 非透明、非触底分量，最近三角/采样距 >2 u 报 WARN）。
+    """
+    from collections import defaultdict
+    from scipy.spatial import cKDTree
+
+    rep, ct = c.rep, md.content
+    for m, pts in sorted(seen.items()):
+        if m not in ct.pak:
+            continue
+        mi = ct.model(m)
+        if not mi or "broken" in mi or not mi.get("mesh"):
+            continue
+        V, T = mi["mesh"]
+        N = mi.get("mesh_normals")
+        S = mi.get("mesh_material_slots")
+        where = pts[0]
+        if not len(V) or not len(T):
+            continue
+        if (not np.isfinite(V).all()) or (N is not None and not np.isfinite(N).all()):
+            rep.add("M1", f"自制模型 {m} 网格包含 NaN/Inf 顶点或法线",
+                    "非法浮点坐标或法线会导致引擎光照异常、剔除错乱甚至崩溃。",
+                    "在 Blender 导出前清理非法顶点并重算法线，重新编译模型。",
+                    entity={"model": m}, where=where)
+            continue
+        A, B, C = V[T[:, 0]], V[T[:, 1]], V[T[:, 2]]
+        fn_raw = np.cross(C - A, B - A)
+        dbl_area = np.linalg.norm(fn_raw, axis=1)
+        area = 0.5 * dbl_area
+        n_tris = len(T)
+        n_deg = int((area <= 1e-6).sum())
+        if n_deg > 20 or (n_tris > 0 and n_deg / n_tris > 0.01):
+            rep.add("M1", f"自制模型 {m} 存在过多零面积退化三角面（{n_deg}/{n_tris}，{n_deg / n_tris:.1%}）",
+                    "大量零面积退化面会导致法线/光照计算发黑并浪费渲染管线。",
+                    "在 Blender 中执行 Merge by Distance 与 Delete Loose/Degenerate Dissolve 后重导。",
+                    entity={"model": m}, where=where, extra={"degenerate_tris": n_deg, "total_tris": n_tris})
+        fn = fn_raw / np.maximum(dbl_area[:, None], 1e-12)
+        slot_map = _model_slot_material_paths(mi, ct)
+        slot_bump, slot_alpha = {}, {}
+        for sl, (_, vmt_p) in slot_map.items():
+            hb, ia = _vmt_flags(ct, vmt_p)
+            slot_bump[sl] = hb
+            slot_alpha[sl] = ia
+        Q = np.round(V * 1000.0).astype(np.int64)
+        q_keys = [tuple(row) for row in Q.tolist()]
+        valid_idx = np.where(area > 1e-6)[0].tolist()
+        if not valid_idx:
+            continue
+        if N is not None and len(N) == len(V):
+            edge_map = defaultdict(list)
+            for ti in valid_idx:
+                i0, i1, i2 = int(T[ti, 0]), int(T[ti, 1]), int(T[ti, 2])
+                for u, v in ((i0, i1), (i1, i2), (i2, i0)):
+                    ku, kv = q_keys[u], q_keys[v]
+                    if ku == kv:
+                        continue
+                    ek = (ku, kv) if ku < kv else (kv, ku)
+                    edge_map[ek].append((ti, u, v, ku < kv))
+            hard_w, bad_w = 0.0, 0.0
+            for lst in edge_map.values():
+                if len(lst) != 2:
+                    continue
+                (t1, u1, v1, d1), (t2, u2, v2, d2) = lst
+                if area[t1] <= 16.0 or area[t2] <= 16.0:
+                    continue
+                cos_a = float(np.clip(np.dot(fn[t1], fn[t2]), -1.0, 1.0))
+                ang = math.degrees(math.acos(cos_a))
+                if ang <= 75.0:
+                    continue
+                w = float(area[t1] + area[t2])
+                hard_w += w
+                if d1 == d2:
+                    dot_a = float(np.dot(N[u1], N[u2]))
+                    dot_b = float(np.dot(N[v1], N[v2]))
+                else:
+                    dot_a = float(np.dot(N[u1], N[v2]))
+                    dot_b = float(np.dot(N[v1], N[u2]))
+                if dot_a > 0.99 and dot_b > 0.99:
+                    if ang >= 82.0:
+                        bad_w += w
+                    else:
+                        s1 = int(S[t1]) if S is not None and t1 < len(S) else -1
+                        s2 = int(S[t2]) if S is not None and t2 < len(S) else -1
+                        if not (slot_bump.get(s1, False) and slot_bump.get(s2, False)):
+                            bad_w += w
+            if hard_w > 0.0 and (bad_w / hard_w) > 0.25:
+                rep.add("M1", f"自制模型 {m} 大面积硬边误用全局平滑法线（异常占比 {bad_w / hard_w:.0%} > 25%）",
+                        "直角/大折角硬表面共享单一平滑法线会在渲染表面产生明显斜向黑灰充气阴影伪影。",
+                        "仅对碰撞网格开启平滑，渲染网格按角度硬化法线（如 Blender Auto Smooth / Edge Split ≤35–45°）后重编。",
+                        entity={"model": m}, where=where, extra={"bad_smooth_ratio": round(bad_w / hard_w, 3)})
+        v_to_tris = defaultdict(list)
+        for ti in valid_idx:
+            for vi in T[ti]:
+                v_to_tris[q_keys[int(vi)]].append(ti)
+        visited = set()
+        comps = []
+        for ti in valid_idx:
+            if ti in visited:
+                continue
+            comp, stk = [], [ti]
+            visited.add(ti)
+            while stk:
+                cur = stk.pop()
+                comp.append(cur)
+                for vi in T[cur]:
+                    for nb in v_to_tris[q_keys[int(vi)]]:
+                        if nb not in visited:
+                            visited.add(nb)
+                            stk.append(nb)
+            comps.append(comp)
+        flipped_shells = 0
+        for comp in comps:
+            if len(comp) < 4:
+                continue
+            dir_cnt = defaultdict(int)
+            undir_cnt = defaultdict(int)
+            for ci in comp:
+                i0, i1, i2 = int(T[ci, 0]), int(T[ci, 1]), int(T[ci, 2])
+                for u, v in ((i0, i1), (i1, i2), (i2, i0)):
+                    ku, kv = q_keys[u], q_keys[v]
+                    if ku == kv:
+                        continue
+                    dir_cnt[(ku, kv)] += 1
+                    ek = (ku, kv) if ku < kv else (kv, ku)
+                    undir_cnt[ek] += 1
+            if undir_cnt and all(cnt == 2 for cnt in undir_cnt.values()) and all(
+                dir_cnt[(a, b)] == 1 and dir_cnt[(b, a)] == 1 for (a, b) in undir_cnt
+            ):
+                idx_c = np.asarray(comp, dtype=np.int64)
+                vol_out = float(np.sum(np.einsum("ij,ij->i", A[idx_c], np.cross(C[idx_c], B[idx_c]))) / 6.0)
+                if vol_out < -1e-3:
+                    flipped_shells += 1
+        if flipped_shells > 0:
+            rep.add("M1", f"自制模型 {m} 有 {flipped_shells} 个封闭水密子壳法线整壳内翻",
+                    "法线内翻会导致表面正面被背面剔除，游戏里显示成透明黑洞或只能看到内壁。",
+                    "在 Blender 编辑模式下全选执行 Recalculate Outside (Shift+N) 后重新导出编译。",
+                    entity={"model": m}, where=where, extra={"flipped_shells": flipped_shells})
+        if len(comps) > 1 and n_tris <= 6000:
+            non_alpha_comps = []
+            for comp in comps:
+                if S is not None:
+                    keep = [ci for ci in comp if not slot_alpha.get(int(S[ci]), False)]
+                else:
+                    keep = comp
+                if keep:
+                    non_alpha_comps.append(keep)
+            if len(non_alpha_comps) > 1:
+                model_min_z = float(V[T[valid_idx]].reshape(-1, 3)[:, 2].min())
+                comp_pts = []
+                comp_min_z = []
+                for comp in non_alpha_comps:
+                    idx_c = np.asarray(comp, dtype=np.int64)
+                    p0, p1, p2 = A[idx_c], B[idx_c], C[idx_c]
+                    samples = np.vstack([p0, p1, p2, 0.5 * (p0 + p1), 0.5 * (p1 + p2), 0.5 * (p2 + p0), (p0 + p1 + p2) / 3.0])
+                    comp_pts.append(samples)
+                    comp_min_z.append(float(samples[:, 2].min()))
+                floating = 0
+                max_gap = 0.0
+                for i_c, pts_i in enumerate(comp_pts):
+                    if comp_min_z[i_c] <= model_min_z + 2.0:
+                        continue
+                    others = np.vstack([comp_pts[j_c] for j_c in range(len(comp_pts)) if j_c != i_c])
+                    tree = cKDTree(others)
+                    dists, _ = tree.query(pts_i, k=1)
+                    gap = float(np.min(dists))
+                    if gap > 2.0:
+                        floating += 1
+                        if gap > max_gap:
+                            max_gap = gap
+                if floating > 0:
+                    rep.add("M1", f"自制模型 {m} 检测到 {floating} 个疑似内部孤立悬空子部件（最大脱离间距 {max_gap:.1f} u）",
+                            "独立子部件既不着地也不与主骨架连接，进游戏后会明显浮在半空（如无支架站牌、分离树冠块）。",
+                            "核查预览图，为悬空部件补齐实体支架/连接件；若是合法分体组件可忽略此提醒。",
+                            severity="WARN", entity={"model": m}, where=where,
+                            extra={"floating_components": floating, "max_gap_u": round(max_gap, 2)})
 
 
 # ---------------------------------------------------------------- walking

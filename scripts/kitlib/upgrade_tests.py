@@ -4935,6 +4935,194 @@ def test_u45_engine_budget_gates() -> int:
     return bad[0]
 
 
+def _make_box_mesh(lo, hi, smooth: bool = False, invert: bool = False):
+    """Build a closed box mesh (V, N, UV, T) in Source DX90 CW-from-outside winding."""
+    import numpy as np
+    x0, y0, z0 = lo
+    x1, y1, z1 = hi
+    # 6 faces, each quad ordered CW when viewed from outside -> (a, b, c), (a, c, d)
+    faces = [
+        ([(x0, y0, z1), (x0, y1, z1), (x1, y1, z1), (x1, y0, z1)], (0, 0, 1)),   # +z
+        ([(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0)], (0, 0, -1)),  # -z
+        ([(x1, y0, z0), (x1, y0, z1), (x1, y1, z1), (x1, y1, z0)], (1, 0, 0)),   # +x
+        ([(x0, y1, z0), (x0, y1, z1), (x0, y0, z1), (x0, y0, z0)], (-1, 0, 0)),  # -x
+        ([(x1, y1, z0), (x1, y1, z1), (x0, y1, z1), (x0, y1, z0)], (0, 1, 0)),   # +y
+        ([(x0, y0, z0), (x0, y0, z1), (x1, y0, z1), (x1, y0, z0)], (0, -1, 0)),  # -y
+    ]
+    ctr = np.array([(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2], float)
+    verts, norms, uvs, tris = [], [], [], []
+    for quad, fn in faces:
+        base = len(verts)
+        for (px, py, pz), (uu, vv) in zip(quad, [(0.0, 1.0), (0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]):
+            verts.append([px, py, pz])
+            if smooth:
+                d = np.array([px, py, pz], float) - ctr
+                d /= np.linalg.norm(d) or 1.0
+                norms.append(d.tolist())
+            else:
+                norms.append(list(fn))
+            uvs.append([uu, vv])
+        if invert:
+            tris.append([base, base + 2, base + 1])
+            tris.append([base, base + 3, base + 2])
+        else:
+            tris.append([base, base + 1, base + 2])
+            tris.append([base, base + 2, base + 3])
+    return (np.array(verts, float), np.array(norms, float), np.array(uvs, float), np.array(tris, np.int64))
+
+
+def test_u46_model_mesh_quality_and_facade_owner() -> int:
+    """KIT-U46: hard-edge smooth, inverted shell, NaN/deg, text UV mirror/repeat, floating WARN, N1 facade cantilever."""
+    import io, zipfile
+    import numpy as np
+    from shapely.geometry import Polygon
+    import scenery, verify
+
+    bad = [0]
+
+    class _FakeContent:
+        def __init__(self, pak_files, models_map):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+                for k, v in pak_files.items():
+                    zf.writestr(k, v)
+            buf.seek(0)
+            self.zip = zipfile.ZipFile(buf, "r")
+            self.pak = {i.filename.lower().replace("\\", "/"): i for i in self.zip.infolist()}
+            self._mm = dict(models_map)
+        def read(self, path):
+            k = path.lower().replace("\\", "/")
+            return self.zip.read(self.pak[k]) if k in self.pak else None
+        def where(self, path):
+            k = path.lower().replace("\\", "/")
+            return "pak" if k in self.pak else None
+        def model(self, path):
+            return self._mm.get(path.lower().replace("\\", "/"))
+
+    def _mk_ctx():
+        starts = verify.starts()
+        def dec(k):
+            return starts[k]["start"] if "start" in starts[k] else starts[k].get("value")
+        return type("CtxU46", (), {"rep": verify.Report(), "dec": staticmethod(dec), "level": 1, "vmf_path": None})()
+
+    # Build test meshes
+    v_ok, n_ok, uv_ok, t_ok = _make_box_mesh((0, 0, 0), (20, 20, 20), smooth=False, invert=False)
+    v_sm, n_sm, uv_sm, t_sm = _make_box_mesh((0, 0, 0), (20, 20, 20), smooth=True, invert=False)
+    v_inv, n_inv, uv_inv, t_inv = _make_box_mesh((0, 0, 0), (20, 20, 20), smooth=False, invert=True)
+    v_nan = v_ok.copy()
+    v_nan[0, 0] = np.nan
+    # Degenerate >20 tris
+    v_deg = np.vstack([v_ok, np.zeros((3, 3))])
+    n_deg = np.vstack([n_ok, np.tile([0.0, 0.0, 1.0], (3, 1))])
+    t_deg = np.vstack([t_ok, np.tile([len(v_ok), len(v_ok), len(v_ok) + 1], (25, 1))])
+    # Floating non-alpha subpart (base box at z=0..10 + floating box at z=20..30)
+    v_b1, n_b1, uv_b1, t_b1 = _make_box_mesh((0, 0, 0), (10, 10, 10), smooth=False)
+    v_b2, n_b2, uv_b2, t_b2 = _make_box_mesh((0, 0, 20), (10, 10, 30), smooth=False)
+    v_fl = np.vstack([v_b1, v_b2])
+    n_fl = np.vstack([n_b1, n_b2])
+    t_fl = np.vstack([t_b1, t_b2 + len(v_b1)])
+    s_fl = np.zeros(len(t_fl), dtype=np.int64)
+    # Alpha leaf subpart at z=20..30 (should NOT trigger floating WARN)
+    s_leaf = np.concatenate([np.zeros(len(t_b1), dtype=np.int64), np.ones(len(t_b2), dtype=np.int64)])
+
+    # Text UV: ok Trim Sheet sub-rect [0.1, 0.4]x[0.2, 0.5] (should PASS - no <0.95 clip fail!),
+    # mirrored quad (should FAIL T1), tiled quad u in [0, 3] (should FAIL T2)
+    v_q = np.array([[0, 0, 0], [0, 0, 20], [20, 0, 20], [20, 0, 0]], float)
+    t_q = np.array([[0, 1, 2], [0, 2, 3]], np.int64)
+    s_q = np.zeros(2, dtype=np.int64)
+    uv_trim_ok = np.array([[0.1, 0.5], [0.1, 0.2], [0.4, 0.2], [0.4, 0.5]], float)
+    uv_mirror = np.array([[0.9, 1.0], [0.9, 0.0], [0.1, 0.0], [0.1, 1.0]], float)
+    uv_repeat = np.array([[0.0, 1.0], [0.0, 0.0], [3.0, 0.0], [3.0, 1.0]], float)
+
+    pak_files = {
+        "models/custom/ok_box.mdl": b"IDST",
+        "models/custom/smooth_box_bump.mdl": b"IDST",
+        "models/custom/inv_box.mdl": b"IDST",
+        "models/custom/nan_box.mdl": b"IDST",
+        "models/custom/deg_box.mdl": b"IDST",
+        "models/custom/float_box.mdl": b"IDST",
+        "models/custom/alpha_tree.mdl": b"IDST",
+        "models/custom/sign_trim_ok.mdl": b"IDST",
+        "models/custom/sign_mirror.mdl": b"IDST",
+        "models/custom/sign_repeat.mdl": b"IDST",
+        "materials/custom/bump_mat.vmt": b'VertexLitGeneric { "$basetexture" "custom/a" "$bumpmap" "custom/n" }',
+        "materials/custom/leaf_mat.vmt": b'VertexLitGeneric { "$basetexture" "custom/leaf" "$alphatest" "1" }',
+        "materials/custom/sign_board.vmt": b'VertexLitGeneric { "$basetexture" "custom/sign_board" }',
+    }
+    mm = {
+        "models/custom/ok_box.mdl": {"tris": len(t_ok), "mesh": (v_ok, t_ok), "mesh_normals": n_ok, "mesh_uvs": uv_ok,
+                                     "mesh_material_slots": np.zeros(len(t_ok), dtype=np.int64), "material_skins": [["plain"]], "material_folders": ["custom"]},
+        "models/custom/smooth_box_bump.mdl": {"tris": len(t_sm), "mesh": (v_sm, t_sm), "mesh_normals": n_sm, "mesh_uvs": uv_sm,
+                                              "mesh_material_slots": np.zeros(len(t_sm), dtype=np.int64), "material_skins": [["bump_mat"]], "material_folders": ["custom"]},
+        "models/custom/inv_box.mdl": {"tris": len(t_inv), "mesh": (v_inv, t_inv), "mesh_normals": n_inv, "mesh_uvs": uv_inv,
+                                      "mesh_material_slots": np.zeros(len(t_inv), dtype=np.int64), "material_skins": [["plain"]], "material_folders": ["custom"]},
+        "models/custom/nan_box.mdl": {"tris": len(t_ok), "mesh": (v_nan, t_ok), "mesh_normals": n_ok, "mesh_uvs": uv_ok,
+                                      "mesh_material_slots": np.zeros(len(t_ok), dtype=np.int64), "material_skins": [["plain"]], "material_folders": ["custom"]},
+        "models/custom/deg_box.mdl": {"tris": len(t_deg), "mesh": (v_deg, t_deg), "mesh_normals": n_deg, "mesh_uvs": uv_ok,
+                                      "mesh_material_slots": np.zeros(len(t_deg), dtype=np.int64), "material_skins": [["plain"]], "material_folders": ["custom"]},
+        "models/custom/float_box.mdl": {"tris": len(t_fl), "mesh": (v_fl, t_fl), "mesh_normals": n_fl,
+                                        "mesh_material_slots": s_fl, "material_skins": [["plain"]], "material_folders": ["custom"]},
+        "models/custom/alpha_tree.mdl": {"tris": len(t_fl), "mesh": (v_fl, t_fl), "mesh_normals": n_fl,
+                                         "mesh_material_slots": s_leaf, "material_skins": [["plain", "leaf_mat"]], "material_folders": ["custom"]},
+        "models/custom/sign_trim_ok.mdl": {"tris": 2, "mesh": (v_q, t_q), "mesh_normals": None, "mesh_uvs": uv_trim_ok,
+                                           "mesh_material_slots": s_q, "material_skins": [["sign_board"]], "material_folders": ["custom"]},
+        "models/custom/sign_mirror.mdl": {"tris": 2, "mesh": (v_q, t_q), "mesh_normals": None, "mesh_uvs": uv_mirror,
+                                          "mesh_material_slots": s_q, "material_skins": [["sign_board"]], "material_folders": ["custom"]},
+        "models/custom/sign_repeat.mdl": {"tris": 2, "mesh": (v_q, t_q), "mesh_normals": None, "mesh_uvs": uv_repeat,
+                                          "mesh_material_slots": s_q, "material_skins": [["sign_board"]], "material_folders": ["custom"]},
+    }
+    ct = _FakeContent(pak_files, mm)
+    props = [type("P", (), {"model": k, "origin": type("V", (), {"x": 0.0, "y": 0.0, "z": 0.0})()})() for k in mm]
+    md = type("MdU46", (), {"content": ct, "ents": [], "bsp": type("B", (), {"props": props, "faces": [], "overlays": []})()})()
+    c = _mk_ctx()
+    seen = {k: [np.zeros(3)] for k in mm}
+    verify._check_custom_model_mesh_quality(c, md, seen)
+    m1_fails = [f["what"] for f in c.rep.findings if f["check"] == "M1" and f["severity"] == "FAIL"]
+    m1_warns = [f["what"] for f in c.rep.findings if f["check"] == "M1" and f["severity"] == "WARN"]
+    _expect(bad, "KIT-U46 M1：放行硬边盒与 alpha 树叶，拦截 90°平滑(即使有$bumpmap)/内翻水密壳/NaN/退化面，悬空子件报 WARN",
+            (not any("ok_box" in w or "alpha_tree" in w for w in m1_fails + m1_warns))
+            and any("smooth_box_bump" in w and "全局平滑法线" in w for w in m1_fails)
+            and any("inv_box" in w and "法线整壳内翻" in w for w in m1_fails)
+            and any("nan_box" in w and "NaN/Inf" in w for w in m1_fails)
+            and any("deg_box" in w and "零面积退化" in w for w in m1_fails)
+            and any("float_box" in w and "孤立悬空" in w for w in m1_warns),
+            f"fails={m1_fails} warns={m1_warns}")
+
+    # Text UV checks
+    c_uv = _mk_ctx()
+    verify._check_model_text_uv(c_uv, md, None, lambda mat: "sign" in mat)
+    t1_fails = [f["what"] for f in c_uv.rep.findings if f["check"] == "T1" and f["severity"] == "FAIL"]
+    t2_fails = [f["what"] for f in c_uv.rep.findings if f["check"] == "T2" and f["severity"] == "FAIL"]
+    _expect(bad, "KIT-U46 T1/T2：兼容 Trim Sheet 子区 [0.1,0.4] 正字牌，精准拦截镜像与跨度 >1.05 重复平铺",
+            (not any("sign_trim_ok" in w for w in t1_fails + t2_fails))
+            and any("sign_mirror" in w and "UV 镜像" in w for w in t1_fails)
+            and any("sign_repeat" in w and "重复平铺" in w for w in t2_fails),
+            f"t1={t1_fails} t2={t2_fails}")
+
+    # N1 facade prop_static narrow cantilever owner
+    U = scenery.U
+    bldg = {"id": "structure:b_main", "kind": "structure", "place": "main",
+            "poly": Polygon([(0, 0), (20, 0), (20, 10), (0, 10)]), "area": 200.0, "z0": 0.0, "z1": 12.0}
+    reg = [bldg]
+    # Canopy protruding 2.5 m south (y in [-2.5, 0.2], z in [3.0, 4.0]) -> should attach to b_main
+    own_ok = scenery._structure_facade_owner(reg, np.array([5 * U, -2.5 * U, 3.0 * U]), np.array([10 * U, 0.2 * U, 4.0 * U]))
+    # Illegal 10 m corridor touching corner (y in [-10.0, 0.0]) -> >3.5 m cantilever, MUST be rejected!
+    own_far = scenery._structure_facade_owner(reg, np.array([5 * U, -10.0 * U, 0.0 * U]), np.array([10 * U, 0.0 * U, 3.0 * U]))
+    # Detached prop 2 m away (y in [-3.0, -2.0]) -> attach dist 2.0 > 0.6 m, MUST be rejected!
+    own_det = scenery._structure_facade_owner(reg, np.array([5 * U, -3.0 * U, 0.0 * U]), np.array([10 * U, -2.0 * U, 3.0 * U]))
+    _expect(bad, "KIT-U46 N1 外挑兜底：放行紧贴且外挑 ≤3.5 m 雨棚，拒绝 10 m 蹭边长廊与脱离 2 m 杂物",
+            (own_ok is bldg) and (own_far is None) and (own_det is None),
+            f"ok={own_ok is not None} far={own_far is not None} det={own_det is not None}")
+
+    # Check blind_feature_blender single-process batch code syntax
+    bf_path = Path(__file__).resolve().parents[1] / "blind_feature_blender.py"
+    bf_src = bf_path.read_text(encoding="utf-8")
+    compile(bf_src, str(bf_path), "exec")
+    _expect(bad, "KIT-U46 blind_feature_blender：已升级为单进程批渲且语法有效",
+            "batch.json" in bf_src and "workbench_batch.py" in bf_src and bf_src.count("subprocess.run(") == 1)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -4954,4 +5142,5 @@ def run() -> int:
             + test_u41_owner_strict_water_samples_and_band_rings() + test_u42_elevated_ground_and_broad_plaza_band()
             + test_u43_trivial_fix_whitelist()
             + test_u44_scenery_elev_cover_omitted_facade_and_sibling_ref()
-            + test_u45_engine_budget_gates())
+            + test_u45_engine_budget_gates()
+            + test_u46_model_mesh_quality_and_facade_owner())

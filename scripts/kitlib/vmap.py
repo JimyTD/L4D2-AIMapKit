@@ -413,19 +413,27 @@ def vtx_tris(data: bytes):
     return None
 
 
-def vvd_verts(data: bytes):
-    """LOD 0 vertex positions of a .vvd file (model units and axes), fixups applied."""
+def vvd_full(data: bytes):
+    """LOD 0 (positions Nx3, normals Nx3, uvs Nx2) of a .vvd file (model units and axes), fixups applied."""
     if not data or data[:4] != b"IDSV":
         return None
     n0, = struct.unpack_from("<i", data, 16)
     nfix, fixoff, vstart = struct.unpack_from("<iii", data, 48)
 
     def block(start, num):
-        return np.frombuffer(data, dtype=np.float32, count=num * 12, offset=vstart + start * 48).reshape(num, 12)[:, 4:7]
+        return np.frombuffer(data, dtype=np.float32, count=num * 12, offset=vstart + start * 48).reshape(num, 12)
     if not nfix:
-        return block(0, n0).astype(float)
-    out = [block(src, num) for lod, src, num in (struct.unpack_from("<iii", data, fixoff + i * 12) for i in range(nfix)) if lod >= 0]
-    return np.vstack(out).astype(float) if out else np.zeros((0, 3))
+        arr = block(0, n0)
+    else:
+        out = [block(src, num) for lod, src, num in (struct.unpack_from("<iii", data, fixoff + i * 12) for i in range(nfix)) if lod >= 0]
+        arr = np.vstack(out) if out else np.zeros((0, 12), dtype=np.float32)
+    return arr[:, 4:7].astype(float), arr[:, 7:10].astype(float), arr[:, 10:12].astype(float)
+
+
+def vvd_verts(data: bytes):
+    """LOD 0 vertex positions of a .vvd file (model units and axes), fixups applied."""
+    full = vvd_full(data)
+    return full[0] if full is not None else None
 
 
 def mdl_meshes(data: bytes):
@@ -704,8 +712,13 @@ class Content:
                     parsed = mesh_tris(data, vv, vt, material_slots=True) if vv and vt else None
                     res["mesh"] = parsed[:2] if parsed is not None else None
                     res["mesh_material_slots"] = parsed[2] if parsed is not None else None
+                    full_v = vvd_full(vv) if vv else None
+                    res["mesh_normals"] = full_v[1] if full_v is not None else None
+                    res["mesh_uvs"] = full_v[2] if full_v is not None else None
                 except Exception:  # an unreadable mesh only means the visible-mesh checks skip this model
                     res["mesh"] = None
+                    res["mesh_normals"] = None
+                    res["mesh_uvs"] = None
             except Exception as e:  # a broken model is reported as such, not as a crash
                 res = {"broken": f"{type(e).__name__}: {e}"}
         self._models[p] = res

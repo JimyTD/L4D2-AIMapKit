@@ -794,6 +794,10 @@ class Tris:
             o = (float(vm["src"].get("origin", [0, 0, 0])[0]) / U, float(vm["src"].get("origin", [0, 0, 0])[1]) / U,
                  float(vm["src"].get("origin", [0, 0, 0])[2]) / U)
             own = owner(reg, o[0], o[1], o[2], exclude_ground=True) if reg else None
+            if (own is None or own["kind"] != "structure") and reg and vm["src"].get("kind") == "prop_static":
+                st_own = _structure_facade_owner(reg, lo, hi)
+                if st_own is not None:
+                    own = st_own
             if own is None and reg:
                 own = owner(reg, o[0], o[1], o[2])
             mname = (vm["src"].get("model") or "").lower()
@@ -1350,6 +1354,36 @@ def owner(reg, x, y, z_m=None, tol=0.6, for_face=False, exclude_ground=False, ex
     if strict:
         hits = strict
     return min(hits, key=lambda r: r["area"])
+
+
+def _structure_facade_owner(reg, lo_u, hi_u, attach_tol_m=0.6, max_cantilever_m=3.5):
+    """KIT-U46 极窄兜底：仅限 prop_static 外挑建筑立面挂件（雨棚/门廊/柱廊/阳台）。
+
+    须同时满足：① 水平 AABB 距建筑轮廓 <= 0.6 m；② 整个水平包络超出建筑轮廓的最大外挑 <= 3.5 m；
+    ③ 高度落在建筑 [z0 - 0.6, z1 + 1.5] 内。彻底堵死蹭边违建长廊洗白。
+    """
+    from shapely.geometry import box as shapely_box
+    x0, y0, z0 = float(lo_u[0]) / U, float(lo_u[1]) / U, float(lo_u[2]) / U
+    x1, y1, z1 = float(hi_u[0]) / U, float(hi_u[1]) / U, float(hi_u[2]) / U
+    mbox = shapely_box(x0, y0, x1, y1)
+    corners = (Point(x0, y0), Point(x1, y0), Point(x1, y1), Point(x0, y1))
+    best = None
+    for r in reg:
+        if r.get("kind") != "structure" or r.get("poly") is None or r.get("place") == "skybox":
+            continue
+        if z0 < r["z0"] - 0.6 or z1 > r["z1"] + 1.5 or z1 < r["z0"] - 0.6 or z0 > r["z1"] + 1.5:
+            continue
+        poly = r["poly"]
+        d_attach = poly.distance(mbox)
+        if d_attach > attach_tol_m:
+            continue
+        max_out = max(poly.distance(c_pt) for c_pt in corners)
+        if max_out > max_cantilever_m:
+            continue
+        key = (round(d_attach, 4), r["area"])
+        if best is None or key < best[0]:
+            best = (key, r)
+    return best[1] if best is not None else None
 
 
 def _dist_to_route(p, route):
