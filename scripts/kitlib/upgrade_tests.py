@@ -4313,6 +4313,127 @@ def test_u42_elevated_ground_and_broad_plaza_band() -> int:
     return bad[0]
 
 
+def test_u44_scenery_elev_cover_omitted_facade_and_sibling_ref() -> int:
+    """KIT-U44 (P-kit-scenery-elev-omitted-facade-ref-20261225):
+    1) _is_vertical_cover allows registered elevated ground with elev_rel >= near_h (3 m) while rejecting
+       flat ground and low platforms (< 3 m);
+    2) _registry_design skips grade=='省略' outlines so split parent footprints never trip sky<=12 N4;
+    3) _tiers auto-maps un-tiered grade=='外立面' structures by route distance (mid/far) while still
+       enforcing brushside/material caps and catching explicit wrong tier;
+    4) _ref_exists resolves scenery:<id> registered in sibling areas of the same level (and rejects unknown)."""
+    import numpy as np
+    import project
+    import scenery
+    import vdesign
+    import verify
+    from shapely.geometry import LineString
+
+    bad = [0]
+
+    # 1) _is_vertical_cover positive & anti-cheat
+    _expect(bad, "KIT-U44：_is_vertical_cover 放行高出基准 >=3m 的抬高大台阶，拒平地与 <3m 低台",
+            scenery._is_vertical_cover({"kind": "ground", "is_elevated": True, "elev_rel": 4.95}, 3.0)
+            and not scenery._is_vertical_cover({"kind": "ground", "is_elevated": True, "elev_rel": 2.1}, 3.0)
+            and not scenery._is_vertical_cover({"kind": "ground", "is_elevated": False, "elev_rel": 0.0}, 3.0)
+            and scenery._is_vertical_cover({"kind": "structure", "z0": 0.0, "z1": 12.0}, 3.0))
+
+    # 2) _registry_design skips grade=='省略' & records elev_rel
+    spec_u44 = {
+        "layout": {"origin_m": [0.0, 0.0]},
+        "structures": [],
+        "areas": [{
+            "id": "a1",
+            "data": {
+                "area": [[0, 0], [100, 0], [100, 100], [0, 100]],
+                "elev_m": 0.15,
+                "structures": [
+                    {"outline": "way/parent_omit", "name": "合并总框", "grade": "省略", "note": "已拆分子区",
+                     "footprint_m": [[0, 70], [40, 70], [40, 100], [0, 100]]},
+                    {"outline": "way/wing_mid", "name": "翼楼中景", "grade": "外立面", "height_m": 18.0,
+                     "footprint_m": [[0, 75], [20, 75], [20, 95], [0, 95]]},
+                    {"outline": "way/wing_explicit_bad", "name": "错标档位楼", "grade": "外立面", "tier": "near", "height_m": 18.0,
+                     "footprint_m": [[30, 75], [50, 75], [50, 95], [30, 95]]},
+                ],
+                "ground": [
+                    {"id": "g_base", "surface": "paving", "material": "custom/p", "elev_m": 0.15,
+                     "polys": [[[0, 0], [50, 0], [50, 50], [0, 50]]]},
+                    {"id": "g_high", "surface": "paving", "material": "custom/p", "elev_m": 5.10,
+                     "polys": [[[50, 0], [80, 0], [80, 50], [50, 50]]]},
+                ],
+            },
+        }],
+    }
+    reg_u44 = scenery.registry(vdesign.Design(spec_u44, []))
+    ids_u44 = {r["id"] for r in reg_u44}
+    r_high = next(r for r in reg_u44 if r["id"] == "ground:g_high")
+    _expect(bad, "KIT-U44：_registry_design 跳过 grade=='省略' 合并轮廓并准确记录高台 elev_rel",
+            "structure:way/parent_omit" not in ids_u44
+            and "structure:way/wing_mid" in ids_u44
+            and abs(r_high["elev_rel"] - 4.95) < 0.01, (ids_u44, r_high.get("elev_rel")))
+
+    # 3) _tiers auto-maps un-tiered grade=='外立面' at 75 m to mid (PASS with 25 faces),
+    #    while catching explicit wrong tier ('near' at 75 m)
+    U_s = scenery.U
+    kinds, fids, mats, ctrs, nzs, los, his = [], [], [], [], [], [], []
+    for i in range(25):
+        kinds.append("face"); fids.append(i); mats.append("custom/wall")
+        pt = np.array([10.0 * U_s, 85.0 * U_s, (2.0 + i * 0.6) * U_s])
+        ctrs.append(pt); nzs.append(0.0)
+        los.append(np.array([0.0, 75.0 * U_s, 0.0])); his.append(np.array([20.0 * U_s, 95.0 * U_s, 18.0 * U_s]))
+    tris_t = type("TrisU44", (), {
+        "n": len(kinds), "kind": kinds, "fid": np.array(fids), "mat": mats,
+        "ctr": np.array(ctrs), "nz": np.array(nzs), "lo": np.array(los), "hi": np.array(his),
+    })()
+    dec_t = {
+        "scene_depth_bands_m": [25, 60, 120],
+        "near_object_brushsides_max": 260,
+        "mid_object_brushsides_max": 120,
+        "far_object_brushsides_max": 12,
+        "object_materials_max": {"near": 12, "mid": 6, "far": 4},
+        "scene_size_tol": 0.25,
+        "scene_footprint_tol": 0.30,
+        "far_group_brushsides_max": [100, 240],
+    }
+    rep_t = verify.Report()
+    scenery._tiers(None, rep_t, tris_t, reg_u44, LineString([(0, 0), (100, 0)]), dec_t)
+    n4_t = [f["what"] for f in rep_t.findings if f["check"] == "N4"]
+    _expect(bad, "KIT-U44：未显式写 tier 的外立面按距自动定档 mid 通过（25 面 <= 120），显式写错 tier='near' 仍报 N4",
+            not any("way/wing_mid" in m for m in n4_t)
+            and any("way/wing_explicit_bad" in m and "应当是 mid" in m for m in n4_t), n4_t)
+
+    # 4) _ref_exists resolves sibling area scenery:<id> within same level, rejects unknown
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u44_"))
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        (tmp / "PROJECT.md").write_text("# u44\n", encoding="utf-8")
+        adir = tmp / "design" / "detail" / "L05" / "areas"
+        adir.mkdir(parents=True)
+        (adir / "a-north.json").write_text(json.dumps({
+            "id": "a-north", "level": 5,
+            "scenery": [{"id": "sc_shared_forest", "type": "tree_line"}],
+        }, ensure_ascii=False), encoding="utf-8")
+        cur_spec = {"id": "b-bridge", "level": 5, "scenery": [{"id": "sc_local_bush"}], "structures": [], "ground": []}
+        (adir / "b-bridge.json").write_text(json.dumps(cur_spec, ensure_ascii=False), encoding="utf-8")
+        os.environ["KIT_PROJECT"] = str(tmp)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        _expect(bad, "KIT-U44：_ref_exists 允许 views.sees 引用同关兄弟开放区 scenery:<id>，且仍拦截不存在的引用",
+                scenery._ref_exists(cur_spec, "scenery:sc_local_bush")
+                and scenery._ref_exists(cur_spec, "scenery:sc_shared_forest")
+                and not scenery._ref_exists(cur_spec, "scenery:sc_nonexistent"))
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -4329,4 +4450,5 @@ def run() -> int:
             + test_u35_shallow_pose_waived_plan_and_feature_boundary() + test_u36_accept_morphemes_rubric_and_oob_gates()
             + test_u37_area_omitted_and_compressed_outdoor_saferoom() + test_u38_footprint_shift_and_n4_ground_skybox()
             + test_u39_blind_feature_text_boundaries() + test_u40_ident_area_structure_shift()
-            + test_u41_owner_strict_water_samples_and_band_rings() + test_u42_elevated_ground_and_broad_plaza_band())
+            + test_u41_owner_strict_water_samples_and_band_rings() + test_u42_elevated_ground_and_broad_plaza_band()
+            + test_u44_scenery_elev_cover_omitted_facade_and_sibling_ref())

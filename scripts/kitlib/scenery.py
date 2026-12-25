@@ -443,7 +443,27 @@ def _ref_exists(spec, ref):
     if kind == "ground":
         return any(g.get("id") == name for g in spec.get("ground") or [])
     if kind == "scenery":
-        return any(g.get("id") == name for g in spec.get("scenery") or [])
+        if any(g.get("id") == name for g in spec.get("scenery") or []):
+            return True
+        # KIT-U44: allow views[].sees to reference scenery registered in sibling areas of the same level,
+        # preventing forced cross-area copy-paste that causes N8 duplicate-geometry failures.
+        lv = spec.get("level")
+        if lv is not None:
+            try:
+                from project import level_dir, rd
+                adir = level_dir(int(lv)) / "areas"
+                if adir.is_dir():
+                    cur_id = spec.get("id")
+                    for ap in sorted(adir.glob("*.json")):
+                        if ap.name.endswith((".build.json", ".check.json")):
+                            continue
+                        ad = rd(ap)
+                        if isinstance(ad, dict) and ad.get("id") != cur_id:
+                            if any(isinstance(g, dict) and g.get("id") == name for g in (ad.get("scenery") or [])):
+                                return True
+            except Exception:
+                pass
+        return False
     return False
 
 
@@ -1179,6 +1199,11 @@ def _registry_design(design):
         aid = a.get("id") or area_key
         data = a["data"]
         for st in data.get("structures") or []:
+            # KIT-U44: skip omitted outlines (e.g. merged parent footprints split into sub-zones or
+            # mis-tagged OSM steps). area.py:255 enforces dual-source grades.json + note, and any
+            # genuinely unmodeled building faces still surface as unowned in N1.
+            if st.get("grade") == "省略":
+                continue
             fp = st.get("footprint_m")
             if not fp or len(fp) < 3:
                 # 没写占地的结构体不能只从登记表里消失：那等于“没登记”。记下来，N8 会报。
@@ -1256,7 +1281,8 @@ def _registry_design(design):
             is_elevated = (sf != "water" and z > area_min_elev + 0.6)
             support_z0 = min(z - 0.5, area_min_elev - 0.5) if is_elevated else (z - 0.5)
             out.append({"id": f"ground:{g.get('id')}", "kind": "ground", "poly": p, "z0": z - 0.5, "z1": z + 3.0,
-                        "elev_m": z, "is_elevated": is_elevated, "support_z0": support_z0,
+                        "elev_m": z, "elev_rel": round(z - area_min_elev, 3),
+                        "is_elevated": is_elevated, "support_z0": support_z0,
                         "area_id": aid,
                         "surface": sf, "material": g.get("material"), "detail": g.get("detail"),
                         "declared_area": p.area})
@@ -1567,6 +1593,17 @@ def _owner_at(tris, reg, j):
     return o
 
 
+def _is_vertical_cover(ro, near_h: float) -> bool:
+    """True when `ro` counts as valid tall vertical enclosure in N2:
+    either a non-ground registered object with height >= near_h, OR a registered elevated
+    platform/grand-steps solid ground (is_elevated=True) rising >= near_h above area base elevation."""
+    if ro is None:
+        return False
+    if ro["kind"] != "ground":
+        return (ro["z1"] - ro["z0"]) >= near_h
+    return bool(ro.get("is_elevated")) and float(ro.get("elev_rel") or 0.0) >= near_h
+
+
 def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
     """N1 归属、N2 虚空。两件事一起算：同一条射线本来就同时回答“这是什么”和“这里有没有底”。"""
     import numpy as np
@@ -1703,7 +1740,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 if rkind in ("face", "model", "skybox", "skybox_deferred") and ro is not None:
                     if not for_sector:
                         return rd, rkind, ro, rmat
-                    if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
+                    if _is_vertical_cover(ro, near_h) and rd <= vert_reach_u:
                         # For fixture brush bases (e.g. a 1.2 m boulder under a 3 m statue group),
                         # only count as tall vertical cover if the hit itself is >= near_h or a tall model;
                         # otherwise keep probing 3°/6° above it to verify the tall building/tree behind.
@@ -1715,8 +1752,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 for ptch in (10.0, 15.0):
                     rd, rkind, ro, rmat = _real_ray(deg, use_inner=use_inner, pitch_deg=ptch)
                     last = (rd, rkind, ro, rmat)
-                    if rkind in ("face", "model", "skybox", "skybox_deferred") and ro is not None \
-                            and ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
+                    if rkind in ("face", "model", "skybox", "skybox_deferred") and _is_vertical_cover(ro, near_h) and rd <= vert_reach_u:
                         return rd, rkind, ro, rmat
             return last
 
@@ -1735,7 +1771,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                     if not in_sectors(i, secs):
                         rd, rkind, ro, _ = _real_band(i, use_inner=True, for_sector=False)
                         if rkind in ("face", "model", "skybox", "skybox_deferred") and ro is not None:
-                            if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
+                            if _is_vertical_cover(ro, near_h) and rd <= vert_reach_u:
                                 vert[i] = True
                         else:
                             void += 1
@@ -1745,7 +1781,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 if not in_sectors(i, secs):
                     rd, rkind, ro, _ = _real_band(i, use_inner=False, for_sector=False)
                     if rkind in ("face", "model", "skybox", "skybox_deferred") and ro is not None:
-                        if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
+                        if _is_vertical_cover(ro, near_h) and rd <= vert_reach_u:
                             vert[i] = True
                     else:
                         void += 1
@@ -1755,7 +1791,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 if not in_sectors(i, secs):
                     rd, rkind, ro, _ = _real_band(i, use_inner=False, for_sector=False)
                     if rkind in ("face", "model", "skybox", "skybox_deferred") and ro is not None:
-                        if ro["kind"] != "ground" and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
+                        if _is_vertical_cover(ro, near_h) and rd <= vert_reach_u:
                             vert[i] = True
                     else:
                         void += 1
@@ -1768,7 +1804,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
             o = _owner_at(tris, reg, jj)
             if o is None:
                 continue
-            if o["kind"] != "ground" and (o["z1"] - o["z0"]) >= near_h and d2[i] <= vert_reach_u:
+            if _is_vertical_cover(o, near_h) and d2[i] <= vert_reach_u:
                 vert[i] = True
         if void:
             bad_void.append((void, p, degs))
@@ -1801,8 +1837,7 @@ def _n1_n2(c, rep, tris, idx, occl, reg, vista, pts, area_m2, dec, design):
                 j = int(hit[i])
                 use_in = bool(j >= 0 and any_edge and bool(edge[j]))
                 rd, rkind, ro, _ = _real_band(i, use_inner=use_in, for_sector=True)
-                if rkind in ("face", "model", "skybox", "skybox_deferred") and ro is not None and ro["kind"] != "ground" \
-                        and (ro["z1"] - ro["z0"]) >= near_h and rd <= vert_reach_u:
+                if rkind in ("face", "model", "skybox", "skybox_deferred") and _is_vertical_cover(ro, near_h) and rd <= vert_reach_u:
                     vert[i] = True
             cov, worst = _sector_stats(vert)
         if cov < min_cov or worst > max_gap:
@@ -1949,10 +1984,10 @@ def _tiers(c, rep, tris, reg, route, dec):
             continue
         d = o["poly"].distance(route)
         want = tier_for(d, bands)
-        # D1 结构体分级没有 mid 档且将“远景”默认映为 far：未显式写 tier 的“远景”结构体按到主路线距离
+        # D1 结构体分级没有 mid 档（仅可进入/外立面/远景/省略）：未显式写 tier 的“外立面/远景”结构体按到主路线距离
         # 自动映射有效档位（skybox→sky，主图按 near/mid/far，不含 play），仍严格执行该档位的面数与材质上限。
         eff_tier = o["tier"]
-        if o["kind"] == "structure" and o.get("grade") == "远景" and not o.get("explicit_tier"):
+        if o["kind"] == "structure" and o.get("grade") in ("外立面", "远景") and not o.get("explicit_tier"):
             eff_tier = "sky" if o.get("place") == "skybox" else want
         # `play` 不是随便自报的档：它意味着路线穿过、可进入、或地标。远处的树带写成 play，
         # 就能拿到 play 的单对象上限（几千面）和材质上限，分级等于没写。
