@@ -521,20 +521,41 @@ def check_compile(c, md, log, design=None):
     return runs
 
 
+_DYNAMIC_REF_KEYS = (
+    "glow", "hint_target", "attach1", "attach2", "sourceentityname", "applyentity",
+    "measuretarget", "measurereference", "targetreference", "target", "target_entity",
+    *(f"template{i:02d}" for i in range(1, 17)),
+)
+
+
 def _check_static_prop_dynamic_misuse(c, md):
     """C4：拦截纯静态装饰错用 prop_dynamic / prop_dynamic_override 占用 2048 运行时实体。
 
-    完整豁免：有 I/O 引用（含通配符）、自身有输出、带 parentname 或被作为父级、有非 idle 动画、发光、
-    初始禁用、特效渲染模式、挂 vscripts，以及原版 NOT_static_ok 模型（防与 C5 死锁）。
+    完整豁免：有 I/O 引用（含通配符）、被其他实体的引擎动态引用键（glow / hint_target / point_script_use_target.model /
+    template01..16 等）指向、自身有输出、带 parentname 或被作为父级、有非 idle 动画、发光、初始禁用、特效渲染模式、
+    挂 vscripts，以及原版 NOT_static_ok 模型（防与 C5 死锁）。
     自制打包模型若仅因 QC 漏写 $staticprop 而用 prop_dynamic_override，不予豁免。
     """
     rep, ct = c.rep, md.content
     io_targets = set()
-    parent_names = set()
+    ref_names = set()
     for e in md.ents:
+        cls_e = (e["classname"] or "").lower()
+        self_tn = (e["targetname"] or "").strip().lower()
         pn = (e["parentname"] or "").strip().lower()
-        if pn:
-            parent_names.add(pn)
+        if pn and pn != self_tn:
+            ref_names.add(pn)
+        for rk in _DYNAMIC_REF_KEYS:
+            rv = (e[rk] or "").strip().lower()
+            if rv and rv != self_tn and rv != "*":
+                if "*" in rv or "?" in rv:
+                    io_targets.add(rv)
+                else:
+                    ref_names.add(rv)
+        if cls_e == "point_script_use_target":
+            rv = (e["model"] or "").strip().lower()
+            if rv and rv != self_tn and rv != "*":
+                ref_names.add(rv)
         for o in e.outputs:
             tgt = (getattr(o, "target", "") or "").strip().lower()
             if tgt:
@@ -550,7 +571,7 @@ def _check_static_prop_dynamic_misuse(c, md):
         if e.outputs:
             continue
         tn = (e["targetname"] or "").strip().lower()
-        if tn and (tn in parent_names or any(fnmatch.fnmatchcase(tn, pat) for pat in io_targets)):
+        if tn and (tn in ref_names or any(fnmatch.fnmatchcase(tn, pat) for pat in io_targets)):
             continue
         if (e["parentname"] or "").strip():
             continue

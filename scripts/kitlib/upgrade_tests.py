@@ -4852,14 +4852,23 @@ def test_u45_engine_budget_gates() -> int:
         _FakeEnt({"classname": "prop_dynamic", "defaultanim": "spin", "model": "models/vanilla/static_crate.mdl", "origin": "60 0 0"}),
         # Should PASS: has glowstate
         _FakeEnt({"classname": "prop_dynamic", "glowstate": "3", "model": "models/vanilla/static_crate.mdl", "origin": "70 0 0"}),
+        # KIT-U49 Should PASS: referenced by func_button.glow
+        _FakeEnt({"classname": "func_button", "targetname": "btn_lift", "glow": "lift_btn_panel", "origin": "80 0 0"}),
+        _FakeEnt({"classname": "prop_dynamic", "targetname": "lift_btn_panel", "model": "models/vanilla/static_crate.mdl", "origin": "80 0 0"}),
+        # KIT-U49 Should PASS: referenced by point_script_use_target.model
+        _FakeEnt({"classname": "point_script_use_target", "targetname": "use_t", "model": "script_use_prop", "origin": "90 0 0"}),
+        _FakeEnt({"classname": "prop_dynamic", "targetname": "script_use_prop", "model": "models/vanilla/static_crate.mdl", "origin": "90 0 0"}),
+        # KIT-U49 Should FAIL: orphan targetname (and self-glow spoofing) MUST NOT be exempted
+        _FakeEnt({"classname": "prop_dynamic", "targetname": "orphan_named_prop", "glow": "orphan_named_prop",
+                  "model": "models/vanilla/static_crate.mdl", "origin": "100 0 0"}),
     ]
     md_c4 = type("MdC4", (), {"content": _FakeContent(zf_c4, pak_c4, mm_c4), "ents": ents_c4})()
     c_c4 = _mk_ctx()
     verify._check_static_prop_dynamic_misuse(c_c4, md_c4)
     c4_fails = [f["what"] for f in c_c4.rep.findings if f["check"] == "C4" and f["severity"] == "FAIL"]
-    _expect(bad, "KIT-U45 C4：拦截原版 static_ok 与自制缺 $staticprop 的纯静态 prop_dynamic，严格豁免 I/O/parent/动画/发光/原版 NOT_static_ok",
+    _expect(bad, "KIT-U45/U49 C4：拦截纯静态与孤立 targetname 的 prop_dynamic，严格豁免 I/O/glow/script_use_target/parent/动画/发光/原版 NOT_static_ok",
             len(c4_fails) == 2
-            and any("static_crate.mdl" in w and "共 1 个" in w for w in c4_fails)
+            and any("static_crate.mdl" in w and "共 2 个" in w for w in c4_fails)
             and any("fence.mdl" in w and "缺 $staticprop" in w for w in c4_fails),
             str(c4_fails))
 
