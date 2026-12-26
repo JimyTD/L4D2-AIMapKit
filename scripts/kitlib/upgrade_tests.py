@@ -6367,6 +6367,151 @@ def test_u60_ident_copy_paste_guard() -> int:
     return bad[0]
 
 
+def test_u63_blind_integrity_dag_memo() -> int:
+    """KIT-U63: `_verify_round_raw_integrity` shares a per-call `_memo` across the DAG so multi-round
+    incremental reuse runs in O(V+E) instead of O(2^N), while never caching cycles/failures or stale disk state."""
+    import blind
+    import project
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u63_"))
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        (tmp / "standards").mkdir(parents=True, exist_ok=True)
+        (tmp / "standards" / "decisions.json").write_text(json.dumps({"items": []}), encoding="utf-8")
+        (tmp / "sources").mkdir(parents=True, exist_ok=True)
+        (tmp / "sources" / "index.json").write_text("[]", encoding="utf-8")
+        os.environ["KIT_PROJECT"] = str(tmp)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+
+        design = {"rooms": [{"key": "A/space/1/r0", "type": "大厅"}]}
+        fake_room = {"ok": True, "reasons": [], "use_ok": True, "form_ok": True, "view_ok": True}
+        orig_layout = blind.layout
+        orig_judge = blind.judge
+        orig_proj = blind.review_projection
+        orig_room_ok = blind.room_ok
+        orig_sha = blind._sha
+
+        judge_calls = []
+        sha_calls = []
+
+        def _fake_layout(_design, seed, schema=None, image_for=None, projection=None):
+            return {"groups": [{"group": "g0", "key": "A/space/1/r0", "image": "r0.png"}]}
+
+        def _fake_judge(_design, seed, answers, layout_data=None, projection=None, req_keys=None):
+            judge_calls.append(seed)
+            return {"A/space/1/r0": dict(fake_room)}, []
+
+        def _counting_sha(p: Path) -> str:
+            sha_calls.append(p.name)
+            return orig_sha(p)
+
+        def _write_round(name: str, seed: int, reused_from: list[str] | None = None, payload: bytes | None = None):
+            rd_dir = blind.round_dir(1, name)
+            img_dir = rd_dir / "handed" / "img"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            img_p = img_dir / "r0.png"
+            raw = payload if payload is not None else f"img-{name}".encode("utf-8")
+            img_p.write_bytes(raw)
+            reused_rooms = {}
+            reused_files = {}
+            if reused_from:
+                # Put every ancestor into reused_rooms via synthetic keys to create a dense cross-reuse DAG
+                for idx, src in enumerate(reused_from):
+                    reused_rooms[f"A/space/1/r0" if idx == 0 else f"A/space/1/r_dep_{idx}"] = {
+                        "from_round": src,
+                        "entry_png": "handed/img/r0.png",
+                    }
+            pl = {
+                "schema": blind.SCHEMA_PLAN,
+                "seed": seed,
+                "visual_sha": f"vis-{name}",
+                "design_sha": "d0",
+                "handed": {"img/r0.png": orig_sha(img_p)},
+                "reused_files": reused_files,
+                "waived_files": {},
+                "reused_rooms": reused_rooms,
+                "waived_rooms": {},
+                "shots": {"A/space/1/r0": {"pose": {"pos": [0, 0, 64], "yaw": 0, "pitch": 0, "fov": 90}, "text_rays": 0}},
+            }
+            (rd_dir / "plan.json").write_text(json.dumps(pl, ensure_ascii=False), encoding="utf-8")
+            (rd_dir / "handed" / "answers.json").write_text(json.dumps({"round": name, "groups": [{"group": "g0"}]}), encoding="utf-8")
+            return img_p
+
+        def _fake_layout_dag(_design, seed, schema=None, image_for=None, projection=None):
+            groups = [{"group": "g0", "key": "A/space/1/r0", "image": "r0.png"}]
+            for idx in range(1, 13):
+                groups.append({"group": f"gd{idx}", "key": f"A/space/1/r_dep_{idx}", "image": "r0.png"})
+            return {"groups": groups}
+
+        def _fake_judge_dag(_design, seed, answers, layout_data=None, projection=None, req_keys=None):
+            judge_calls.append(seed)
+            return {g["key"]: dict(fake_room) for g in (layout_data or {}).get("groups", []) if g.get("key")}, []
+
+        blind.layout = _fake_layout_dag
+        blind.judge = _fake_judge_dag
+        blind.review_projection = lambda _d: {}
+        blind.room_ok = lambda r: bool(r.get("ok", True))
+        blind._sha = _counting_sha
+        try:
+            # 1. Positive: 12-layer cross-reuse DAG (2^11 = 2048 unmemoized calls -> exactly 12 unique evaluations)
+            img_paths = {}
+            img_paths["r0"] = _write_round("r0", seed=100, reused_from=None)
+            for i in range(1, 12):
+                # Each round references ALL previous rounds (exact worst-case pattern seen in L02 G6/G7)
+                img_paths[f"r{i}"] = _write_round(f"r{i}", seed=100 + i, reused_from=[f"r{j}" for j in range(i)])
+
+            judge_calls.clear()
+            sha_calls.clear()
+            info = blind._verify_round_raw_integrity(1, "r11", design)
+            _expect(bad, "KIT-U63 正例：12 层交叉复用 DAG 共享 memo 仅校验每个唯一轮 1 次（12 次而非 2048 次）",
+                    info is not None and len(sha_calls) == 12 and len(judge_calls) == 12 and len(set(judge_calls)) == 12,
+                    f"info_ok={info is not None} sha_calls={len(sha_calls)} judge_calls={judge_calls}")
+
+            # 2. Negative: cycle A -> B -> C -> B and top-level R -> A -> R MUST still return None
+            _write_round("cyc_c", seed=203, reused_from=["cyc_b"])
+            _write_round("cyc_b", seed=202, reused_from=["cyc_c"])
+            _write_round("cyc_a", seed=201, reused_from=["cyc_b"])
+            res_cyc1 = blind._verify_round_raw_integrity(1, "cyc_a", design)
+            _write_round("cyc_top", seed=204, reused_from=["cyc_a2"])
+            _write_round("cyc_a2", seed=205, reused_from=["cyc_top"])
+            res_cyc2 = blind._verify_round_raw_integrity(1, "cyc_top", design, {"cyc_top"})
+            _expect(bad, "KIT-U63 反例（环路拦截）：A->B->C->B 与 R->A->R 环路严格返回 None 且不写入 memo",
+                    res_cyc1 is None and res_cyc2 is None,
+                    f"cyc1={res_cyc1} cyc2={res_cyc2}")
+
+            # Also verify memo pre-populated with a cycle node cannot bypass `seen` check
+            fake_memo = {"cyc_top": {"round": "cyc_top", "rooms": {}}}
+            res_seen_first = blind._verify_round_raw_integrity(1, "cyc_top", design, {"cyc_top"}, fake_memo)
+            _expect(bad, "KIT-U63 反例（seen 优先于 memo）：环路检测绝不被 memo 绕过",
+                    res_seen_first is None, f"res={res_seen_first}")
+
+            # 3. Negative: tampering leaf round file invalidates entire DAG verification
+            img_paths["r0"].write_bytes(b"TAMPERED-LEAF-BYTES")
+            res_tampered = blind._verify_round_raw_integrity(1, "r11", design)
+            _expect(bad, "KIT-U63 反例（底层篡改与无跨调用陈旧缓存）：r0 被改后重新校验立即返回 None",
+                    res_tampered is None, f"res={res_tampered}")
+        finally:
+            blind.layout = orig_layout
+            blind.judge = orig_judge
+            blind.review_projection = orig_proj
+            blind.room_ok = orig_room_ok
+            blind._sha = orig_sha
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -6401,4 +6546,5 @@ def run() -> int:
             + test_u58_n6_grass_vs_planting_canopy()
             + test_u59_tris_nz_winding_and_area_weighting()
             + test_u60_ident_copy_paste_guard()
-            + test_u61_blind_plan_atomic_dir())
+            + test_u61_blind_plan_atomic_dir()
+            + test_u63_blind_integrity_dag_memo())

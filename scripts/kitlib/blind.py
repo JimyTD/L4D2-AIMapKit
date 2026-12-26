@@ -727,7 +727,7 @@ def _group_entry_path(round_out: Path, pl: dict, lay_group: dict) -> Path:
     return round_out / "handed" / "img" / lay_group["image"]
 
 
-def _verify_round_raw_integrity(level: int, round_name: str, design, _seen=None) -> dict | None:
+def _verify_round_raw_integrity(level: int, round_name: str, design, _seen=None, _memo=None) -> dict | None:
     """Verify an earlier collected round's raw files, canary, and per-room judge results without requiring
     current map `visual_sha` match (used for per-room incremental reuse in KIT-U29).
 
@@ -736,6 +736,9 @@ def _verify_round_raw_integrity(level: int, round_name: str, design, _seen=None)
     seen = set() if _seen is None else set(_seen)
     if round_name in seen:
         return None
+    memo = {} if _memo is None else _memo
+    if round_name in memo:
+        return memo[round_name]
     seen.add(round_name)
     out = round_dir(level, round_name)
     plan_p, handed = out / "plan.json", out / "handed"
@@ -811,7 +814,7 @@ def _verify_round_raw_integrity(level: int, round_name: str, design, _seen=None)
         if not src_rnd:
             return None
         if src_rnd not in cache_prev:
-            cache_prev[src_rnd] = _verify_round_raw_integrity(level, src_rnd, design, seen)
+            cache_prev[src_rnd] = _verify_round_raw_integrity(level, src_rnd, design, seen, memo)
         src_info = cache_prev[src_rnd]
         if src_info is None or k not in src_info["rooms"]:
             return None
@@ -826,7 +829,7 @@ def _verify_round_raw_integrity(level: int, round_name: str, design, _seen=None)
         if not src_rnd:
             return None
         if src_rnd not in cache_prev:
-            cache_prev[src_rnd] = _verify_round_raw_integrity(level, src_rnd, design, seen)
+            cache_prev[src_rnd] = _verify_round_raw_integrity(level, src_rnd, design, seen, memo)
         src_info = cache_prev[src_rnd]
         if src_info is None or k not in src_info["rooms"]:
             return None
@@ -862,7 +865,9 @@ def _verify_round_raw_integrity(level: int, round_name: str, design, _seen=None)
             "raw_answer": raw_by_key.get(k),
             "feature_views": _room_feature_views(fviews, k),
         }
-    return {"round": round_name, "visual_sha": pl.get("visual_sha"), "design_sha": pl.get("design_sha"), "rooms": out_rooms}
+    result = {"round": round_name, "visual_sha": pl.get("visual_sha"), "design_sha": pl.get("design_sha"), "rooms": out_rooms}
+    memo[round_name] = result
+    return result
 
 
 def _load_previous_round_info(level: int, design) -> dict | None:
@@ -1435,13 +1440,14 @@ def evaluate(level: int, round_name: str, design, visual, md=None) -> dict:
         elif answers.get("groups"):
             problems.append("本轮无待审房间但 answers.json 非空")
         src_cache = {}
+        eval_memo = {}
         for rk, rec in sorted(reused_map.items()):
             src_rnd = rec.get("from_round")
             if not src_rnd or src_rnd == round_name:
                 problems.append(f"复用房间 {rk} 缺少合法来源轮次 from_round")
                 continue
             if src_rnd not in src_cache:
-                src_cache[src_rnd] = _verify_round_raw_integrity(level, src_rnd, design, {round_name})
+                src_cache[src_rnd] = _verify_round_raw_integrity(level, src_rnd, design, {round_name}, eval_memo)
             sinfo = src_cache[src_rnd]
             if sinfo is None or rk not in sinfo["rooms"]:
                 problems.append(f"复用房间 {rk} 的来源轮次 {src_rnd} 校验失败或不存在")
@@ -1480,7 +1486,7 @@ def evaluate(level: int, round_name: str, design, visual, md=None) -> dict:
                 problems.append(f"豁免房间 {wk} 缺少合法来源轮次 from_round")
                 continue
             if src_rnd not in src_cache:
-                src_cache[src_rnd] = _verify_round_raw_integrity(level, src_rnd, design, {round_name})
+                src_cache[src_rnd] = _verify_round_raw_integrity(level, src_rnd, design, {round_name}, eval_memo)
             sinfo = src_cache[src_rnd]
             if sinfo is None or wk not in sinfo["rooms"]:
                 problems.append(f"豁免房间 {wk} 的来源轮次 {src_rnd} 校验失败或不存在")
