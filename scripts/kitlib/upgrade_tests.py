@@ -5847,6 +5847,102 @@ def test_u57_n6_ground_top_material_band() -> int:
     return bad[0]
 
 
+def test_u59_tris_nz_winding_and_area_weighting() -> int:
+    """KIT-U59: Tris.nz 真实朝外法线（md.faces + md.displacements）与 N6 地面顶面材质 3D 面积加权。"""
+    import numpy as np
+    import scenery, selftest, verify, vmap, vsamples
+    from shapely.geometry import Polygon
+
+    bad = [0]
+    U = scenery.U
+    dec = {"ground_material_mismatch_max": 0.2}
+
+    # 1. Pure-geometry area weighting: 10 tiny wrong slivers (0.1% area, 83% count) MUST pass; 30% wrong area MUST fail
+    def _make_tris(quads):
+        verts, mats, kinds = [], [], []
+        for x0, y0, x1, y1, zm, mat in quads:
+            p0 = [x0 * U, y0 * U, zm * U]
+            p1 = [x1 * U, y0 * U, zm * U]
+            p2 = [x1 * U, y1 * U, zm * U]
+            p3 = [x0 * U, y1 * U, zm * U]
+            verts.append([p0, p1, p2])
+            verts.append([p0, p2, p3])
+            mats.extend([mat, mat])
+            kinds.extend(["face", "face"])
+        V = np.asarray(verts, float)
+        t = type("_FakeTris", (), {})()
+        t.V, t.mat, t.kind, t.n = V, mats, kinds, len(V)
+        t.nz = np.ones(t.n, float)
+        t.ctr = V.mean(1)
+        t.lo = V.min(1)
+        t.hi = V.max(1)
+        return t
+
+    p_ok = Polygon([(0, 0), (10, 0), (10, 10), (0, 10)])
+    p_bad = Polygon([(20, 0), (30, 0), (30, 10), (20, 10)])
+    reg_geom = [
+        {"id": "ground:G_sliver", "kind": "ground", "area_id": "a1", "poly": p_ok, "pb": p_ok.buffer(0.6),
+         "area": p_ok.area, "z0": -0.5, "z1": 3.0, "elev_lo_m": 0.0, "elev_m": 0.0, "surface": "paved", "material": "m/road"},
+        {"id": "ground:G_wrong", "kind": "ground", "area_id": "a2", "poly": p_bad, "pb": p_bad.buffer(0.6),
+         "area": p_bad.area, "z0": -0.5, "z1": 3.0, "elev_lo_m": 0.0, "elev_m": 0.0, "surface": "paved", "material": "m/road"},
+    ]
+    sliver_quads = [(0.0, 0.0, 10.0, 10.0, 0.0, "m/road")]
+    for k in range(5):  # 5 tiny 0.1x0.1 m wrong quads = 10 triangles (83% count) but 0.05/100.05 m2 (0.05% area)
+        sliver_quads.append((0.1 + k * 0.2, 0.1, 0.2 + k * 0.2, 0.2, 0.0, "m/soil"))
+    sliver_quads.append((20.0, 0.0, 27.0, 10.0, 0.0, "m/road"))   # 70 m2 ok
+    sliver_quads.append((27.0, 0.0, 30.0, 10.0, 0.0, "m/soil"))   # 30 m2 wrong (30% > 20%)
+    rep_area = verify.Report()
+    scenery._check_ground_top_materials(rep_area, "N6", _make_tris(sliver_quads), reg_geom, dec)
+    bad_g = [f.get("ground") for f in rep_area.findings]
+    _expect(bad, "KIT-U59 面积加权：微碎错三角(0.05%面积/83%个数)不误报，真刷错30%面积仍硬拦",
+            bad_g == ["a2/ground:G_wrong"], str(bad_g))
+
+    # 2. Real vbsp.exe BSP end-to-end verification (both md.faces and md.displacements outward normals)
+    g = selftest.game_dir()
+    if not g or not (Path(g) / "bin" / "vbsp.exe").exists():
+        print("NOTE KIT-U59：本机无 vbsp，跳过真实 BSP 测例")
+        return bad[0]
+    tmp, proj = selftest.fresh()
+    try:
+        selftest.chain(proj)
+        bsp = vsamples.build(proj, "disp_walk_ok", None, Path(g) / "bin" / "vbsp.exe", Path(g))
+        md = vmap.MapData(bsp)
+        tris = scenery.Tris(md)
+        face_mask = np.array([k == "face" and isinstance(fid, int) for k, fid in zip(tris.kind, tris.fid)], bool)
+        disp_mask = np.array([k == "face" and isinstance(fid, tuple) and fid[0] == "disp" for k, fid in zip(tris.kind, tris.fid)], bool)
+        # Brush top faces (z ≈ 0) must have nz > +0.99; interior ceiling/underside faces (z ≈ 112u) must have nz < -0.99
+        top_brush_nz = tris.nz[face_mask & (np.abs(tris.ctr[:, 2]) < 1.0) & (np.abs(tris.nz) > 0.9)]
+        ceil_brush_nz = tris.nz[face_mask & (np.abs(tris.ctr[:, 2] - 112.0) < 1.0) & (np.abs(tris.nz) > 0.9)]
+        disp_nz = tris.nz[disp_mask]
+        _expect(bad, "KIT-U59 真实 BSP：普通笔刷顶面 nz > +0.99 且顶棚/底面 nz < -0.99（不再整表反号）",
+                bool(top_brush_nz.size) and bool(np.all(top_brush_nz > 0.99))
+                and bool(ceil_brush_nz.size) and bool(np.all(ceil_brush_nz < -0.99)),
+                f"top={top_brush_nz[:4]} ceil={ceil_brush_nz[:4]}")
+        _expect(bad, "KIT-U59 真实 BSP：displacement 位移地形三角 100% 朝上（nz > 0.5）",
+                bool(disp_nz.size) and bool(np.all(disp_nz > 0.5)),
+                f"n={disp_nz.size} min={float(disp_nz.min()) if disp_nz.size else None}")
+        # Pick actual ground material at z=0 brush top to verify N6 pass & fail end-to-end on real BSP
+        top_idx = np.flatnonzero(face_mask & (tris.nz > 0.99) & (np.abs(tris.ctr[:, 2]) < 1.0))
+        j0 = int(top_idx[0])
+        cx, cy = float(tris.ctr[j0, 0] / U), float(tris.ctr[j0, 1] / U)
+        real_mat = str(tris.mat[j0]).lower()
+        patch_p = Polygon([(cx - 1.0, cy - 1.0), (cx + 1.0, cy - 1.0), (cx + 1.0, cy + 1.0), (cx - 1.0, cy + 1.0)])
+        reg_ok = [{"id": "ground:G_real", "kind": "ground", "area_id": "yard", "poly": patch_p, "pb": patch_p.buffer(0.6),
+                   "area": patch_p.area, "z0": -0.5, "z1": 3.0, "elev_lo_m": 0.0, "elev_m": 0.0,
+                   "surface": "paved", "material": real_mat}]
+        reg_ng = [{**reg_ok[0], "material": "concrete/definitely_wrong_mat"}]
+        rep_ok = verify.Report()
+        rep_ng = verify.Report()
+        scenery._check_ground_top_materials(rep_ok, "N6", tris, reg_ok, dec)
+        scenery._check_ground_top_materials(rep_ng, "N6", tris, reg_ng, dec)
+        _expect(bad, "KIT-U59 真实 BSP 端到端：正确顶面材质通过 N6、错材质硬拦 N6",
+                len(rep_ok.findings) == 0 and [f.get("ground") for f in rep_ng.findings] == ["yard/ground:G_real"],
+                f"ok={rep_ok.findings} ng={rep_ng.findings}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -5877,4 +5973,5 @@ def run() -> int:
             + test_u54_mega_plaza_bands()
             + test_u55_n4_declared_h_with_roofboxes()
             + test_u56_open_shallow_water_bands()
-            + test_u57_n6_ground_top_material_band())
+            + test_u57_n6_ground_top_material_band()
+            + test_u59_tris_nz_winding_and_area_weighting())

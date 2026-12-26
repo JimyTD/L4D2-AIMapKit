@@ -743,12 +743,15 @@ class Tris:
         except (AttributeError, KeyError, TypeError, ValueError):
             sky_cam_o, sky_cam_scale = None, 0.0
         sb_chunks, sb_owns = [], []
+        nz_chunks = []
         for f, pts, _nout, ti in md.faces():
             if 0 <= int(getattr(f, "_dispinfo_ind", -1) or -1) < 10 ** 6:
                 continue   # 位移基面：真正的形状在 md.displacements() 里，两份都算会把地面算两遍
             t = moved.get(id(f))
+            nout = np.asarray(_nout, float)
             if t is not None:
                 pts = pts @ t[1] + t[0]
+                nout = nout @ t[1]
             m = (ti.mat if ti is not None else "").lower()
             flags = ti.flags.value if ti is not None and hasattr(ti, "flags") else 0
             tool = m.startswith("tools/")
@@ -764,12 +767,15 @@ class Tris:
                 sown = owner(reg, float(wctr[0]), float(wctr[1]), float(wctr[2]), tol=2.0, for_face=True, exclude_ground=True) if reg else None
                 if sown is not None:
                     wV = np.repeat(wpts[:1], len(wpts) - 2, 0)
-                    sb_chunks.append(np.stack([wV, wpts[1:-1], wpts[2:]], 1))
+                    sb_chunks.append(np.stack([wV, wpts[2:], wpts[1:-1]], 1))
                     sb_owns += [sown["id"]] * (len(wpts) - 2)
             V = np.repeat(pts[:1], len(pts) - 2, 0)
             A = pts[1:-1]
             B = pts[2:]
-            chunks.append(np.stack([V, A, B], 1))
+            # KIT-U59: Source BSP face edges are CW from outside; reverse fan winding to CCW outward
+            # and use the face's rotated outward normal nout[2] directly so concave ears never invert nz.
+            chunks.append(np.stack([V, B, A], 1))
+            nz_chunks.append(np.full(len(pts) - 2, float(nout[2]), float))
             mats += [m] * (len(pts) - 2)
             kinds += [kind] * (len(pts) - 2)
             objs += [None] * (len(pts) - 2)
@@ -779,7 +785,27 @@ class Tris:
             if not d.get("sight_coll", True):
                 continue
             if len(d["tris"]):
-                chunks.append(d["verts"][np.asarray(d["tris"], int)])
+                tri_v = d["verts"][np.asarray(d["tris"], int)]
+                tri_n = np.cross(tri_v[:, 1] - tri_v[:, 0], tri_v[:, 2] - tri_v[:, 0])
+                # KIT-U59: align displacement triangles with their base BSP face outward normal.
+                flip = True
+                fi = d["src"].get("face")
+                if fi is not None and 0 <= int(fi) < len(md.bsp.faces):
+                    bf = md.bsp.faces[int(fi)]
+                    bpts = np.array([[e.a.x, e.a.y, e.a.z] for e in bf.edges], float)
+                    if len(bpts) >= 3:
+                        bc = np.zeros(3)
+                        for k in range(1, len(bpts) - 1):
+                            bc += np.cross(bpts[k] - bpts[0], bpts[k + 1] - bpts[0])
+                        bn = float(np.linalg.norm(bc))
+                        if bn > 1e-6:
+                            flip = float(np.dot(tri_n.sum(0), -bc / bn)) < 0.0
+                if flip:
+                    tri_v = tri_v[:, [0, 2, 1], :]
+                    tri_n = -tri_n
+                ln = np.linalg.norm(tri_n, axis=1)
+                chunks.append(tri_v)
+                nz_chunks.append(np.where(ln > 1e-9, tri_n[:, 2] / np.maximum(ln, 1e-9), 0.0))
                 mats += [m] * len(d["tris"])
                 kinds += ["face"] * len(d["tris"])
                 objs += [None] * len(d["tris"])
@@ -808,19 +834,18 @@ class Tris:
             self.models.append({"vm": vm, "mat": mname, "own": own_rec, "lo": np.asarray(lo, float), "hi": np.asarray(hi, float)})
             for blo, bhi in _model_proxy_boxes(vm):
                 box = _box_tris(blo, bhi)
-                chunks.append(np.asarray(box, float))
+                box_arr = np.asarray(box, float)
+                bn = np.cross(box_arr[:, 1] - box_arr[:, 0], box_arr[:, 2] - box_arr[:, 0])
+                bln = np.linalg.norm(bn, axis=1)
+                chunks.append(box_arr)
+                nz_chunks.append(np.where(bln > 1e-9, bn[:, 2] / np.maximum(bln, 1e-9), 0.0))
                 mats += [mname] * len(box)
                 kinds += ["model"] * len(box)
                 objs += [own_rec] * len(box)
                 fids += [("model", id(vm))] * len(box)
         self.V = np.concatenate(chunks, 0) if chunks else np.zeros((0, 3, 3))
         self.mat, self.kind, self.obj, self.fid = mats, kinds, objs, fids
-        if self.V.size:
-            n = np.cross(self.V[:, 1] - self.V[:, 0], self.V[:, 2] - self.V[:, 0])
-            ln = np.linalg.norm(n, axis=1)
-            self.nz = np.where(ln > 1e-9, n[:, 2] / np.maximum(ln, 1e-9), 0.0)
-        else:
-            self.nz = np.zeros(0)
+        self.nz = np.concatenate(nz_chunks, 0) if nz_chunks else np.zeros(0)
         self.vert = np.abs(self.nz) < 0.5
         self.n = len(self.V)
         self.ctr = self.V.mean(1) if self.n else np.zeros((0, 3))
@@ -2563,17 +2588,55 @@ def _ray_skybox(tris, origin, direction, reach, reg_by_id):
     return float(tt[k]), reg_by_id.get(oid)
 
 
-def _is_covered_above(x, y, z, top_v_m, top_lo_m, top_hi_m):
+def _build_top_grid(top_lo_m, top_hi_m, cell_m=8.0):
+    """Build a 2D spatial hash over upward world triangles so _is_covered_above stays fast on 100k+ disp meshes."""
+    grid = {}
+    big = []
+    for idx in range(len(top_lo_m)):
+        gx0 = math.floor(float(top_lo_m[idx, 0]) / cell_m)
+        gx1 = math.floor(float(top_hi_m[idx, 0]) / cell_m)
+        gy0 = math.floor(float(top_lo_m[idx, 1]) / cell_m)
+        gy1 = math.floor(float(top_hi_m[idx, 1]) / cell_m)
+        if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
+            big.append(idx)
+            continue
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                grid.setdefault((gx, gy), []).append(idx)
+    return grid, big, cell_m
+
+
+def _is_covered_above(x, y, z, top_v_m, top_lo_m, top_hi_m, top_grid=None):
     """Return True iff another upward world triangle genuinely covers (x, y) at z_above in (z+0.005, z+0.5) m."""
     import numpy as np
     if not len(top_v_m):
         return False
-    cand = np.flatnonzero(
-        (top_lo_m[:, 0] <= x) & (top_hi_m[:, 0] >= x)
-        & (top_lo_m[:, 1] <= y) & (top_hi_m[:, 1] >= y)
-        & (top_hi_m[:, 2] > z + 0.005) & (top_lo_m[:, 2] < z + 0.5)
-    )
-    if not cand.size:
+    if top_grid is not None:
+        grid, big, cell_m = top_grid
+        bucket = grid.get((math.floor(x / cell_m), math.floor(y / cell_m)))
+        if bucket and big:
+            raw = np.asarray(bucket + big, dtype=np.int64)
+        elif bucket:
+            raw = np.asarray(bucket, dtype=np.int64)
+        elif big:
+            raw = np.asarray(big, dtype=np.int64)
+        else:
+            return False
+        lo_b = top_lo_m[raw]
+        hi_b = top_hi_m[raw]
+        keep = (
+            (lo_b[:, 0] <= x) & (hi_b[:, 0] >= x)
+            & (lo_b[:, 1] <= y) & (hi_b[:, 1] >= y)
+            & (hi_b[:, 2] > z + 0.005) & (lo_b[:, 2] < z + 0.5)
+        )
+        cand = raw[keep]
+    else:
+        cand = np.flatnonzero(
+            (top_lo_m[:, 0] <= x) & (top_hi_m[:, 0] >= x)
+            & (top_lo_m[:, 1] <= y) & (top_hi_m[:, 1] >= y)
+            & (top_hi_m[:, 2] > z + 0.005) & (top_lo_m[:, 2] < z + 0.5)
+        )
+    if not len(cand):
         return False
     tri = top_v_m[cand]
     ax, ay = tri[:, 0, 0], tri[:, 0, 1]
@@ -2599,14 +2662,25 @@ def _is_covered_above(x, y, z, top_v_m, top_lo_m, top_hi_m):
 
 
 def _check_ground_top_materials(rep, surface_id, tris, reg, dec):
-    """KIT-U57：核验地面顶面材质，仅统计紧贴地面实际标高带、严格落于分区轮廓内且未被上层路面盖死的朝上世界面，并按开放区独立汇总。"""
+    """KIT-U57/U59：核验地面顶面材质，按 3D 三角面积加权统计紧贴地面实际标高带、严格落于分区轮廓内且未被上层路面盖死的朝上世界面，并按开放区独立汇总。"""
     import numpy as np
     tops = np.flatnonzero((tris.nz > 0.7) & np.array([k == "face" for k in tris.kind], bool)) if tris.n else np.zeros(0, np.int64)
     top_v_m = tris.V[tops] / U if tops.size else np.zeros((0, 3, 3), float)
     top_lo_m = tris.lo[tops] / U if tops.size else np.zeros((0, 3), float)
     top_hi_m = tris.hi[tops] / U if tops.size else np.zeros((0, 3), float)
-    bad, seen = {}, {}
+    top_grid = _build_top_grid(top_lo_m, top_hi_m) if tops.size else None
+    if tris.n:
+        e1 = tris.V[:, 1] - tris.V[:, 0]
+        e2 = tris.V[:, 2] - tris.V[:, 0]
+        tri_area_m2 = 0.5 * np.linalg.norm(np.cross(e1, e2), axis=1) / (U * U)
+    else:
+        tri_area_m2 = np.zeros(0, float)
+    bad_area, seen_area = {}, {}
+    bad_cnt, seen_cnt = {}, {}
     for j in _pick(list(tops), 40000):
+        area_j = float(tri_area_m2[j])
+        if area_j <= 1e-9:
+            continue
         cc = tris.ctr[j] / U
         o = owner(reg, cc[0], cc[1], cc[2], for_face=True, exclude_skybox=True)
         if o is None or o["kind"] != "ground" or not o.get("material"):
@@ -2617,17 +2691,25 @@ def _check_ground_top_materials(rep, surface_id, tris, reg, dec):
         z_hi = float(o["elev_m"]) if o.get("elev_m") is not None else float(o["z1"]) - 3.0
         if not (z_lo - 0.25 <= float(cc[2]) <= z_hi + 0.25):
             continue
-        if _is_covered_above(float(cc[0]), float(cc[1]), float(cc[2]), top_v_m, top_lo_m, top_hi_m):
+        if _is_covered_above(float(cc[0]), float(cc[1]), float(cc[2]), top_v_m, top_lo_m, top_hi_m, top_grid=top_grid):
             continue
         label = f"{o['area_id']}/{o['id']}" if o.get("area_id") else o["id"]
-        seen[label] = seen.get(label, 0) + 1
+        seen_area[label] = seen_area.get(label, 0.0) + area_j
+        seen_cnt[label] = seen_cnt.get(label, 0) + 1
         if str(tris.mat[j]).lower() != str(o["material"]).lower():
-            bad[label] = bad.get(label, 0) + 1
-    for label, n in bad.items():
-        if seen.get(label) and n / seen[label] > float(val(dec, "ground_material_mismatch_max")):
-            rep.add(surface_id, f"{label} 的地面顶面材质和设计写的对不上（{n}/{seen[label]} 个面）",
+            bad_area[label] = bad_area.get(label, 0.0) + area_j
+            bad_cnt[label] = bad_cnt.get(label, 0) + 1
+    limit = float(val(dec, "ground_material_mismatch_max"))
+    for label, bad_a in bad_area.items():
+        tot_a = seen_area.get(label, 0.0)
+        if tot_a > 1e-6 and bad_a / tot_a > limit:
+            rep.add(surface_id,
+                    f"{label} 的地面顶面材质和设计写的对不上（错配面积 {bad_a:.1f}/{tot_a:.1f} m²，{bad_a / tot_a:.0%}）",
                     "设计写了材质，地图用了别的：颜色、粗糙度、detail 族都会跟着变。",
-                    "按设计写的材质刷顶面；要换材质先改设计。", extra={"faces": n, "seen": seen[label], "ground": label})
+                    "按设计写的材质刷顶面；要换材质先改设计。",
+                    extra={"faces": bad_cnt.get(label, 0), "seen": seen_cnt.get(label, 0),
+                           "bad_area_m2": round(bad_a, 2), "seen_area_m2": round(tot_a, 2),
+                           "share": round(bad_a / tot_a, 4), "ground": label})
 
 
 def _visual(c, rep, md, tris, reg, design, route, dec):
