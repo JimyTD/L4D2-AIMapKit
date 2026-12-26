@@ -5847,6 +5847,115 @@ def test_u57_n6_ground_top_material_band() -> int:
     return bad[0]
 
 
+def test_u58_n6_grass_vs_planting_canopy() -> int:
+    """KIT-U58: N6 区分可走开阔平草坪与不可走种植台，并计入归属种植区的真实植被模型（严防非植被杂物与空树池放水）。"""
+    import numpy as np
+    import scenery, verify
+    from shapely.geometry import Polygon
+
+    bad = [0]
+    U = scenery.U
+    dec = {
+        "planting_coverage_min": 0.6,
+        "ground_types": [
+            {"id": "grass", "name": "草地", "walkable": True, "elev_m": 0.15},
+            {"id": "planting", "name": "树池和灌木丛", "walkable": False, "elev_m": 0.3},
+            {"id": "grass_closed", "name": "禁入草坡", "walkable": False, "elev_m": 0.3},
+        ],
+    }
+
+    def _g_entry(aid, gid, raw_s, poly, elev=0.15):
+        return {
+            "id": f"ground:{gid}", "kind": "ground", "area_id": aid,
+            "poly": poly, "pb": poly.buffer(0.6), "area": poly.area,
+            "z0": elev - 0.5, "z1": elev + 3.0, "elev_lo_m": elev, "elev_m": elev,
+            "surface": scenery.canon_surface(raw_s), "raw_surface": raw_s,
+            "material": "custom/grass",
+        }
+
+    def _fake_md(models):
+        # models: list of (model_path, ox_m, oy_m, lo_xy_m, hi_xy_m)
+        vms = []
+        for mp, ox, oy, (x0, y0), (x1, y1) in models:
+            vms.append({
+                "src": {"model": mp, "origin": [ox * U, oy * U, 0.3 * U]},
+                "lo": np.array([x0 * U, y0 * U, 0.3 * U], float),
+                "hi": np.array([x1 * U, y1 * U, 2.5 * U], float),
+            })
+        return type("_FakeMD", (), {"visible_models": lambda self: vms})()
+
+    p_lawn = Polygon([(0, 0), (10, 0), (10, 10), (0, 10)])
+    p_bed_empty = Polygon([(20, 0), (30, 0), (30, 10), (20, 10)])
+    p_bed_shrub = Polygon([(40, 0), (50, 0), (50, 10), (40, 10)])
+    p_bed_crate = Polygon([(60, 0), (70, 0), (70, 10), (60, 10)])
+    p_grass_closed = Polygon([(80, 0), (90, 0), (90, 10), (80, 10)])
+    reg = [
+        _g_entry("plaza", "G_grass", "grass", p_lawn, 0.15),
+        _g_entry("plaza", "G_plant_empty", "planting", p_bed_empty, 0.3),
+        _g_entry("plaza", "G_plant_shrub", "planting", p_bed_shrub, 0.3),
+        _g_entry("plaza", "G_plant_crate", "planting", p_bed_crate, 0.3),
+        _g_entry("plaza", "G_grass_closed", "grass_closed", p_grass_closed, 0.3),
+    ]
+    md = _fake_md([
+        # Real shrub placed directly in G_plant_shrub (owned by ground:G_plant_shrub, not scenery:*) covering 80%
+        ("models/props_foliage/urban_bush_01.mdl", 45.0, 5.0, (41.0, 0.0), (49.0, 10.0)),
+        # Non-vegetation crate covering 90% of G_plant_crate -> MUST NOT count as canopy
+        ("models/props_junk/wood_crate001a.mdl", 65.0, 5.0, (60.5, 0.0), (69.5, 10.0)),
+    ])
+    rep = verify.Report()
+    scenery._check_planting_coverage(rep, "N6", md, reg, reg, dec, cat_map={})
+    failed = sorted(f.get("ground") for f in rep.findings)
+    _expect(bad, "KIT-U58 正反例：可走草坪免树冠、树池内真实灌木计入覆盖、空树池/禁入草坡/非植被箱子仍硬拦",
+            failed == ["plaza/ground:G_grass_closed", "plaza/ground:G_plant_crate", "plaza/ground:G_plant_empty"],
+            str(failed))
+
+    # Custom vegetation model identified via models.json cat_map (non-foliage path) must count,
+    # while a bush-named model explicitly tagged as furniture in cat_map must NOT count.
+    p_cat_ok = Polygon([(100, 0), (110, 0), (110, 10), (100, 10)])
+    p_cat_ng = Polygon([(120, 0), (130, 0), (130, 10), (120, 10)])
+    reg2 = [
+        _g_entry("yard", "G_cat_ok", "planting", p_cat_ok, 0.3),
+        _g_entry("yard", "G_cat_ng", "planting", p_cat_ng, 0.3),
+    ]
+    md2 = _fake_md([
+        ("models/custom/planter_box_01.mdl", 105.0, 5.0, (101.0, 0.0), (109.0, 10.0)),
+        ("models/custom/fake_bush_bench.mdl", 125.0, 5.0, (121.0, 0.0), (129.0, 10.0)),
+    ])
+    cat_map = {
+        "models/custom/planter_box_01.mdl": "vegetation",
+        "models/custom/campus_canopy_01.mdl": "tree",
+        "models/custom/fake_bush_bench.mdl": "furniture",
+    }
+    p_cat_tree = Polygon([(140, 0), (150, 0), (150, 10), (140, 10)])
+    reg2.append(_g_entry("yard", "G_cat_tree", "planting", p_cat_tree, 0.3))
+    md2 = _fake_md([
+        ("models/custom/planter_box_01.mdl", 105.0, 5.0, (101.0, 0.0), (109.0, 10.0)),
+        ("models/custom/fake_bush_bench.mdl", 125.0, 5.0, (121.0, 0.0), (129.0, 10.0)),
+        ("models/custom/campus_canopy_01.mdl", 145.0, 5.0, (141.0, 0.0), (149.0, 10.0)),
+    ])
+    rep2 = verify.Report()
+    scenery._check_planting_coverage(rep2, "N6", md2, reg2, reg2, dec, cat_map=cat_map)
+    failed2 = [f.get("ground") for f in rep2.findings]
+    _expect(bad, "KIT-U58 models.json 品类识别：vegetation/tree 计入覆盖、非植被 furniture 即使带 bush 词也不放水",
+            failed2 == ["yard/ground:G_cat_ng"], str(failed2))
+
+    # Verify _registry_design preserves raw_surface while keeping surface='planting' for detail gates
+    fake_design = type("_D", (), {
+        "structs": {},
+        "areas": {"plaza": {"data": {"ground": [{
+            "id": "G_grass", "surface": "grass", "material": "custom/grass",
+            "polys": [[[0, 0], [10, 0], [10, 10], [0, 10]]], "elev_m": 0.15,
+        }]}}},
+        "spec": {"structures": []},
+    })()
+    reg_des = scenery._registry_design(fake_design)
+    g_rec = [r for r in reg_des if r["kind"] == "ground" and r["id"] == "ground:G_grass"]
+    _expect(bad, "KIT-U58 _registry_design 保留 raw_surface='grass' 且保持 surface='planting'（守住 detail 红线）",
+            len(g_rec) == 1 and g_rec[0].get("raw_surface") == "grass" and g_rec[0].get("surface") == "planting",
+            str(g_rec))
+    return bad[0]
+
+
 def test_u59_tris_nz_winding_and_area_weighting() -> int:
     """KIT-U59: Tris.nz 真实朝外法线（md.faces + md.displacements）与 N6 地面顶面材质 3D 面积加权。"""
     import numpy as np
@@ -5974,4 +6083,5 @@ def run() -> int:
             + test_u55_n4_declared_h_with_roofboxes()
             + test_u56_open_shallow_water_bands()
             + test_u57_n6_ground_top_material_band()
+            + test_u58_n6_grass_vs_planting_canopy()
             + test_u59_tris_nz_winding_and_area_weighting())

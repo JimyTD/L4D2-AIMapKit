@@ -1422,7 +1422,8 @@ def _registry_design(design):
                         "elev_m": z_hi, "elev_lo_m": z_lo, "elev_rel": round(z_hi - area_min_elev, 3),
                         "is_elevated": is_elevated, "support_z0": support_z0,
                         "area_id": aid,
-                        "surface": sf, "material": g.get("material"), "detail": g.get("detail"),
+                        "surface": sf, "raw_surface": str(g.get("surface") or "").strip(),
+                        "material": g.get("material"), "detail": g.get("detail"),
                         "declared_area": p.area})
         area_elev = float(data.get("elev_m") or 0.0)
         for fx in data.get("fixtures") or []:
@@ -2827,24 +2828,8 @@ def _visual(c, rep, md, tris, reg, design, route, dec):
                 rep.add("N6", f"天空盒只覆盖到 {ext:.0f} m，下限 {lo_ext:.0f} m",
                         "天空盒范围小于场地时，远处抬头就是 2D 天空或黑边，和“外面还有一座城”对不上。",
                         "把天空盒地形、远景楼往外铺到设计写的可见范围。", extra={"extent_m": round(ext)})
-    # 种植区植被：冠幅覆盖要够
-    boxes = []
-    for vm in md.visible_models():
-        src = vm["src"]
-        o = owner(reg, float(src.get("origin", [0, 0, 0])[0]) / U, float(src.get("origin", [0, 0, 0])[1]) / U, None)
-        if o is None or o["kind"] != "scenery" or o.get("type") not in ("tree", "tree_line", "hedge"):
-            continue
-        lo, hi = vm["lo"] / U, vm["hi"] / U
-        boxes.append(Polygon([(lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1])]))
-    for g in outdoor:
-        if g["surface"] != "planting":
-            continue
-        cover = unary_union(boxes).intersection(g["poly"]).area / max(g["poly"].area, 1e-6) if boxes else 0.0
-        lo_cov = float(val(dec, "planting_coverage_min"))
-        if cover < lo_cov:
-            rep.add(surface_id, f"种植区 {g['id']} 的树冠只盖住 {cover:.0%}，下限 {lo_cov:.0%}",
-                    "抬高的种植台没有植被时，看起来就是一块黄土台。",
-                    "按设计补树/草/绿篱；树要模型，不要柱加冠盒。", extra={"cover": round(cover, 3)})
+    # 种植区植被：冠幅覆盖要够（KIT-U58：区分可走开阔草坪与不可走抬高种植台，补齐落入种植区的真实植被模型）
+    _check_planting_coverage(rep, surface_id, md, reg, outdoor, dec)
     # 远景楼：place / facade / color 三件都要有；写 main 的必须在主图里建出来
     for st in design.structs.values():
         d = st.get("data") or {}
@@ -2867,16 +2852,18 @@ _VEG_MODEL_RE = re.compile(
 )
 
 
+_VEG_CATEGORIES = frozenset({"vegetation", "tree", "trees", "bush", "shrub", "hedge", "foliage", "plant"})
+
+
 def _is_veg_model(model_path: str, cat_map: dict) -> bool:
     m = model_path.lower().replace("\\", "/")
     cat = cat_map.get(m)
     if cat is not None:
-        return cat == "vegetation"
+        return cat in _VEG_CATEGORIES
     return "props_foliage/" in m or bool(_VEG_MODEL_RE.search(m))
 
 
-def _budget(c, rep, md, dec):
-    """N5：全关三角面总量 + 笔刷面/笔刷账。纯室内关也要算，所以不放进取景判断里。"""
+def _load_model_categories() -> dict:
     cat_map = {}
     try:
         from project import rd, root
@@ -2889,6 +2876,69 @@ def _budget(c, rep, md, dec):
                         cat_map[str(row["path"]).lower().replace("\\", "/")] = str(row["category"]).lower()
     except Exception:
         pass
+    return cat_map
+
+
+_PLANTING_BED_WORDS = ("plant", "shrub", "bush", "hedge", "bed", "forest", "tree")
+_LAWN_WORDS = ("grass", "lawn")
+
+
+def _needs_planting_canopy(g, gtype_map: dict) -> bool:
+    """KIT-U58：可走开阔草坪（raw_surface 含 grass/lawn 且 ground_types 明确 walkable=True）免 60% 树冠硬闸，
+    保留禁黄土、顶面材质对账与 detail props 三道红线；不可走抬高种植台/树池/灌木带仍 100% 严守 60% 树冠下限。"""
+    if g.get("surface") != "planting":
+        return False
+    raw = str(g.get("raw_surface") or "").strip().lower()
+    if not raw or any(w in raw for w in _PLANTING_BED_WORDS):
+        return True
+    if any(w in raw for w in _LAWN_WORDS):
+        gdef = gtype_map.get(raw)
+        if isinstance(gdef, dict) and gdef.get("walkable") is True:
+            return False
+    return True
+
+
+def _check_planting_coverage(rep, surface_id, md, reg, outdoor, dec, cat_map=None):
+    """KIT-U58：检查需要树冠覆盖的种植区，计入 scenery(tree/tree_line/hedge) 与落入种植区/归属 ground 的真实植被模型。"""
+    gtypes_raw = _opt(dec, "ground_types", []) or []
+    gtype_map = {str(gt["id"]).lower(): gt for gt in gtypes_raw if isinstance(gt, dict) and gt.get("id")}
+    planting_grounds = [g for g in outdoor if _needs_planting_canopy(g, gtype_map)]
+    if not planting_grounds:
+        return
+    if cat_map is None:
+        cat_map = _load_model_categories()
+    boxes = []
+    for vm in md.visible_models():
+        src = vm["src"]
+        org = src.get("origin", [0, 0, 0])
+        ox, oy = float(org[0]) / U, float(org[1]) / U
+        o = owner(reg, ox, oy, None)
+        in_scenery_veg = (o is not None and o["kind"] == "scenery" and o.get("type") in ("tree", "tree_line", "hedge"))
+        if not in_scenery_veg:
+            mpath = str(src.get("model") or "")
+            if not _is_veg_model(mpath, cat_map):
+                continue
+            pt = Point(ox, oy)
+            in_ground_veg = (o is not None and o["kind"] == "ground") or any(g["poly"].contains(pt) for g in planting_grounds)
+            if not in_ground_veg:
+                continue
+        lo, hi = vm["lo"] / U, vm["hi"] / U
+        boxes.append(Polygon([(lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1])]))
+    union_boxes = unary_union(boxes) if boxes else None
+    lo_cov = float(val(dec, "planting_coverage_min"))
+    for g in planting_grounds:
+        cover = union_boxes.intersection(g["poly"]).area / max(g["poly"].area, 1e-6) if union_boxes is not None else 0.0
+        if cover < lo_cov:
+            label = f"{g['area_id']}/{g['id']}" if g.get("area_id") else g["id"]
+            rep.add(surface_id, f"种植区 {label} 的树冠只盖住 {cover:.0%}，下限 {lo_cov:.0%}",
+                    "抬高的种植台没有植被时，看起来就是一块黄土台。",
+                    "按设计补树/草/绿篱；树要模型，不要柱加冠盒。",
+                    extra={"cover": round(cover, 3), "ground": label})
+
+
+def _budget(c, rep, md, dec):
+    """N5：全关三角面总量 + 笔刷面/笔刷账。纯室内关也要算，所以不放进取景判断里。"""
+    cat_map = _load_model_categories()
     prop_tris, unresolved = 0, 0
     veg_tris, other_tris = 0, 0
     by_model = {}
