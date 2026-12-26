@@ -938,11 +938,17 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
             img_bad.append(f"{key}（{f.name}）：" + "；".join(errs))
     if img_bad:
         raise KitError("盲审前脚本硬筛拦下废图（不浪费大模型盲审）：\n- " + "\n- ".join(img_bad[:30]))
-    handed = out / "handed"
-    if handed.exists() and any(handed.iterdir()):
+    out_handed = out / "handed"
+    if out_handed.exists() and any(out_handed.iterdir()):
         raise KitError('handed/ 已有文件：请用新轮次，避免把旧画面或标注一起交题')
     import tempfile
     tmp_enc = Path(tempfile.mkdtemp(prefix="kit-blind-enc-"))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # KIT-U61: stage every artifact inside a sibling temporary directory and only publish to `out`
+    # after all validations succeed, so failed `kit blind plan` calls leave zero empty/partial directories.
+    stage = Path(tempfile.mkdtemp(prefix=f".plan-tmp-{round_name}-", dir=out.parent))
+    handed = stage / "handed"
+    committed = False
     try:
         # Pre-reencode all entry images to clean RGB PNGs once so canary generation in plan()
         # and canary verification in evaluate() always consume byte-identical RGB pixels.
@@ -978,8 +984,8 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
         waived_rooms = {}
         waived_files = {}
         unchanged_failed = []
-        reused_dir = out / "reused"
-        waived_dir = out / "waived"
+        reused_dir = stage / "reused"
+        waived_dir = stage / "waived"
         if prev_info is not None:
             for g in lay["groups"]:
                 if g["key"] is None:
@@ -1038,8 +1044,6 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
                     if not waived_ok:
                         unchanged_failed.append(f"{k}（变更像素 {ratio:.2%}，均差 {mabs:.2f}/255）")
         if unchanged_failed:
-            shutil.rmtree(reused_dir, ignore_errors=True)
-            shutil.rmtree(waived_dir, ignore_errors=True)
             raise KitError("以下上轮盲审未通过的房间进门图无实质变化，禁止空转重审（请先真改画面重渲）：\n- " + "\n- ".join(unchanged_failed[:30]))
         pending_keys = {g["key"] for g in lay["groups"]
                         if g["key"] is not None and g["key"] not in reused_rooms and g["key"] not in waived_rooms}
@@ -1095,41 +1099,54 @@ def plan(level: int, shots_path: Path, round_name: str, design, md, visual: dict
                 if cams:
                     shots_rec[g['key']]['pose'] = submitted[g['key']]
                     shots_rec[g['key']]['entry_png_sha256'] = _sha(dst_img)
+        if photos_bad:
+            raise KitError("参考照片不能用：\n- " + "\n- ".join(sorted(set(photos_bad))[:20]))
+        leak = set(leaks(json.dumps(task, ensure_ascii=False), words(design)))
+        ask_words = words(design, for_asks=True)
+        for group in task["groups"]:
+            for question in group["questions"]:
+                leak.update(leaks(question["ask"], ask_words))
+        if leak:
+            raise KitError("题目里出现了房间名、编号或用途词（" + "、".join(sorted(leak)) + "）：改设计里的 ask，再出题")
+        wr(handed / "task.json", task)
+        if not pending_keys:
+            wr(handed / "answers.json", {"round": round_name, "groups": []})
+        files = sorted(p.relative_to(handed).as_posix() for p in handed.rglob("*") if p.is_file())
+        room_design_shas = {k: _room_design_sha(projection, k) for k in want}
+        frozen_targets = sorted(want)
+        frozen_required = sorted(required(design))
+        wr(stage / "plan.json", {"schema": SCHEMA_PLAN, "level": level, "round": round_name, "seed": seed,
+                                 "visual_sha": visual["visual_sha"], "geom_sha": visual["geom_sha"],
+                                 "design_sha": _sha_json(projection), "room_design_shas": room_design_shas,
+                                 "frozen_projection": projection, "frozen_targets": frozen_targets,
+                                 "frozen_required": frozen_required,
+                                 "shots": shots_rec,
+                                 **({'feature_views': _feature_records(cams, pictures)} if cams else {}),
+                                 **({"reused_rooms": reused_rooms, "reused_files": reused_files} if reused_rooms else {}),
+                                 **({"waived_rooms": waived_rooms, "waived_files": waived_files} if waived_rooms else {}),
+                                 "handed": {f: _sha(handed / f) for f in files if f != "answers.json"}})
+        if out.exists():
+            if not any(p.is_file() for p in out.rglob("*")):
+                shutil.rmtree(out)
+                stage.rename(out)
+            else:
+                for child in stage.iterdir():
+                    shutil.move(str(child), str(out / child.name))
+                shutil.rmtree(stage, ignore_errors=True)
+        else:
+            stage.rename(out)
+        committed = True
     finally:
         shutil.rmtree(tmp_enc, ignore_errors=True)
-    if photos_bad:
-        raise KitError("参考照片不能用：\n- " + "\n- ".join(sorted(set(photos_bad))[:20]))
-    leak = set(leaks(json.dumps(task, ensure_ascii=False), words(design)))
-    ask_words = words(design, for_asks=True)
-    for group in task["groups"]:
-        for question in group["questions"]:
-            leak.update(leaks(question["ask"], ask_words))
-    if leak:
-        raise KitError("题目里出现了房间名、编号或用途词（" + "、".join(sorted(leak)) + "）：改设计里的 ask，再出题")
-    wr(handed / "task.json", task)
-    if not pending_keys:
-        wr(handed / "answers.json", {"round": round_name, "groups": []})
-    files = sorted(p.relative_to(handed).as_posix() for p in handed.rglob("*") if p.is_file())
-    room_design_shas = {k: _room_design_sha(projection, k) for k in want}
-    frozen_targets = sorted(want)
-    frozen_required = sorted(required(design))
-    wr(out / "plan.json", {"schema": SCHEMA_PLAN, "level": level, "round": round_name, "seed": seed,
-                           "visual_sha": visual["visual_sha"], "geom_sha": visual["geom_sha"],
-                           "design_sha": _sha_json(projection), "room_design_shas": room_design_shas,
-                           "frozen_projection": projection, "frozen_targets": frozen_targets,
-                           "frozen_required": frozen_required,
-                           "shots": shots_rec,
-                           **({'feature_views': _feature_records(cams, pictures)} if cams else {}),
-                           **({"reused_rooms": reused_rooms, "reused_files": reused_files} if reused_rooms else {}),
-                           **({"waived_rooms": waived_rooms, "waived_files": waived_files} if waived_rooms else {}),
-                           "handed": {f: _sha(handed / f) for f in files if f != "answers.json"}})
+        if not committed:
+            shutil.rmtree(stage, ignore_errors=True)
     if not pending_keys:
         w_msg = f"、合法豁免跳过 {len(waived_rooms)} 间" if waived_rooms else ""
         print(f"本轮已复用上轮通过 {len(reused_rooms)} 间{w_msg}（0 间需重审），已自动写出 answers.json；直接跑 kit blind collect {level} --round {round_name} 收卷")
     else:
         re_msg = f"，复用上轮已过 {len(reused_rooms)} 间" if reused_rooms else ""
         w_msg = f"，豁免跳过 {len(waived_rooms)} 间" if waived_rooms else ""
-        print(f"出题 {len(task['groups'])} 组（待审 {len(pending_keys)} 间，含 canary {len(lay['canary']) if isinstance(lay['canary'], list) else 0} 组{re_msg}{w_msg}）：{rel(handed)}")
+        print(f"出题 {len(task['groups'])} 组（待审 {len(pending_keys)} 间，含 canary {len(lay['canary']) if isinstance(lay['canary'], list) else 0} 组{re_msg}{w_msg}）：{rel(out_handed)}")
         print("只把 handed/ 交给看不到设计的主模型档子 agent；答案存成 handed/answers.json，再跑 kit blind collect")
     return 0
 

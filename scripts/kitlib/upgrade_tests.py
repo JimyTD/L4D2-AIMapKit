@@ -6052,6 +6052,167 @@ def test_u59_tris_nz_winding_and_area_weighting() -> int:
     return bad[0]
 
 
+def test_u61_blind_plan_atomic_dir() -> int:
+    """KIT-U61: `kit blind plan` 校验失败时（unchanged_failed / photos_bad / leak）绝不残留空轮次目录或临时目录；正常出题完整原子落盘。"""
+    import blind
+    import project
+    import selftest
+    import stepgate
+    import vdesign
+    import vmap
+    import vsamples
+    from PIL import Image
+    import numpy as np
+
+    g = selftest.game_dir()
+    if not g or not (Path(g) / "bin" / "vbsp.exe").exists():
+        print("NOTE KIT-U61：本机无 vbsp，跳过真实 BSP 测例")
+        return 0
+    bad = [0]
+    tmp, proj = selftest.fresh()
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        selftest.chain(proj)
+        dec_p = proj / "standards" / "decisions.json"
+        dec_d = json.loads(dec_p.read_text(encoding="utf-8"))
+        dec_d["items"] = [it for it in (dec_d.get("items") or []) if it.get("id") != "text_materials"]
+        dec_d["items"].append({"id": "text_materials", "value": [], "status": "暂定", "step": "G5"})
+        dec_p.write_text(json.dumps(dec_d, ensure_ascii=False, indent=1), encoding="utf-8")
+        loc_p = proj / "kit.local.json"
+        loc_d = json.loads(loc_p.read_text(encoding="utf-8")) if loc_p.exists() else {}
+        loc_d["game_dir"] = str(g)
+        loc_p.write_text(json.dumps(loc_d, ensure_ascii=False, indent=1), encoding="utf-8")
+        bsp = vsamples.build(proj, "u61_atomic", None, Path(g) / "bin" / "vbsp.exe", Path(g))
+        os.environ["KIT_PROJECT"] = str(proj)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        md = vmap.MapData(bsp)
+        rd_ = proj / "design" / "detail" / "L01"
+        spec_raw = json.loads((rd_ / "spec.json").read_text(encoding="utf-8"))
+        for st in spec_raw.get("structures") or []:
+            for it in (st.get("data") or {}).get("interiors") or []:
+                for q in it.get("items") or []:
+                    if isinstance(q.get("ask"), str):
+                        q["ask"] = q["ask"].replace("走廊", "这处空间")
+        (rd_ / "spec.json").write_text(json.dumps(spec_raw, ensure_ascii=False), encoding="utf-8")
+        (rd_ / "deliverables.json").unlink(missing_ok=True)
+        stepgate.record_stamp(1, "G3", True, project=proj)
+        stepgate.record_stamp(1, "G4", True, project=proj)
+        stepgate.record_stamp(1, "G5", True, project=proj)
+        elements = json.loads((rd_ / "elements.json").read_text(encoding="utf-8"))["elements"]
+        design = vdesign.Design(spec_raw, elements)
+        vis1 = vmap.visual_sha(md)
+        vis2 = {**vis1, "visual_sha": "6161616161616161616161616161616161616161616161616161616161616161"}
+        want = blind.poses(design)
+        all_keys = sorted(want)
+        shots_dir = proj / "work" / "L01" / "shots_u61"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        blind_root = proj / "work" / "L01" / "blind"
+
+        def _write_shots(vis_sha: str) -> Path:
+            rows = []
+            for idx_k, k in enumerate(all_keys, 1):
+                f = shots_dir / f"s{idx_k:03d}.png"
+                if not f.exists():
+                    selftest._canary_fixture_shot().save(f)
+                rows.append({"room_key": k, "pose": want[k], "file": str(f)})
+            sp = shots_dir / f"shots_{vis_sha[:8]}.json"
+            sp.write_text(json.dumps({"visual_sha": vis_sha, "shots": rows}, ensure_ascii=False), encoding="utf-8")
+            return sp
+
+        def _has_tmp() -> bool:
+            return blind_root.exists() and any(p.name.startswith(".plan-tmp-") for p in blind_root.iterdir())
+
+        s1 = _write_shots(vis1["visual_sha"])
+
+        # 1. Negative: `leak` failure must leave neither round dir nor .plan-tmp-*
+        spec_leak = json.loads(json.dumps(spec_raw))
+        for st in spec_leak.get("structures") or []:
+            for it in (st.get("data") or {}).get("interiors") or []:
+                if it.get("items"):
+                    it["items"][0]["ask"] = "走廊里有几扇门？"
+                    break
+        design_leak = vdesign.Design(spec_leak, elements)
+        err_leak = ""
+        try:
+            blind.plan(1, s1, "r_leak", design_leak, md, vis1)
+        except project.KitError as e:
+            err_leak = str(e)
+        _expect(bad, "KIT-U61 反例（leak 拦截不残留空目录与临时目录）",
+                "房间名" in err_leak and not blind.round_dir(1, "r_leak").exists() and not _has_tmp(),
+                f"err={err_leak} exists={blind.round_dir(1, 'r_leak').exists()} tmp={_has_tmp()}")
+
+        # 2. Negative: `photos_bad` failure must leave neither round dir nor .plan-tmp-*
+        spec_photo = json.loads(json.dumps(spec_raw))
+        for st in spec_photo.get("structures") or []:
+            for it in (st.get("data") or {}).get("interiors") or []:
+                if it.get("items"):
+                    it["items"][0]["photo"] = {"ref": "S_NO_SUCH_PHOTO"}
+                    break
+        design_photo = vdesign.Design(spec_photo, elements)
+        err_photo = ""
+        try:
+            blind.plan(1, s1, "r_photo", design_photo, md, vis1)
+        except project.KitError as e:
+            err_photo = str(e)
+        _expect(bad, "KIT-U61 反例（photos_bad 拦截不残留空目录与临时目录）",
+                "参考照片" in err_photo and not blind.round_dir(1, "r_photo").exists() and not _has_tmp(),
+                f"err={err_photo} exists={blind.round_dir(1, 'r_photo').exists()} tmp={_has_tmp()}")
+
+        # 3. Positive: normal plan publishes cleanly & atomically
+        rc_ok = blind.plan(1, s1, "r_ok", design, md, vis1)
+        r_ok_dir = blind.round_dir(1, "r_ok")
+        _expect(bad, "KIT-U61 正例（正常出题原子落盘 plan.json 与 handed/task.json 且无临时目录残留）",
+                rc_ok == 0 and (r_ok_dir / "plan.json").is_file() and (r_ok_dir / "handed" / "task.json").is_file() and not _has_tmp(),
+                f"rc={rc_ok} plan={(r_ok_dir / 'plan.json').is_file()} tmp={_has_tmp()}")
+
+        # Collect r_ok with 1 failed room & rest passed, then test unchanged_failed in r_idle
+        plan1 = json.loads((r_ok_dir / "plan.json").read_text(encoding="utf-8"))
+        lay1 = blind.layout(design, plan1["seed"], schema=plan1["schema"],
+                            projection=plan1["frozen_projection"],
+                            image_for=lambda g: r_ok_dir / "handed" / "img" / g["image"])
+        fail_key = all_keys[0]
+        ans_groups = []
+        for g_item in lay1["groups"]:
+            if g_item["key"] is None:
+                ans_groups.append({"group": g_item["group"], "identified_as": "", "basis": "see",
+                                   "items": [{"id": q["id"], "result": q["correct"], "note": "canary"}
+                                             for q in g_item["questions"]]})
+            else:
+                acc0 = plan1["frozen_projection"][g_item["key"]]["accept"][0]
+                ok_room = (g_item["key"] != fail_key)
+                ans_groups.append({"group": g_item["group"],
+                                   "identified_as": acc0 if ok_room else "完全不对的屋子",
+                                   "basis": "see",
+                                   "items": [{"id": q["id"], "result": "same" if ok_room else "diff",
+                                              "note": "" if ok_room else "不符"} for q in g_item["questions"]]})
+        (r_ok_dir / "handed" / "answers.json").write_text(
+            json.dumps({"round": "r_ok", "groups": ans_groups}, ensure_ascii=False), encoding="utf-8")
+        blind.collect(1, "r_ok", design, md, vis1)
+
+        # 4. Negative: `unchanged_failed` with other rooms hitting `reused` MUST NOT leave empty round dir
+        s2 = _write_shots(vis2["visual_sha"])
+        err_idle = ""
+        try:
+            blind.plan(1, s2, "r_idle", design, md, vis2)
+        except project.KitError as e:
+            err_idle = str(e)
+        _expect(bad, "KIT-U61 反例（unchanged_failed 拦截即使命中 reused 也不残留空轮次目录或临时目录）",
+                "无实质变化" in err_idle and not blind.round_dir(1, "r_idle").exists() and not _has_tmp(),
+                f"err={err_idle} exists={blind.round_dir(1, 'r_idle').exists()} tmp={_has_tmp()}")
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -6084,4 +6245,5 @@ def run() -> int:
             + test_u56_open_shallow_water_bands()
             + test_u57_n6_ground_top_material_band()
             + test_u58_n6_grass_vs_planting_canopy()
-            + test_u59_tris_nz_winding_and_area_weighting())
+            + test_u59_tris_nz_winding_and_area_weighting()
+            + test_u61_blind_plan_atomic_dir())
