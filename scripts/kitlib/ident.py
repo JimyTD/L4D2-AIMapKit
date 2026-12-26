@@ -802,6 +802,88 @@ def review_failed(row, compare):
     return bool(review_differences(row, compare))
 
 
+def _norm_review_text(value) -> str:
+    return re.sub(r"\s+", "", str(value or ""))
+
+
+def _norm_result_text(result) -> tuple[str, int]:
+    if isinstance(result, dict):
+        parts = []
+        val_len = 0
+        for k in sorted(result.keys()):
+            nv = _norm_review_text(result[k])
+            val_len += len(nv)
+            parts.append(f"{_norm_review_text(k)}:{nv}")
+        return "|".join(parts), val_len
+    if isinstance(result, str):
+        ns = _norm_review_text(result)
+        return ns, len(ns)
+    return "", 0
+
+
+def _entry_change_img_sha(row: dict) -> str:
+    return str(row.get("eye_sha256") or row.get("image_sha256") or "").strip()
+
+
+def detect_copy_pasted_reviews(entries: list[dict], reviews: list[dict], map_hash: str) -> dict | None:
+    """Detect copy-pasted review prose across the current `map_hash` round and its immediately preceding round.
+
+    Only inspects entries that have a review row for the current `map_hash` (never scans older historical rounds
+    and excludes reused entries without a current-round row) whose `eye_sha256`/`image_sha256` actually changed
+    relative to the immediately preceding round. Triggers when changed entries >= 4 and at least 3 entries
+    (>= 50%) have verbatim-identical normalized `result` (>= 15 value chars) or `defect_note` (>= 10 chars)."""
+    by_id: dict[str, list[tuple[int, dict]]] = {}
+    for idx, row in enumerate(reviews):
+        if isinstance(row, dict) and text(row.get("id")):
+            by_id.setdefault(str(row["id"]), []).append((idx, row))
+    changed_ids: list[str] = []
+    res_dup_ids: list[str] = []
+    note_dup_ids: list[str] = []
+    for e in entries:
+        key = e.get("key")
+        seq = by_id.get(key)
+        if not seq:
+            continue
+        cur_items = [(i, r) for i, r in seq if (r.get("visual_sha") or r.get("bsp_sha256")) == map_hash]
+        if not cur_items:
+            continue
+        ci, cur = cur_items[-1]
+        prev_items = [(i, r) for i, r in seq if i < ci and (r.get("visual_sha") or r.get("bsp_sha256")) != map_hash]
+        if not prev_items:
+            continue
+        prev = prev_items[-1][1]
+        cur_sha = _entry_change_img_sha(cur)
+        prev_sha = _entry_change_img_sha(prev)
+        if not cur_sha or not prev_sha or cur_sha == prev_sha:
+            continue
+        changed_ids.append(key)
+        cur_res, cur_res_len = _norm_result_text(cur.get("result"))
+        prev_res, _ = _norm_result_text(prev.get("result"))
+        if cur_res_len >= 15 and cur_res == prev_res:
+            res_dup_ids.append(key)
+        cur_note = _norm_review_text(cur.get("defect_note"))
+        prev_note = _norm_review_text(prev.get("defect_note"))
+        if len(cur_note) >= 10 and cur_note == prev_note:
+            note_dup_ids.append(key)
+    n_changed = len(changed_ids)
+    if n_changed < 4:
+        return None
+    res_hit = len(res_dup_ids) >= 3 and (len(res_dup_ids) / n_changed) >= 0.5
+    note_hit = len(note_dup_ids) >= 3 and (len(note_dup_ids) / n_changed) >= 0.5
+    if not (res_hit or note_hit):
+        return None
+    return {
+        "changed_count": n_changed,
+        "changed_ids": changed_ids,
+        "result_hit": res_hit,
+        "result_dup_ids": res_dup_ids,
+        "result_ratio": len(res_dup_ids) / n_changed,
+        "note_hit": note_hit,
+        "note_dup_ids": note_dup_ids,
+        "note_ratio": len(note_dup_ids) / n_changed,
+    }
+
+
 @dataclass
 class Review:
     differences: dict = field(default_factory=dict)

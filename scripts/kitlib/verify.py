@@ -1632,6 +1632,7 @@ def check_ident_table(c, summary):
     bsp_mtime = c.bsp_p.stat().st_mtime if getattr(c, "bsp_p", None) is not None and c.bsp_p.exists() else 0.0
     must, complete, dropped, deferred_to_g9, stopped = 0, 0, [], [], []
     different, incomparable, all_incomparable, reused, r3_round2 = [], [], [], [], []
+    active_entries = []
     statuses = {}
     for e in summary["entries"]:
         key, compare = e["key"], e.get("compare") or []
@@ -1680,6 +1681,7 @@ def check_ident_table(c, summary):
                     if step_now == "G9":
                         rep.uncovered("R3", key, f"已获批带入 G9 终验，待负责人最终拍板（补修或改为 dropped）：{row['reason']}")
             continue
+        active_entries.append(e)
         current = [r for r in reviews if r.get("id") == key and (r.get("visual_sha") or r.get("bsp_sha256")) == map_hash]
         first_pose_row = next((r for r in reviews if r.get("id") == key and r.get("pose") is not None), None)
         if first_pose_row is not None:
@@ -1762,6 +1764,24 @@ def check_ident_table(c, summary):
                         "换做法再生成；kit ident 会要求这次的 made_with 和上次不同并写 changed。" + round2_tip, key=key)
         elif assessment.status == "complete":
             complete += 1
+    copy_dup = ident_mod.detect_copy_pasted_reviews(active_entries, reviews, map_hash)
+    if copy_dup is not None:
+        parts = []
+        sample_ids = []
+        if copy_dup["result_hit"]:
+            parts.append(f"result 评语 {len(copy_dup['result_dup_ids'])}/{copy_dup['changed_count']}（{copy_dup['result_ratio']:.0%}）")
+            sample_ids.extend(copy_dup["result_dup_ids"])
+        if copy_dup["note_hit"]:
+            parts.append(f"defect_note 缺陷说明 {len(copy_dup['note_dup_ids'])}/{copy_dup['changed_count']}（{copy_dup['note_ratio']:.0%}）")
+            sample_ids.extend(copy_dup["note_dup_ids"])
+        uniq_samples = list(dict.fromkeys(sample_ids))
+        rep.add(
+            "R3",
+            f"检测到当轮图像已变化但评语疑似跨轮照抄（{'；'.join(parts)}）：{'、'.join(uniq_samples[:6])}{'…' if len(uniq_samples) > 6 else ''}",
+            "当前渲染图指纹相对紧邻上一轮已变化，但半数以上评语或缺陷说明逐字完全一致，违背独立看新图盲审要求。",
+            "请重新派严格隔离的独立子 agent（fork_turns=none，禁止传入上轮评语或整改单）逐条重看当前新图并重审写入 ident-review.json。",
+            key=uniq_samples[0],
+        )
     if reused:
         rep.notes.append(f"R3 复用 {len(reused)} 条上轮已通过且当前 BSP 重渲图无实质变化的要素（免重审）：{'、'.join(reused[:6])}{'…' if len(reused) > 6 else ''}")
     if r3_round2:

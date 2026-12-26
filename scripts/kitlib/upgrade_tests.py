@@ -6213,6 +6213,160 @@ def test_u61_blind_plan_atomic_dir() -> int:
     return bad[0]
 
 
+def test_u60_ident_copy_paste_guard() -> int:
+    """KIT-U60: R3 blocks cross-round copy-pasted review prose on current round when images changed,
+    while avoiding false positives on short enums, small samples (<4), unchanged images, and old rounds."""
+    import ident
+    import project
+    import verify
+    from types import SimpleNamespace
+
+    bad = [0]
+    tmp = Path(tempfile.mkdtemp(prefix="kit_u60_"))
+    old_root = os.environ.get("KIT_PROJECT")
+    try:
+        (tmp / "PROJECT.md").write_text("# test\n", encoding="utf-8")
+        (tmp / "standards").mkdir(parents=True, exist_ok=True)
+        (tmp / "standards" / "decisions.json").write_text(json.dumps({"items": []}), encoding="utf-8")
+        (tmp / "sources").mkdir(parents=True, exist_ok=True)
+        (tmp / "sources" / "index.json").write_text(json.dumps([]), encoding="utf-8")
+        (tmp / "design").mkdir(parents=True, exist_ok=True)
+        (tmp / "design" / "REVIEW-LOG.md").write_text("# log\n", encoding="utf-8")
+        ld = tmp / "design" / "detail" / "L01"
+        wd = tmp / "work" / "L01"
+        ld.mkdir(parents=True, exist_ok=True)
+        wd.mkdir(parents=True, exist_ok=True)
+        bsp_fake = tmp / "build" / "L01" / "m.bsp"
+        bsp_fake.parent.mkdir(parents=True, exist_ok=True)
+        bsp_fake.write_bytes(b"bsp_u60")
+        os.environ["KIT_PROJECT"] = str(tmp)
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+
+        def _make_entries(n: int) -> dict:
+            return {
+                "entries": [
+                    {"key": f"a/ident/-/k_{i}", "what": f"要素{i}", "compare": ["颜色", "比例"], "refs": ["S01"]}
+                    for i in range(n)
+                ]
+            }
+
+        def _run_check(summary: dict, reviews: list[dict], cur_vsha: str):
+            import checkcontract
+            (wd / "ident-review.json").write_text(json.dumps(reviews, ensure_ascii=False), encoding="utf-8")
+            (wd / "ident.done.json").write_text("[]", encoding="utf-8")
+            rep = verify.Report()
+            c = SimpleNamespace(
+                level=1,
+                step="G5",
+                rep=rep,
+                md=None,
+                bsp_path=str(bsp_fake),
+                bsp_p=bsp_fake,
+                rule_input_paths=set(),
+            )
+            orig_fh = checkcontract.file_hash
+            checkcontract.file_hash = lambda _p: cur_vsha
+            try:
+                verify.check_ident_table(c, summary)
+            finally:
+                checkcontract.file_hash = orig_fh
+            return [f for f in rep.findings if f.get("check") == "R3" and "跨轮照抄" in str(f.get("what", ""))]
+
+        prose_a = {"颜色": "一样，主墙呈浅米灰与暖白配色，与实景照片色调接近。", "比例": "一样，窗墙比例与层高节奏和照片基本一致。"}
+        prose_b = {"颜色": "一样，新渲染图中屋顶深灰瓦与砖墙暖红过渡自然。", "比例": "一样，新视角下柱廊开间明显收紧且与实景相符。"}
+        prose_c = {"颜色": "不一样，渲染图草地偏黄且墙面略暗，缺乏照片明亮度。", "比例": "不一样，入口台阶偏窄且整体高度低于照片参照。"}
+        note_old = "入口立面颜色偏暗且台阶比例略窄，需调亮并加宽台阶。"
+        note_new = "屋檐阴影略重且左侧栏杆偏高，建议抬亮环境并降栏杆。"
+
+        # 1. Negative: >=50% (3/4) verbatim result copy-paste with changed eye_sha256 -> FAIL
+        s4 = _make_entries(4)
+        r_dup_res = []
+        for i in range(4):
+            k = f"a/ident/-/k_{i}"
+            r_dup_res.append({"id": k, "visual_sha": "v1", "eye_sha256": f"e1_{i}", "result": prose_a})
+            cur_res = {"颜色": "一样，主墙呈浅米灰与暖白配色，\n与实景照片色调接近。", "比例": prose_a["比例"]} if i < 3 else prose_b
+            r_dup_res.append({"id": k, "visual_sha": "v2", "eye_sha256": f"e2_{i}", "result": cur_res})
+        hits_res = _run_check(s4, r_dup_res, "v2")
+        _expect(bad, "KIT-U60 反例（result 照抄 3/4=75% 且图已变化 -> R3 FAIL）",
+                len(hits_res) == 1 and "3/4" in hits_res[0]["what"] and "隔离" in hits_res[0]["fix"],
+                f"hits={hits_res}")
+
+        # 2. Negative: result rewritten, but defect_note copy-pasted 3/4=75% with changed image_sha256 -> FAIL
+        r_dup_note = []
+        for i in range(4):
+            k = f"a/ident/-/k_{i}"
+            r_dup_note.append({"id": k, "visual_sha": "v1", "image_sha256": f"i1_{i}", "result": prose_c, "defect_note": note_old})
+            cur_note = note_old if i < 3 else note_new
+            r_dup_note.append({"id": k, "visual_sha": "v2", "image_sha256": f"i2_{i}", "result": prose_b, "defect_note": cur_note})
+        hits_note = _run_check(s4, r_dup_note, "v2")
+        _expect(bad, "KIT-U60 反例（defect_note 辅判据照抄 3/4=75% 且图已变化 -> R3 FAIL）",
+                len(hits_note) == 1 and "defect_note" in hits_note[0]["what"],
+                f"hits={hits_note}")
+
+        # 3. Positive: normal rewrite (only 1/4 coincidentally same < 50%) -> PASS
+        r_ok = []
+        for i in range(4):
+            k = f"a/ident/-/k_{i}"
+            r_ok.append({"id": k, "visual_sha": "v1", "eye_sha256": f"e1_{i}", "result": prose_a, "defect_note": note_old})
+            cur_res = prose_a if i == 0 else prose_b
+            r_ok.append({"id": k, "visual_sha": "v2", "eye_sha256": f"e2_{i}", "result": cur_res, "defect_note": note_new})
+        hits_ok = _run_check(s4, r_ok, "v2")
+        _expect(bad, "KIT-U60 正例（图变评语正常重写仅 1/4 相同 -> 放行）", len(hits_ok) == 0, f"hits={hits_ok}")
+
+        # 4. Positive: short 2-char enums (value chars < 15) must not trigger false positive
+        short_enum = {"颜色": "一样", "比例": "一样"}
+        r_short = []
+        for i in range(4):
+            k = f"a/ident/-/k_{i}"
+            r_short.append({"id": k, "visual_sha": "v1", "eye_sha256": f"e1_{i}", "result": short_enum})
+            r_short.append({"id": k, "visual_sha": "v2", "eye_sha256": f"e2_{i}", "result": short_enum})
+        hits_short = _run_check(s4, r_short, "v2")
+        _expect(bad, "KIT-U60 正例（极短 2 字枚举串 4/4 一致 -> 不误杀）", len(hits_short) == 0, f"hits={hits_short}")
+
+        # 5. Positive: small sample (< 4 changed entries) must not trigger false positive
+        s3 = _make_entries(3)
+        r_small = []
+        for i in range(3):
+            k = f"a/ident/-/k_{i}"
+            r_small.append({"id": k, "visual_sha": "v1", "eye_sha256": f"e1_{i}", "result": prose_a})
+            r_small.append({"id": k, "visual_sha": "v2", "eye_sha256": f"e2_{i}", "result": prose_a})
+        hits_small = _run_check(s3, r_small, "v2")
+        _expect(bad, "KIT-U60 正例（当轮图变样本 <4 条 -> 不误杀）", len(hits_small) == 0, f"hits={hits_small}")
+
+        # 6. Positive: unchanged image fingerprints excluded from changed count
+        r_same_img = []
+        for i in range(4):
+            k = f"a/ident/-/k_{i}"
+            r_same_img.append({"id": k, "visual_sha": "v1", "eye_sha256": f"same_{i}", "result": prose_a})
+            r_same_img.append({"id": k, "visual_sha": "v2", "eye_sha256": f"same_{i}", "result": prose_a})
+        hits_same_img = _run_check(s4, r_same_img, "v2")
+        _expect(bad, "KIT-U60 正例（图像指纹未变条目不计入照抄拦截）", len(hits_same_img) == 0, f"hits={hits_same_img}")
+
+        # 7. Positive: historical old round copy-paste (v1->v2) MUST NOT be retroactively flagged on clean v3
+        r_hist = []
+        for i in range(4):
+            k = f"a/ident/-/k_{i}"
+            r_hist.append({"id": k, "visual_sha": "v1", "eye_sha256": f"e1_{i}", "result": prose_a})
+            r_hist.append({"id": k, "visual_sha": "v2", "eye_sha256": f"e2_{i}", "result": prose_a})
+            r_hist.append({"id": k, "visual_sha": "v3", "eye_sha256": f"e3_{i}", "result": prose_b})
+        hits_hist = _run_check(s4, r_hist, "v3")
+        _expect(bad, "KIT-U60 正例（历史旧轮 v1->v2 照抄不倒查，当前轮 v3 重写放行）",
+                len(hits_hist) == 0 and ident.detect_copy_pasted_reviews(s4["entries"], r_hist, "v3") is None,
+                f"hits={hits_hist}")
+    finally:
+        if old_root is None:
+            os.environ.pop("KIT_PROJECT", None)
+        else:
+            os.environ["KIT_PROJECT"] = old_root
+        project.root.cache_clear()
+        project.decision_items.cache_clear()
+        project.local.cache_clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -6246,4 +6400,5 @@ def run() -> int:
             + test_u57_n6_ground_top_material_band()
             + test_u58_n6_grass_vs_planting_canopy()
             + test_u59_tris_nz_winding_and_area_weighting()
+            + test_u60_ident_copy_paste_guard()
             + test_u61_blind_plan_atomic_dir())
