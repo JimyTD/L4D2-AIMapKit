@@ -5744,6 +5744,109 @@ def test_u56_open_shallow_water_bands() -> int:
     return bad[0]
 
 
+def test_u57_n6_ground_top_material_band() -> int:
+    """KIT-U57: N6 地面顶面材质检查限标高窄带、剔除被上层路面盖死的底层垫板、严格轮廓归属并按开放区独立报错。"""
+    import numpy as np
+    import scenery, verify
+    from shapely.geometry import Polygon
+
+    bad = [0]
+    U = scenery.U
+    dec = {"ground_material_mismatch_max": 0.2}
+
+    def _make_tris(quads):
+        # quads: list of (x0, y0, x1, y1, z_m, mat)
+        verts, mats, kinds = [], [], []
+        for x0, y0, x1, y1, zm, mat in quads:
+            p0 = [x0 * U, y0 * U, zm * U]
+            p1 = [x1 * U, y0 * U, zm * U]
+            p2 = [x1 * U, y1 * U, zm * U]
+            p3 = [x0 * U, y1 * U, zm * U]
+            verts.append([p0, p1, p2])
+            verts.append([p0, p2, p3])
+            mats.extend([mat, mat])
+            kinds.extend(["face", "face"])
+        V = np.asarray(verts, float) if verts else np.zeros((0, 3, 3), float)
+        t = type("_FakeTris", (), {})()
+        t.V = V
+        t.mat = mats
+        t.kind = kinds
+        t.n = len(V)
+        t.nz = np.ones(t.n, float)
+        t.ctr = V.mean(1) if t.n else np.zeros((0, 3), float)
+        t.lo = V.min(1) if t.n else np.zeros((0, 3), float)
+        t.hi = V.max(1) if t.n else np.zeros((0, 3), float)
+        return t
+
+    def _g_entry(aid, gid, poly, z_lo, z_hi, mat):
+        return {
+            "id": f"ground:{gid}", "kind": "ground", "area_id": aid,
+            "poly": poly, "pb": poly.buffer(0.6), "area": poly.area,
+            "z0": z_lo - 0.5, "z1": z_hi + 3.0,
+            "elev_lo_m": z_lo, "elev_m": z_hi,
+            "surface": "paved", "material": mat,
+        }
+
+    p_a = Polygon([(0, 0), (10, 0), (10, 10), (0, 10)])
+    p_b = Polygon([(20, 0), (30, 0), (30, 10), (20, 10)])
+    p_steps = Polygon([(40, 0), (50, 0), (50, 10), (40, 10)])
+    reg = [
+        _g_entry("area_a", "G_paving", p_a, 0.15, 0.15, "m/paving"),
+        _g_entry("area_b", "G_paving", p_b, 0.15, 0.15, "m/paving"),
+        _g_entry("area_c", "G_steps", p_steps, 0.15, 3.0, "m/stone"),
+    ]
+
+    # 1. Positive: area_a has valid top paving@0.18 covering hidden soil@0.15, plus high window@1.69/ceiling@3.10
+    #    and a buffer-only wrong face at x=-0.3 (outside p_a); area_c steps have valid m/stone at z=0.5/1.5/2.8.
+    #    Negative: area_b (same ground id G_paving) has exposed uncovered soil@0.15 -> ONLY area_b must fail.
+    tris_mix = _make_tris([
+        (0, 0, 10, 10, 0.18, "m/paving"),      # area_a visible top
+        (0, 0, 10, 10, 0.15, "m/soil"),        # area_a hidden base slab directly under paving@0.18
+        (2, 2, 8, 8, 0.65, "m/floor_band"),    # area_a high band (> elev+0.25)
+        (2, 2, 8, 8, 1.69, "m/window"),        # area_a high window sill
+        (2, 2, 8, 8, 3.10, "m/ceiling_light"), # area_a high light
+        (-0.5, 0, -0.1, 10, 0.18, "m/wrong"),  # outside p_a strict poly, inside 0.6 m buffer
+        (20, 0, 30, 10, 0.15, "m/soil"),       # area_b EXPOSED soil (nothing above it)
+        (40, 0, 50, 3, 0.50, "m/stone"),       # area_c variable-z steps ok
+        (40, 3, 50, 6, 1.50, "m/stone"),       # area_c variable-z steps ok
+        (40, 6, 50, 10, 2.80, "m/stone"),      # area_c variable-z steps ok
+    ])
+    rep1 = verify.Report()
+    scenery._check_ground_top_materials(rep1, "N6", tris_mix, reg, dec)
+    grounds_bad = [f.get("ground") for f in rep1.findings]
+    _expect(bad, "KIT-U57 正反例（高空件/遮挡底层/缓冲不误报 + 裸露底土独立按开放区拦截）",
+            grounds_bad == ["area_b/ground:G_paving"], str(grounds_bad))
+
+    # 2. Negative: variable-elevation steps with wrong material inside [z_lo, z_hi] must fail
+    tris_bad_steps = _make_tris([
+        (40, 0, 50, 3, 0.50, "m/wrong"),
+        (40, 3, 50, 6, 1.50, "m/wrong"),
+        (40, 6, 50, 10, 2.80, "m/stone"),
+    ])
+    rep2 = verify.Report()
+    scenery._check_ground_top_materials(rep2, "N6", tris_bad_steps, reg, dec)
+    grounds_bad2 = [f.get("ground") for f in rep2.findings]
+    _expect(bad, "KIT-U57 反例（变标高台阶实铺错材质仍硬拦）",
+            grounds_bad2 == ["area_c/ground:G_steps"], str(grounds_bad2))
+
+    # 3. Verify _registry_design preserves elev_lo_m for steps ground
+    fake_design = type("_D", (), {
+        "structs": {},
+        "areas": {"area_c": {"data": {"ground": [{
+            "id": "G_steps", "surface": "paving", "material": "m/stone",
+            "polys": [[[40, 0], [50, 0], [50, 10], [40, 10]]],
+            "steps": {"line": [[40, 0], [40, 10]], "z_m": [0.15, 3.0], "riser_m": 0.15},
+        }]}}},
+        "spec": {"structures": []},
+    })()
+    reg_des = scenery._registry_design(fake_design)
+    g_rec = [r for r in reg_des if r["kind"] == "ground" and r["id"] == "ground:G_steps"]
+    _expect(bad, "KIT-U57 _registry_design 保留变标高 elev_lo_m 与 elev_m",
+            len(g_rec) == 1 and abs(g_rec[0].get("elev_lo_m", -1) - 0.15) < 1e-6 and abs(g_rec[0].get("elev_m", -1) - 3.0) < 1e-6,
+            str(g_rec))
+    return bad[0]
+
+
 def run() -> int:
     return (test_u02_ops() + test_u03_deliverables() + test_u04_stepgate() + test_u05_prefilter()
             + test_u06_gtools() + test_u07_guard() + test_u08_u09_pdtools() + test_u10_u11_production_chain()
@@ -5773,4 +5876,5 @@ def run() -> int:
             + test_u53_scenery_roofbox_local_zone()
             + test_u54_mega_plaza_bands()
             + test_u55_n4_declared_h_with_roofboxes()
-            + test_u56_open_shallow_water_bands())
+            + test_u56_open_shallow_water_bands()
+            + test_u57_n6_ground_top_material_band())

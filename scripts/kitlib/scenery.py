@@ -1394,7 +1394,7 @@ def _registry_design(design):
             is_elevated = (sf != "water" and z_hi > area_min_elev + 0.6)
             support_z0 = min(z_lo - 0.5, area_min_elev - 0.5) if is_elevated else (z_lo - 0.5)
             out.append({"id": f"ground:{g.get('id')}", "kind": "ground", "poly": p, "z0": z_lo - 0.5, "z1": z_hi + 3.0,
-                        "elev_m": z_hi, "elev_rel": round(z_hi - area_min_elev, 3),
+                        "elev_m": z_hi, "elev_lo_m": z_lo, "elev_rel": round(z_hi - area_min_elev, 3),
                         "is_elevated": is_elevated, "support_z0": support_z0,
                         "area_id": aid,
                         "surface": sf, "material": g.get("material"), "detail": g.get("detail"),
@@ -2563,6 +2563,73 @@ def _ray_skybox(tris, origin, direction, reach, reg_by_id):
     return float(tt[k]), reg_by_id.get(oid)
 
 
+def _is_covered_above(x, y, z, top_v_m, top_lo_m, top_hi_m):
+    """Return True iff another upward world triangle genuinely covers (x, y) at z_above in (z+0.005, z+0.5) m."""
+    import numpy as np
+    if not len(top_v_m):
+        return False
+    cand = np.flatnonzero(
+        (top_lo_m[:, 0] <= x) & (top_hi_m[:, 0] >= x)
+        & (top_lo_m[:, 1] <= y) & (top_hi_m[:, 1] >= y)
+        & (top_hi_m[:, 2] > z + 0.005) & (top_lo_m[:, 2] < z + 0.5)
+    )
+    if not cand.size:
+        return False
+    tri = top_v_m[cand]
+    ax, ay = tri[:, 0, 0], tri[:, 0, 1]
+    bx, by = tri[:, 1, 0], tri[:, 1, 1]
+    cx, cy = tri[:, 2, 0], tri[:, 2, 1]
+    v0x, v0y = cx - ax, cy - ay
+    v1x, v1y = bx - ax, by - ay
+    v2x, v2y = x - ax, y - ay
+    denom = v0x * v1y - v1x * v0y
+    valid = np.abs(denom) > 1e-9
+    if not valid.any():
+        return False
+    inv = np.zeros_like(denom)
+    inv[valid] = 1.0 / denom[valid]
+    u = (v2x * v1y - v1x * v2y) * inv
+    v = (v0x * v2y - v2x * v0y) * inv
+    w = 1.0 - u - v
+    inside = valid & (u >= -1e-5) & (v >= -1e-5) & (w >= -1e-5)
+    if not inside.any():
+        return False
+    z_at = w[inside] * tri[inside, 0, 2] + v[inside] * tri[inside, 1, 2] + u[inside] * tri[inside, 2, 2]
+    return bool(np.any((z_at > z + 0.005) & (z_at < z + 0.5)))
+
+
+def _check_ground_top_materials(rep, surface_id, tris, reg, dec):
+    """KIT-U57：核验地面顶面材质，仅统计紧贴地面实际标高带、严格落于分区轮廓内且未被上层路面盖死的朝上世界面，并按开放区独立汇总。"""
+    import numpy as np
+    tops = np.flatnonzero((tris.nz > 0.7) & np.array([k == "face" for k in tris.kind], bool)) if tris.n else np.zeros(0, np.int64)
+    top_v_m = tris.V[tops] / U if tops.size else np.zeros((0, 3, 3), float)
+    top_lo_m = tris.lo[tops] / U if tops.size else np.zeros((0, 3), float)
+    top_hi_m = tris.hi[tops] / U if tops.size else np.zeros((0, 3), float)
+    bad, seen = {}, {}
+    for j in _pick(list(tops), 40000):
+        cc = tris.ctr[j] / U
+        o = owner(reg, cc[0], cc[1], cc[2], for_face=True, exclude_skybox=True)
+        if o is None or o["kind"] != "ground" or not o.get("material"):
+            continue
+        if o["poly"].distance(Point(float(cc[0]), float(cc[1]))) > 1e-3:
+            continue
+        z_lo = float(o["elev_lo_m"]) if o.get("elev_lo_m") is not None else float(o["z0"]) + 0.5
+        z_hi = float(o["elev_m"]) if o.get("elev_m") is not None else float(o["z1"]) - 3.0
+        if not (z_lo - 0.25 <= float(cc[2]) <= z_hi + 0.25):
+            continue
+        if _is_covered_above(float(cc[0]), float(cc[1]), float(cc[2]), top_v_m, top_lo_m, top_hi_m):
+            continue
+        label = f"{o['area_id']}/{o['id']}" if o.get("area_id") else o["id"]
+        seen[label] = seen.get(label, 0) + 1
+        if str(tris.mat[j]).lower() != str(o["material"]).lower():
+            bad[label] = bad.get(label, 0) + 1
+    for label, n in bad.items():
+        if seen.get(label) and n / seen[label] > float(val(dec, "ground_material_mismatch_max")):
+            rep.add(surface_id, f"{label} 的地面顶面材质和设计写的对不上（{n}/{seen[label]} 个面）",
+                    "设计写了材质，地图用了别的：颜色、粗糙度、detail 族都会跟着变。",
+                    "按设计写的材质刷顶面；要换材质先改设计。", extra={"faces": n, "seen": seen[label], "ground": label})
+
+
 def _visual(c, rep, md, tris, reg, design, route, dec):
     """N6：地面 detail、overlay、天空盒、地面材质、植被、远景楼。全是“写了没有、在不在”。"""
     run_env = "N6" in getattr(rep, "want", {"N6"})
@@ -2647,22 +2714,8 @@ def _visual(c, rep, md, tris, reg, design, route, dec):
             rep.add("N6", f"只有 {share:.0%} 的 overlay 在路线 25 m 之外，下限 {low:.0%}",
                     "只把贴花堆在玩家脚下，远处的铺装和墙根还是空白的。",
                     "把 overlay 铺到 25 m 以外的地面、墙根、路口。", extra={"share": round(share, 3)})
-    # 地面顶面材质要和写的一致（只认朝上、落在该地面分区高度带里的面）
-    tops = np.flatnonzero((tris.nz > 0.7) & np.array([k == "face" for k in tris.kind], bool)) if tris.n else np.zeros(0, np.int64)
-    bad, seen = {}, {}
-    for j in _pick(list(tops), 40000):
-        cc = tris.ctr[j] / U
-        o = owner(reg, cc[0], cc[1], cc[2])
-        if o is None or o["kind"] != "ground" or not o.get("material"):
-            continue
-        seen[o["id"]] = seen.get(o["id"], 0) + 1
-        if str(tris.mat[j]).lower() != str(o["material"]).lower():
-            bad[o["id"]] = bad.get(o["id"], 0) + 1
-    for gid, n in bad.items():
-        if seen.get(gid) and n / seen[gid] > float(val(dec, "ground_material_mismatch_max")):
-            rep.add(surface_id, f"{gid} 的地面顶面材质和设计写的对不上（{n}/{seen[gid]} 个面）",
-                    "设计写了材质，地图用了别的：颜色、粗糙度、detail 族都会跟着变。",
-                    "按设计写的材质刷顶面；要换材质先改设计。", extra={"faces": n})
+    # 地面顶面材质要和写的一致（KIT-U57）
+    _check_ground_top_materials(rep, surface_id, tris, reg, dec)
     # 天空盒：要有、缩放要对、覆盖半径要够
     sky_cam = [e for e in md.ents if e["classname"].lower() == "sky_camera"]
     area_out = sum(g["poly"].area for g in grounds)
